@@ -263,7 +263,9 @@ class PerformanceAndStabilityPhase10Test {
     assertEquals(1, manager.state.value.externalSubtitles.size)
 
     val app = context as AuraApplication
-    app.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)
+    @Suppress("DEPRECATION")
+    val trimLevel = ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW
+    app.onTrimMemory(trimLevel)
     app.onLowMemory()
 
     manager.releasePlayer()

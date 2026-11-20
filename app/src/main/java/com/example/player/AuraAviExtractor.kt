@@ -46,12 +46,12 @@ class AuraAviExtractor : Extractor {
   private lateinit var extractorOutput: ExtractorOutput
   private var durationUs: Long = C.TIME_UNSET
   private var streamReaders: Array<AviChunkReader> = emptyArray()
-  private var pendingReposition: Long = C.POSITION_UNSET.toLong()
+  private var pendingReposition: Long = POSITION_UNSET
   private var currentChunkReader: AviChunkReader? = null
   private var hdrlChunkBodySize: Int = 0
   private var hdrlBodyOddPad: Boolean = false
-  private var moviStart: Long = C.POSITION_UNSET.toLong()
-  private var moviEnd: Long = C.POSITION_UNSET.toLong()
+  private var moviStart: Long = POSITION_UNSET
+  private var moviEnd: Long = POSITION_UNSET
   private var idx1BodySize: Int = 0
   private var idx1HasOddPad: Boolean = false
   private var seekMapHasBeenOutput: Boolean = false
@@ -136,7 +136,7 @@ class AuraAviExtractor : Extractor {
         }
 
         STATE_FINDING_MOVI_HEADER -> {
-          if (moviStart != C.POSITION_UNSET.toLong() && input.position != moviStart) {
+          if (moviStart != POSITION_UNSET && input.position != moviStart) {
             pendingReposition = moviStart
             if (resolvePendingReposition(input, seekPosition)) {
               return Extractor.RESULT_SEEK
@@ -185,7 +185,7 @@ class AuraAviExtractor : Extractor {
           scratch.reset(8)
           if (!input.peekFully(scratch.data, 0, 8, true)) {
             emitUnseekableAndJumpToMovi(seekPosition, input)
-            if (pendingReposition != C.POSITION_UNSET.toLong()) {
+            if (pendingReposition != POSITION_UNSET) {
               return Extractor.RESULT_SEEK
             }
             continue
@@ -318,10 +318,10 @@ class AuraAviExtractor : Extractor {
   }
 
   override fun seek(position: Long, timeUs: Long) {
-    pendingReposition = C.POSITION_UNSET.toLong()
+    pendingReposition = POSITION_UNSET
     currentChunkReader = null
-    if (position == 0L || moviStart == C.POSITION_UNSET.toLong()) {
-      moviStart = C.POSITION_UNSET.toLong()
+    if (position == 0L || moviStart == POSITION_UNSET) {
+      moviStart = POSITION_UNSET
       if (streamReaders.isEmpty()) {
         state = STATE_SKIPPING_TO_HDRL
       } else {
@@ -477,12 +477,12 @@ class AuraAviExtractor : Extractor {
     seekPosition: PositionHolder,
   ): Boolean {
     val target = pendingReposition
-    if (target == C.POSITION_UNSET.toLong() || target == input.position) {
-      pendingReposition = C.POSITION_UNSET.toLong()
+    if (target == POSITION_UNSET || target == input.position) {
+      pendingReposition = POSITION_UNSET
       return false
     }
     seekPosition.position = target
-    pendingReposition = C.POSITION_UNSET.toLong()
+    pendingReposition = POSITION_UNSET
     return true
   }
 
@@ -669,5 +669,6 @@ class AuraAviExtractor : Extractor {
     private const val INITIAL_INDEX_CAPACITY = 512
     private const val MAX_HDRL_BYTES = 8 * 1024 * 1024
     private const val MAX_IDX1_BYTES = 16 * 1024 * 1024
+    private const val POSITION_UNSET = -1L
   }
 }
