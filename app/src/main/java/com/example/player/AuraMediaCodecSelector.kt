@@ -1,6 +1,7 @@
 package com.example.player
 
 import androidx.annotation.OptIn
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
@@ -16,35 +17,107 @@ class AuraMediaCodecSelector : MediaCodecSelector {
     requiresSecureDecoder: Boolean,
     requiresTunnelingDecoder: Boolean,
   ): MutableList<MediaCodecInfo> {
-    val allDecoders =
-      MediaCodecSelector.DEFAULT.getDecoderInfos(
-        mimeType,
-        requiresSecureDecoder,
-        requiresTunnelingDecoder,
-      )
-    if (allDecoders.isEmpty()) return allDecoders
+    val candidates = expandCompatibleMimeTypes(mimeType, codecs = null)
+    var resolvedDecoders: MutableList<MediaCodecInfo> = ArrayList()
+    for (candidateMime in candidates) {
+      val decoders =
+        runCatching {
+            MediaCodecSelector.DEFAULT.getDecoderInfos(
+              candidateMime,
+              requiresSecureDecoder,
+              requiresTunnelingDecoder,
+            )
+          }
+          .getOrNull()
+          .orEmpty()
+      if (decoders.isNotEmpty()) {
+        resolvedDecoders = decoders.toMutableList()
+        break
+      }
+    }
 
-    val (software, hardware) = allDecoders.partition { isSoftwareCodec(it) }
+    if (resolvedDecoders.isEmpty()) return resolvedDecoders
+
+    val (software, hardware) = resolvedDecoders.partition { isSoftwareCodec(it) }
     return if (preferSoftwareOnly) {
       software.toMutableList()
     } else {
       // Strictly prefer hardware-accelerated decoders first, keeping software codecs as fallback.
-      ArrayList<MediaCodecInfo>(allDecoders.size).apply {
+      ArrayList<MediaCodecInfo>(resolvedDecoders.size).apply {
         addAll(hardware)
         addAll(software)
       }
     }
   }
 
-  fun hasSoftwareDecoder(mimeType: String?): Boolean {
-    if (mimeType.isNullOrBlank()) return false
-    return runCatching {
-        MediaCodecUtil.getDecoderInfos(mimeType, false, false).any { isSoftwareCodec(it) }
-      }
-      .getOrDefault(false)
+  fun hasSoftwareDecoder(mimeType: String?, codecs: String? = null): Boolean {
+    val candidates = resolveDecoderLookupMimeTypes(mimeType, codecs)
+    if (candidates.isEmpty()) return false
+    return candidates.any { candidate ->
+      runCatching {
+          MediaCodecUtil.getDecoderInfos(candidate, false, false).any { isSoftwareCodec(it) }
+        }
+        .getOrDefault(false)
+    }
+  }
+
+  fun hasAnyDecoder(mimeType: String?, codecs: String? = null): Boolean {
+    val candidates = resolveDecoderLookupMimeTypes(mimeType, codecs)
+    if (candidates.isEmpty()) return false
+    return candidates.any { candidate ->
+      runCatching { MediaCodecUtil.getDecoderInfos(candidate, false, false).isNotEmpty() }
+        .getOrDefault(false)
+    }
   }
 
   companion object {
+    fun resolveDecoderLookupMimeTypes(mimeType: String?, codecs: String? = null): List<String> {
+      val mappedFromFourCc =
+        codecs
+          ?.takeIf { it.isNotBlank() }
+          ?.let { AviContainerInspector.describeVideoFourCc(it) }
+          ?.takeIf { it.category == AviCodecSupportCategory.ANDROID_STANDARD }
+          ?.sampleMimeType
+
+      val normalizedPrimary = mimeType?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
+      val result = LinkedHashSet<String>()
+      if (normalizedPrimary != null && !AviContainerInspector.isContainerMimeType(normalizedPrimary)) {
+        result.addAll(expandCompatibleMimeTypes(normalizedPrimary, codecs))
+      }
+      if (mappedFromFourCc != null) {
+        result.addAll(expandCompatibleMimeTypes(mappedFromFourCc, codecs))
+      }
+      return result.toList()
+    }
+
+    fun expandCompatibleMimeTypes(mimeType: String, codecs: String? = null): List<String> {
+      val lower = mimeType.trim().lowercase()
+      return when (lower) {
+        "video/x-xvid",
+        "video/xvid",
+        "video/divx",
+        "video/x-divx",
+        "video/mpeg4" -> listOf(lower, MimeTypes.VIDEO_MP4V)
+        "video/h264" -> listOf(lower, MimeTypes.VIDEO_H264)
+        "video/h265" -> listOf(lower, MimeTypes.VIDEO_H265)
+        "video/3gp" -> listOf(lower, MimeTypes.VIDEO_H263)
+        "video/mp4v-es" -> listOf(lower)
+        else -> {
+          val fromFourCc =
+            codecs
+              ?.takeIf { it.isNotBlank() }
+              ?.let { AviContainerInspector.describeVideoFourCc(it) }
+              ?.takeIf { it.category == AviCodecSupportCategory.ANDROID_STANDARD }
+              ?.sampleMimeType
+          if (fromFourCc != null && fromFourCc != lower && !AviContainerInspector.isContainerMimeType(fromFourCc)) {
+            listOf(lower, fromFourCc)
+          } else {
+            listOf(lower)
+          }
+        }
+      }
+    }
+
     fun isSoftwareCodec(codecInfo: MediaCodecInfo): Boolean {
       if (codecInfo.softwareOnly) return true
       if (codecInfo.hardwareAccelerated) return false

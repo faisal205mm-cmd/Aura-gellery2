@@ -12,7 +12,6 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
-import androidx.media3.extractor.DefaultExtractorsFactory
 import com.example.media.MediaSessionCoordinator
 import com.example.media.PlaybackSessionBridge
 import dagger.Module
@@ -92,8 +91,7 @@ object PlayerModule {
 
         val dataSourceFactory = DefaultDataSource.Factory(context, httpDataSourceFactory)
 
-        val extractorsFactory =
-          DefaultExtractorsFactory().setConstantBitrateSeekingEnabled(true)
+        val extractorsFactory = AuraExtractorsFactory()
 
         val mediaSourceFactory =
           DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)

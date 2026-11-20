@@ -312,8 +312,9 @@ object MediaCodecCapabilityInspector {
       )
     }
 
-    if (!mimeType.isNullOrBlank() && codecs.isNotEmpty()) {
-      val matching = codecs.filter { it.mimeType.equals(mimeType, ignoreCase = true) }
+    if (!mimeType.isNullOrBlank() && !AviContainerInspector.isContainerMimeType(mimeType) && codecs.isNotEmpty()) {
+      val lookupMimes = AuraMediaCodecSelector.expandCompatibleMimeTypes(mimeType)
+      val matching = codecs.filter { it.mimeType.lowercase() in lookupMimes }
       if (matching.isNotEmpty() && matching.none { it.supportsSize(width, height) }) {
         val label = PlaybackErrorClassifier.formatCodecLabel(mimeType)
         return VideoCapabilityAssessment(

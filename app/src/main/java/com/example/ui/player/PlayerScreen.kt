@@ -968,7 +968,9 @@ fun PlayerScreen(
             val resBadge =
               Formatters.formatResolutionBadge(playback.videoWidth, playback.videoHeight)
             val codecBadge =
-              playback.videoCodecMime?.let { PlaybackErrorClassifier.formatCodecLabel(it) }
+              playback.videoCodecMime?.let {
+                PlaybackErrorClassifier.formatCodecLabel(it, playback.videoCodecFourCc)
+              }
             val bitrateBadge =
               if (playback.activeVideoBitrateKbps > 0 &&
                 playback.currentVideo?.sourceType == VideoSourceType.NETWORK_STREAM
@@ -1421,6 +1423,7 @@ fun PlayerScreen(
       activeDecoderName = playback.activeDecoderName,
       isHardwareDecoder = playback.isHardwareDecoder,
       videoCodecMime = playback.videoCodecMime,
+      videoCodecFourCc = playback.videoCodecFourCc,
       droppedFramesCount = playback.droppedFramesCount,
       firstFrameLatencyMs = playback.firstFrameLatencyMs,
       onDismiss = { showInfoSheet = false },

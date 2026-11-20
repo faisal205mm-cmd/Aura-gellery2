@@ -2,6 +2,7 @@ package com.example.player
 
 import androidx.annotation.OptIn
 import androidx.media3.common.C
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
@@ -23,8 +24,16 @@ object PlaybackErrorClassifier {
     videoMimeType: String?,
     usingSoftwareFallback: Boolean,
     softwareDecoderAvailable: Boolean,
+    videoCodecs: String? = null,
+    containerMimeType: String? = null,
   ): PlaybackErrorDiagnostics {
-    val mimeLabel = formatCodecLabel(videoMimeType)
+    val codecLabel = formatCodecLabel(videoMimeType, videoCodecs)
+    val containerLabel =
+      AviContainerInspector.formatContainerLabel(
+        containerMimeType =
+          containerMimeType
+            ?: videoMimeType?.takeIf { AviContainerInspector.isContainerMimeType(it) },
+      )
 
     return when (error.errorCode) {
       PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
@@ -32,7 +41,7 @@ object PlaybackErrorClassifier {
       PlaybackException.ERROR_CODE_DECODING_FAILED -> {
         if (!usingSoftwareFallback && softwareDecoderAvailable) {
           val msg =
-            "Hardware decoder failed for $mimeLabel on this device. Retry playback using the software decoder."
+            "Hardware decoder failed for $codecLabel on this device. Retry playback using the software decoder."
           PlaybackErrorDiagnostics(
             appError = AppError.Playback(msg, error.errorCode, error, isRetryable = true),
             title = "Hardware Decoder Error",
@@ -40,8 +49,9 @@ object PlaybackErrorClassifier {
             isUnsupportedCodec = false,
           )
         } else {
+          val containerSuffix = containerLabel?.let { " inside $it" }.orEmpty()
           val msg =
-            "No compatible hardware or software decoder is available on this device for $mimeLabel."
+            "No compatible hardware or software decoder is available on this device for $codecLabel$containerSuffix."
           PlaybackErrorDiagnostics(
             appError = AppError.Playback(msg, error.errorCode, error, isRetryable = false),
             title = "Unsupported Video Codec",
@@ -53,27 +63,52 @@ object PlaybackErrorClassifier {
 
       PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
       PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES -> {
-        val msg =
-          "$mimeLabel is not supported by this device's media decoders or exceeds hardware capabilities."
-        PlaybackErrorDiagnostics(
-          appError = AppError.Playback(msg, error.errorCode, error, isRetryable = false),
-          title = "Unsupported Codec or Profile",
-          canRetryWithSoftwareDecoder = false,
-          isUnsupportedCodec = true,
-        )
+        val isFormatUnsupportedOnly =
+          error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED
+        if (isFormatUnsupportedOnly && !usingSoftwareFallback && softwareDecoderAvailable) {
+          val msg =
+            "Hardware decoder could not decode $codecLabel. Retry playback using the device software decoder."
+          PlaybackErrorDiagnostics(
+            appError = AppError.Playback(msg, error.errorCode, error, isRetryable = true),
+            title = "Software Decoder Required",
+            canRetryWithSoftwareDecoder = true,
+            isUnsupportedCodec = false,
+          )
+        } else {
+          val containerSuffix = containerLabel?.let { " in $it" }.orEmpty()
+          val msg =
+            "$codecLabel$containerSuffix is not supported by this device's media decoders or exceeds hardware capabilities."
+          PlaybackErrorDiagnostics(
+            appError = AppError.Playback(msg, error.errorCode, error, isRetryable = false),
+            title = "Unsupported Codec or Profile",
+            canRetryWithSoftwareDecoder = false,
+            isUnsupportedCodec = true,
+          )
+        }
       }
 
       PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
-      PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+      PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED -> {
+        val containerName = containerLabel ?: "media"
+        val msg =
+          "Unable to parse this $containerName container. The file header or index may be corrupted or use an unsupported stream layout."
+        PlaybackErrorDiagnostics(
+          appError = AppError.Playback(msg, error.errorCode, error, isRetryable = false),
+          title = "Unsupported or Corrupted Container",
+          canRetryWithSoftwareDecoder = false,
+          isUnsupportedCodec = false,
+        )
+      }
+
       PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
       PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED -> {
         val msg =
-          "Unable to parse this stream or media container ($mimeLabel). Verify the URL is a direct media stream or valid HLS/DASH manifest."
+          "Unable to parse this stream manifest ($codecLabel). Verify the URL is a direct media stream or valid HLS/DASH manifest."
         PlaybackErrorDiagnostics(
           appError = AppError.Playback(msg, error.errorCode, error, isRetryable = false),
-          title = "Unsupported Stream or Container",
+          title = "Unsupported Stream Manifest",
           canRetryWithSoftwareDecoder = false,
-          isUnsupportedCodec = true,
+          isUnsupportedCodec = false,
         )
       }
 
@@ -200,22 +235,35 @@ object PlaybackErrorClassifier {
 
   /**
    * Inspects resolved container tracks to detect silent codec incompatibility
-   * (e.g., an AVI/MKV file whose audio opens while video is FORMAT_UNSUPPORTED_TYPE).
+   * (e.g., an AVI/MKV file whose audio opens while video is FORMAT_UNSUPPORTED_SUBTYPE/TYPE).
+   * Always reports the underlying sample video codec & FourCC — never the container ("AVI").
    */
   @OptIn(UnstableApi::class)
-  fun findUnsupportedVideoTrackMessage(tracks: Tracks): String? {
+  fun findUnsupportedVideoTrackMessage(
+    tracks: Tracks,
+    fallbackVideoFourCc: String? = null,
+    fallbackContainerMime: String? = null,
+  ): String? {
     val videoGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO }
     if (videoGroups.isEmpty()) return null
     val hasAnySupportedVideo = videoGroups.any { it.isSupported }
     if (hasAnySupportedVideo) return null
 
     var unsupportedMime: String? = null
+    var unsupportedCodecs: String? = null
+    var containerMime: String? = null
     var exceedsCapabilities = false
     for (group in videoGroups) {
       for (i in 0 until group.length) {
         val format = group.getTrackFormat(i)
         if (unsupportedMime == null && !format.sampleMimeType.isNullOrBlank()) {
           unsupportedMime = format.sampleMimeType
+        }
+        if (unsupportedCodecs == null && !format.codecs.isNullOrBlank()) {
+          unsupportedCodecs = format.codecs
+        }
+        if (containerMime == null && !format.containerMimeType.isNullOrBlank()) {
+          containerMime = format.containerMimeType
         }
         val support = group.getTrackSupport(i)
         if (support == C.FORMAT_EXCEEDS_CAPABILITIES) {
@@ -224,30 +272,69 @@ object PlaybackErrorClassifier {
       }
     }
 
-    val codecLabel = formatCodecLabel(unsupportedMime)
+    val codecLabel = formatCodecLabel(unsupportedMime, unsupportedCodecs ?: fallbackVideoFourCc)
+    val containerLabel =
+      AviContainerInspector.formatContainerLabel(containerMime ?: fallbackContainerMime)
+    val inContainer = containerLabel?.let { " in $it" }.orEmpty()
     return if (exceedsCapabilities) {
-      "Video stream ($codecLabel) exceeds this device's hardware decoder limits."
+      "Video stream ($codecLabel)$inContainer exceeds this device's hardware decoder limits."
     } else {
-      "Video codec ($codecLabel) is not supported on this device."
+      "Video codec ($codecLabel)$inContainer is not supported on this device."
     }
   }
 
-  fun formatCodecLabel(mimeType: String?): String {
-    if (mimeType.isNullOrBlank()) return "this video format"
-    return when (mimeType.lowercase()) {
+  fun formatCodecLabel(mimeType: String?, codecs: String? = null): String {
+    val cleanFourCc = codecs?.trim()?.takeIf { it.isNotEmpty() }
+    val normalizedMime = mimeType?.trim()?.lowercase()
+
+    // Never mislabel a container MIME (such as video/x-msvideo / AVI) as a video codec
+    if (
+      normalizedMime == null ||
+        normalizedMime == MimeTypes.VIDEO_AVI ||
+        normalizedMime == "video/avi" ||
+        normalizedMime == "video/msvideo" ||
+        normalizedMime == "video/*" ||
+        normalizedMime == "video/x-avi-codec"
+    ) {
+      return if (cleanFourCc != null) {
+        AviContainerInspector.describeVideoFourCc(cleanFourCc).displayLabel
+      } else {
+        "Unidentified Video Stream"
+      }
+    }
+
+    return when (normalizedMime) {
       "video/avc", "video/h264" -> "H.264 (AVC)"
       "video/hevc", "video/h265" -> "H.265 (HEVC)"
       "video/x-vnd.on2.vp8" -> "VP8"
       "video/x-vnd.on2.vp9" -> "VP9"
       "video/av01" -> "AV1"
-      "video/mp4v-es", "video/mpeg4" -> "MPEG-4 Visual"
+      "video/mp4v-es", "video/mpeg4" -> {
+        when (cleanFourCc?.uppercase()) {
+          "XVID" -> "Xvid (MPEG-4 Part 2)"
+          "DIVX", "DX50", "DIV5", "DIV6" -> "DivX (MPEG-4 Part 2)"
+          else -> "MPEG-4 Visual"
+        }
+      }
       "video/divx", "video/x-divx" -> "DivX"
       "video/x-xvid" -> "Xvid"
-      "video/x-msvideo" -> "AVI"
-      "video/x-ms-wmv" -> "WMV"
+      "video/mp42" -> "MS-MPEG4 v2"
+      "video/mp43" -> "DivX 3 / MS-MPEG4 v3"
+      "video/mp4v-ms" -> "MS-MPEG4 v1"
+      "video/mjpeg" -> "Motion JPEG"
+      "video/3gpp", "video/3gp" -> "H.263"
+      "video/mpeg2" -> "MPEG-2 Video"
+      "video/x-ms-wmv" ->
+        if (cleanFourCc != null) "Windows Media Video ($cleanFourCc)" else "Windows Media Video (WMV)"
+      "video/raw" ->
+        if (cleanFourCc != null) "Uncompressed Video ($cleanFourCc)" else "Uncompressed Raw Video"
       "application/x-mpegurl" -> "HLS (.m3u8)"
       "application/dash+xml" -> "DASH (.mpd)"
-      else -> mimeType
+      "video/x-matroska" -> "Matroska Container Stream"
+      "video/mp4" -> "MP4 Container Stream"
+      "video/webm" -> "WebM Container Stream"
+      "video/quicktime" -> "QuickTime Container Stream"
+      else -> if (cleanFourCc != null) "$mimeType ($cleanFourCc)" else mimeType
     }
   }
 

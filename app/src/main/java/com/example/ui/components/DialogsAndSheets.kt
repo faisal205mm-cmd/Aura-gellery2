@@ -38,6 +38,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.example.domain.model.VideoItem
 import com.example.domain.model.VideoPlaylist
+import com.example.player.PlaybackErrorClassifier
 import com.example.utils.Formatters
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -174,6 +175,7 @@ fun VideoInfoSheet(
   activeDecoderName: String? = null,
   isHardwareDecoder: Boolean = true,
   videoCodecMime: String? = null,
+  videoCodecFourCc: String? = null,
   droppedFramesCount: Int = 0,
   firstFrameLatencyMs: Long = 0L,
 ) {
@@ -190,7 +192,7 @@ fun VideoInfoSheet(
       InfoRow("File Size", Formatters.formatFileSize(video.sizeBytes))
       InfoRow("MIME Type", video.mimeType)
       if (!videoCodecMime.isNullOrBlank()) {
-        InfoRow("Video Codec", videoCodecMime)
+        InfoRow("Video Codec", PlaybackErrorClassifier.formatCodecLabel(videoCodecMime, videoCodecFourCc))
       }
       if (!activeDecoderName.isNullOrBlank()) {
         val mode = if (isHardwareDecoder) "Hardware" else "Software Fallback"

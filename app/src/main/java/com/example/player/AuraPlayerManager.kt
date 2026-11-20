@@ -70,6 +70,8 @@ data class PlayerPlaybackState(
   val videoWidth: Int = 0,
   val videoHeight: Int = 0,
   val videoCodecMime: String? = null,
+  val videoCodecFourCc: String? = null,
+  val containerMimeType: String? = null,
   val activeDecoderName: String? = null,
   val isHardwareDecoder: Boolean = true,
   val decoderMode: DecoderMode = DecoderMode.HARDWARE_PREFERRED,
@@ -236,6 +238,8 @@ constructor(
             hasNext = player.hasNextMediaItem(),
             hasPrevious = player.hasPreviousMediaItem(),
             videoCodecMime = null,
+            videoCodecFourCc = null,
+            containerMimeType = activeItem?.mimeType,
             activeDecoderName = null,
             unsupportedTrackWarning = null,
             playerError = null,
@@ -274,7 +278,38 @@ constructor(
         val audioTracks = TrackInspector.extractAudioTracks(tracks)
         val subtitleTracks = TrackInspector.extractSubtitleTracks(tracks, externals)
         val videoQualities = TrackInspector.extractVideoQualities(tracks)
-        val warning = PlaybackErrorClassifier.findUnsupportedVideoTrackMessage(tracks)
+
+        val videoGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO }
+        val primaryVideoFormat =
+          videoGroups
+            .flatMap { group -> (0 until group.length).map { idx -> group.isTrackSelected(idx) to group.getTrackFormat(idx) } }
+            .sortedByDescending { it.first }
+            .firstOrNull()
+            ?.second
+        val resolvedVideoMime = primaryVideoFormat?.sampleMimeType
+        val resolvedVideoFourCc = primaryVideoFormat?.codecs
+        val resolvedContainerMime = primaryVideoFormat?.containerMimeType
+
+        val hasUnsupportedOnlyVideo = videoGroups.isNotEmpty() && videoGroups.none { it.isSupported }
+        if (
+          hasUnsupportedOnlyVideo &&
+            !codecSelector.preferSoftwareOnly &&
+            activeId != null &&
+            attemptedAutoSoftwareFallbackForMediaId != activeId &&
+            codecSelector.hasSoftwareDecoder(resolvedVideoMime, resolvedVideoFourCc)
+        ) {
+          attemptedAutoSoftwareFallbackForMediaId = activeId
+          retryWithSoftwareDecoder()
+          return
+        }
+
+        val warning =
+          PlaybackErrorClassifier.findUnsupportedVideoTrackMessage(
+            tracks = tracks,
+            fallbackVideoFourCc = resolvedVideoFourCc ?: _state.value.videoCodecFourCc,
+            fallbackContainerMime =
+              resolvedContainerMime ?: _state.value.containerMimeType ?: _state.value.currentVideo?.mimeType,
+          )
         val selectedSub = subtitleTracks.firstOrNull { it.isSelected }
         val activeExternalDelay =
           selectedSub?.externalUri?.let { uri ->
@@ -290,6 +325,9 @@ constructor(
 
         _state.update {
           it.copy(
+            videoCodecMime = resolvedVideoMime ?: it.videoCodecMime,
+            videoCodecFourCc = resolvedVideoFourCc ?: it.videoCodecFourCc,
+            containerMimeType = resolvedContainerMime ?: it.containerMimeType,
             unsupportedTrackWarning = warning,
             audioTracks = audioTracks,
             subtitleTracks = subtitleTracks,
@@ -351,14 +389,23 @@ constructor(
 
       override fun onPlayerError(error: PlaybackException) {
         val snapshot = _state.value
-        val mime = snapshot.videoCodecMime ?: snapshot.currentVideo?.mimeType
-        val softwareAvailable = codecSelector.hasSoftwareDecoder(mime)
+        val itemMime = snapshot.currentVideo?.mimeType
+        val mime =
+          snapshot.videoCodecMime
+            ?: itemMime?.takeUnless { AviContainerInspector.isContainerMimeType(it) }
+        val fourCc = snapshot.videoCodecFourCc
+        val containerMime =
+          snapshot.containerMimeType
+            ?: itemMime?.takeIf { AviContainerInspector.isContainerMimeType(it) }
+        val softwareAvailable = codecSelector.hasSoftwareDecoder(mime, fourCc)
         val diagnostics =
           PlaybackErrorClassifier.classify(
             error = error,
-            videoMimeType = mime,
+            videoMimeType = mime ?: itemMime,
             usingSoftwareFallback = codecSelector.preferSoftwareOnly,
             softwareDecoderAvailable = softwareAvailable,
+            videoCodecs = fourCc,
+            containerMimeType = containerMime,
           )
 
         val currentId = snapshot.currentVideo?.id
@@ -430,6 +477,8 @@ constructor(
         _state.update {
           it.copy(
             videoCodecMime = nextMime,
+            videoCodecFourCc = format.codecs ?: it.videoCodecFourCc,
+            containerMimeType = format.containerMimeType ?: it.containerMimeType,
             videoWidth = nextW,
             videoHeight = nextH,
             activeVideoBitrateKbps =
@@ -587,6 +636,8 @@ constructor(
         videoWidth = startVideo.width,
         videoHeight = startVideo.height,
         videoCodecMime = null,
+        videoCodecFourCc = null,
+        containerMimeType = startVideo.mimeType,
         activeDecoderName = null,
         isHardwareDecoder = true,
         decoderMode = DecoderMode.HARDWARE_PREFERRED,

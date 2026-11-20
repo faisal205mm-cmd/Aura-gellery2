@@ -166,7 +166,8 @@ object TrackInspector {
         val h = format.height.takeIf { it > 0 } ?: 0
         val bitrate = format.bitrate.takeIf { it > 0 } ?: 0
         val fps = format.frameRate.takeIf { it > 0f } ?: 0f
-        val codec = PlaybackErrorClassifier.formatCodecLabel(format.sampleMimeType)
+        val codec =
+          PlaybackErrorClassifier.formatCodecLabel(format.sampleMimeType, format.codecs)
         val resName =
           when {
             h >= 2160 -> "2160p 4K"
