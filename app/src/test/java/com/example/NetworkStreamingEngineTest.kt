@@ -1,0 +1,330 @@
+package com.example
+
+import android.content.Context
+import android.net.Uri
+import android.os.Looper
+import androidx.media3.common.C
+import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.TrackGroup
+import androidx.media3.common.Tracks
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.HttpDataSource
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import com.example.data.repository.VideoRepositoryImpl
+import com.example.database.AuraDatabase
+import com.example.domain.model.AspectResizeMode
+import com.example.domain.model.VideoItem
+import com.example.domain.model.VideoSourceType
+import com.example.media.MediaMetadataExtractor
+import com.example.media.MediaStoreVideoDataSource
+import com.example.player.AuraMediaCodecSelector
+import com.example.player.AuraPlayerManager
+import com.example.player.NetworkStreamUrlValidator
+import com.example.player.PlaybackErrorClassifier
+import com.example.player.PlayerModule
+import com.example.player.StreamProtocol
+import com.example.player.StreamUrlValidationResult
+import com.example.player.TrackInspector
+import com.example.ui.stream.NetworkStreamViewModel
+import com.example.utils.AppResult
+import com.example.utils.ErrorHandler
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
+import kotlinx.coroutines.withTimeout
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class NetworkStreamingEngineTest {
+
+  private lateinit var context: Context
+  private lateinit var database: AuraDatabase
+  private lateinit var repository: VideoRepositoryImpl
+  private lateinit var playerManager: AuraPlayerManager
+
+  @Before
+  fun setUp() {
+    context = ApplicationProvider.getApplicationContext()
+    database =
+      Room.inMemoryDatabaseBuilder(context, AuraDatabase::class.java)
+        .allowMainThreadQueries()
+        .build()
+    val errorHandler = ErrorHandler()
+    repository =
+      VideoRepositoryImpl(
+        videoDao = database.videoDao(),
+        playbackHistoryDao = database.playbackHistoryDao(),
+        favoriteDao = database.favoriteDao(),
+        resumePositionDao = database.resumePositionDao(),
+        metadataExtractor = MediaMetadataExtractor(context, Dispatchers.Unconfined),
+        mediaStoreDataSource = MediaStoreVideoDataSource(context, Dispatchers.Unconfined),
+        errorHandler = errorHandler,
+        ioDispatcher = Dispatchers.Unconfined,
+      )
+    val codecSelector = AuraMediaCodecSelector()
+    val factory = PlayerModule.provideExoPlayerFactory(context, codecSelector)
+    playerManager = AuraPlayerManager(factory, codecSelector, errorHandler)
+  }
+
+  @After
+  fun tearDown() {
+    playerManager.releasePlayer()
+    database.close()
+    shadowOf(Looper.getMainLooper()).idle()
+  }
+
+  @Test
+  fun `NetworkStreamUrlValidator classifies HTTP HTTPS HLS and DASH and rejects unsupported schemes`() {
+    val hls = NetworkStreamUrlValidator.validate("https://cdn.example.com/live/master.m3u8?token=abc")
+    assertTrue(hls is StreamUrlValidationResult.Valid)
+    hls as StreamUrlValidationResult.Valid
+    assertEquals(StreamProtocol.HLS, hls.protocol)
+    assertEquals(MimeTypes.APPLICATION_M3U8, hls.protocol.media3MimeType)
+    assertTrue(hls.protocol.supportsAdaptiveBitrate)
+    assertFalse(hls.isCleartextHttp)
+
+    val dash = NetworkStreamUrlValidator.validate("https://cdn.example.com/vod/manifest.mpd")
+    assertTrue(dash is StreamUrlValidationResult.Valid)
+    dash as StreamUrlValidationResult.Valid
+    assertEquals(StreamProtocol.DASH, dash.protocol)
+    assertEquals(MimeTypes.APPLICATION_MPD, dash.protocol.media3MimeType)
+    assertTrue(dash.protocol.supportsAdaptiveBitrate)
+
+    val httpMp4 = NetworkStreamUrlValidator.validate("http://192.168.1.25:8080/media/movie.mp4")
+    assertTrue(httpMp4 is StreamUrlValidationResult.Valid)
+    httpMp4 as StreamUrlValidationResult.Valid
+    assertEquals(StreamProtocol.HTTP_PROGRESSIVE, httpMp4.protocol)
+    assertNull(httpMp4.protocol.media3MimeType)
+    assertFalse(httpMp4.protocol.supportsAdaptiveBitrate)
+    assertTrue(httpMp4.isCleartextHttp)
+
+    val httpsWebm = NetworkStreamUrlValidator.validate("https://media.example.org/trailer.webm")
+    assertTrue(httpsWebm is StreamUrlValidationResult.Valid)
+    assertEquals(StreamProtocol.HTTPS_PROGRESSIVE, (httpsWebm as StreamUrlValidationResult.Valid).protocol)
+    assertEquals("video/webm", httpsWebm.inferredContainerMime)
+
+    assertTrue(NetworkStreamUrlValidator.validate("") is StreamUrlValidationResult.Invalid)
+    assertTrue(NetworkStreamUrlValidator.validate("https://example.com/has space.mp4") is StreamUrlValidationResult.Invalid)
+    assertTrue(NetworkStreamUrlValidator.validate("ftp://example.com/video.mp4") is StreamUrlValidationResult.Invalid)
+    assertTrue(NetworkStreamUrlValidator.validate("rtmp://live.example.com/app/key") is StreamUrlValidationResult.Invalid)
+    assertTrue(NetworkStreamUrlValidator.validate("https://example.com/index.html") is StreamUrlValidationResult.Invalid)
+
+    assertEquals("HLS", NetworkStreamUrlValidator.detectProtocolBadge("https://a.test/out.m3u8"))
+    assertEquals("DASH", NetworkStreamUrlValidator.detectProtocolBadge("https://a.test/out.mpd"))
+    assertEquals("HTTP", NetworkStreamUrlValidator.detectProtocolBadge("http://a.test/clip"))
+    assertEquals("HTTPS", NetworkStreamUrlValidator.detectProtocolBadge("https://a.test/clip"))
+  }
+
+  @Test
+  fun `PlaybackErrorClassifier diagnoses HTTP statuses connection losses and DRM restrictions honestly`() {
+    val dataSpec = DataSpec.Builder().setUri(Uri.parse("https://cdn.example.com/stream.m3u8")).build()
+
+    val notFoundCause =
+      HttpDataSource.InvalidResponseCodeException(404, "Not Found", null, emptyMap(), dataSpec, ByteArray(0))
+    val notFoundErr =
+      PlaybackException("404", notFoundCause, PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS)
+    val notFoundDiag = PlaybackErrorClassifier.classify(notFoundErr, null, false, true)
+    assertEquals("HTTP 404 Error", notFoundDiag.title)
+    assertFalse(notFoundDiag.appError.isRetryable)
+
+    val serverBusyCause =
+      HttpDataSource.InvalidResponseCodeException(503, "Unavailable", null, emptyMap(), dataSpec, ByteArray(0))
+    val serverBusyErr =
+      PlaybackException("503", serverBusyCause, PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS)
+    val serverBusyDiag = PlaybackErrorClassifier.classify(serverBusyErr, null, false, true)
+    assertEquals("HTTP 503 Error", serverBusyDiag.title)
+    assertTrue(serverBusyDiag.appError.isRetryable)
+
+    val connFailed =
+      PlaybackException("No network", null, PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED)
+    val connDiag = PlaybackErrorClassifier.classify(connFailed, null, false, true)
+    assertEquals("Connection Failed", connDiag.title)
+    assertTrue(connDiag.appError.isRetryable)
+
+    val timeoutErr =
+      PlaybackException("Timeout", null, PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT)
+    val timeoutDiag = PlaybackErrorClassifier.classify(timeoutErr, null, false, true)
+    assertEquals("Connection Timed Out", timeoutDiag.title)
+    assertTrue(timeoutDiag.appError.isRetryable)
+
+    val drmErr =
+      PlaybackException("License denied", null, PlaybackException.ERROR_CODE_DRM_LICENSE_ACQUISITION_FAILED)
+    val drmDiag = PlaybackErrorClassifier.classify(drmErr, null, false, true)
+    assertEquals("DRM / Access Restricted", drmDiag.title)
+    assertFalse(drmDiag.appError.isRetryable)
+    assertTrue(drmDiag.appError.message.contains("cannot bypass", ignoreCase = true))
+  }
+
+  @Test
+  fun `TrackInspector extracts and sorts adaptive video qualities from Media3 Tracks`() {
+    val f480 =
+      Format.Builder()
+        .setSampleMimeType(MimeTypes.VIDEO_H264)
+        .setWidth(854)
+        .setHeight(480)
+        .setAverageBitrate(900_000)
+        .build()
+    val f1080 =
+      Format.Builder()
+        .setSampleMimeType(MimeTypes.VIDEO_H264)
+        .setWidth(1920)
+        .setHeight(1080)
+        .setAverageBitrate(4_500_000)
+        .setFrameRate(60f)
+        .build()
+    val f720 =
+      Format.Builder()
+        .setSampleMimeType(MimeTypes.VIDEO_H265)
+        .setWidth(1280)
+        .setHeight(720)
+        .setAverageBitrate(2_200_000)
+        .build()
+
+    val videoGroup =
+      Tracks.Group(
+        TrackGroup("abr", f480, f1080, f720),
+        true,
+        intArrayOf(C.FORMAT_HANDLED, C.FORMAT_HANDLED, C.FORMAT_HANDLED),
+        booleanArrayOf(false, true, false),
+      )
+
+    val qualities = TrackInspector.extractVideoQualities(Tracks(listOf(videoGroup)))
+    assertEquals(3, qualities.size)
+    assertEquals(1080, qualities[0].height)
+    assertTrue(qualities[0].isSelected)
+    assertTrue(qualities[0].qualityLabel.contains("4.5 Mbps"))
+    assertTrue(qualities[0].qualityLabel.contains("60fps"))
+    assertEquals(720, qualities[1].height)
+    assertEquals(480, qualities[2].height)
+  }
+
+  @Test
+  fun `AuraPlayerManager assigns HLS and DASH MIME types for streaming MediaItems and sets protocol badge`() {
+    val hlsItem =
+      VideoItem(
+        id = "hls1",
+        uri = "https://cdn.example.com/channel/master.m3u8?exp=123",
+        title = "Live Stream",
+        folderName = "cdn.example.com",
+        durationMs = 0L,
+        width = 0,
+        height = 0,
+        sizeBytes = 0L,
+        mimeType = MimeTypes.APPLICATION_M3U8,
+        sourceType = VideoSourceType.NETWORK_STREAM,
+        dateAddedMs = 100L,
+      )
+    val dashItem =
+      VideoItem(
+        id = "dash1",
+        uri = "https://cdn.example.com/movie/manifest.mpd",
+        title = "DASH Movie",
+        folderName = "cdn.example.com",
+        durationMs = 0L,
+        width = 0,
+        height = 0,
+        sizeBytes = 0L,
+        mimeType = MimeTypes.APPLICATION_MPD,
+        sourceType = VideoSourceType.NETWORK_STREAM,
+        dateAddedMs = 200L,
+      )
+    val mp4Item =
+      VideoItem(
+        id = "mp41",
+        uri = "http://10.0.0.5/clip.mp4",
+        title = "Progressive MP4",
+        folderName = "10.0.0.5",
+        durationMs = 0L,
+        width = 0,
+        height = 0,
+        sizeBytes = 0L,
+        mimeType = "video/mp4",
+        sourceType = VideoSourceType.NETWORK_STREAM,
+        dateAddedMs = 300L,
+      )
+
+    val mediaItems = playerManager.buildMediaItems(listOf(hlsItem, dashItem, mp4Item))
+    assertEquals(MimeTypes.APPLICATION_M3U8, mediaItems[0].localConfiguration?.mimeType)
+    assertEquals(MimeTypes.APPLICATION_MPD, mediaItems[1].localConfiguration?.mimeType)
+    assertNull(mediaItems[2].localConfiguration?.mimeType)
+
+    playerManager.playQueue(
+      videos = listOf(hlsItem, dashItem),
+      startIndex = 0,
+      resumeSavedPosition = false,
+      initialSpeed = 1.0f,
+      aspectMode = AspectResizeMode.FIT,
+    )
+    assertEquals("HLS", playerManager.state.value.streamProtocolBadge)
+  }
+
+  @OptIn(ExperimentalCoroutinesApi::class)
+  @Test
+  fun `VideoRepository and NetworkStreamViewModel persist validate and order recently played streams`() =
+    runBlocking {
+      Dispatchers.setMain(Dispatchers.Unconfined)
+      try {
+        val addedDash =
+          (repository.addNetworkStream("https://media.example.org/dash/manifest.mpd", "DASH Stream")
+              as AppResult.Success)
+            .data
+        val addedHls =
+          (repository.addNetworkStream("https://media.example.org/hls/live.m3u8", "HLS Stream")
+              as AppResult.Success)
+            .data
+
+        // Simulate playback progress on DASH stream so it rises above HLS in recently played order
+        repository.updatePlaybackProgress(addedDash.id, 12_000L, 120_000L)
+
+        val viewModel = NetworkStreamViewModel(repository)
+        val collectJob = launch(Dispatchers.Unconfined) { viewModel.uiState.collect() }
+
+        // Wait for Room's initial emission through combine() before testing draft state updates
+        withTimeout(3_000L) { viewModel.uiState.first { it.recentStreams.size == 2 } }
+
+        viewModel.onUrlChanged("rtmp://unsupported.test/live")
+        var playedId: String? = null
+        viewModel.submitAndPlay { playedId = it }
+        assertNull(playedId)
+        val invalidState = withTimeout(3_000L) { viewModel.uiState.first { it.inlineError != null } }
+        assertTrue(invalidState.inlineError?.contains("Unsupported protocol") == true)
+
+        viewModel.onUrlChanged("http://nas.local/movies/feature.mp4")
+        viewModel.onTitleChanged("NAS Feature")
+        viewModel.submitAndPlay { playedId = it }
+
+        val readyState =
+          withTimeout(3_000L) {
+            viewModel.uiState.first { it.recentStreams.size == 3 && !it.isSubmitting }
+          }
+        assertTrue(playedId != null)
+        val recent = readyState.recentStreams
+        assertEquals(3, recent.size)
+        assertEquals(addedDash.id, recent.first().id)
+        assertEquals(addedHls.id, recent[2].id)
+
+        collectJob.cancel()
+      } finally {
+        Dispatchers.resetMain()
+      }
+    }
+}

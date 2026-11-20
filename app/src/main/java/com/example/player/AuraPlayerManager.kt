@@ -1,0 +1,1168 @@
+package com.example.player
+
+import android.net.Uri
+import android.os.SystemClock
+import androidx.annotation.OptIn
+import androidx.media3.common.C
+import androidx.media3.common.Format
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
+import androidx.media3.common.VideoSize
+import androidx.media3.common.text.Cue
+import androidx.media3.common.text.CueGroup
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DecoderReuseEvaluation
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
+import com.example.domain.model.AspectResizeMode
+import com.example.domain.model.AudioTrackOption
+import com.example.domain.model.ExternalSubtitleAttachment
+import com.example.domain.model.SubtitleTrackOption
+import com.example.domain.model.VideoItem
+import com.example.domain.model.VideoQualityOption
+import com.example.domain.model.VideoSourceType
+import com.example.media.NoOpPlaybackSessionBridge
+import com.example.media.PlaybackSessionBridge
+import com.example.utils.AppError
+import com.example.utils.ErrorHandler
+import javax.inject.Inject
+import javax.inject.Singleton
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+
+enum class DecoderMode(val badgeLabel: String) {
+  HARDWARE_PREFERRED("HW"),
+  SOFTWARE_FALLBACK("SW Fallback"),
+}
+
+data class ProgressSnapshot(
+  val videoId: String,
+  val positionMs: Long,
+  val durationMs: Long,
+)
+
+data class PlayerPlaybackState(
+  val currentVideo: VideoItem? = null,
+  val queue: List<VideoItem> = emptyList(),
+  val currentIndex: Int = 0,
+  val isPlaying: Boolean = false,
+  val isBuffering: Boolean = false,
+  val playbackSpeed: Float = 1.0f,
+  val repeatMode: Int = Player.REPEAT_MODE_OFF,
+  val aspectMode: AspectResizeMode = AspectResizeMode.FIT,
+  val currentPositionMs: Long = 0L,
+  val durationMs: Long = 0L,
+  val bufferedPositionMs: Long = 0L,
+  val bufferedPercentage: Int = 0,
+  val isCurrentItemLive: Boolean = false,
+  val hasNext: Boolean = false,
+  val hasPrevious: Boolean = false,
+  val videoWidth: Int = 0,
+  val videoHeight: Int = 0,
+  val videoCodecMime: String? = null,
+  val activeDecoderName: String? = null,
+  val isHardwareDecoder: Boolean = true,
+  val decoderMode: DecoderMode = DecoderMode.HARDWARE_PREFERRED,
+  val unsupportedTrackWarning: String? = null,
+  val playerError: AppError.Playback? = null,
+  val errorTitle: String? = null,
+  val canRetryWithSoftwareDecoder: Boolean = false,
+  val audioTracks: List<AudioTrackOption> = emptyList(),
+  val subtitleTracks: List<SubtitleTrackOption> = emptyList(),
+  val externalSubtitles: List<ExternalSubtitleAttachment> = emptyList(),
+  val subtitlesEnabled: Boolean = true,
+  val subtitleDelayMs: Long = 0L,
+  val hasManualAudioOverride: Boolean = false,
+  val videoQualities: List<VideoQualityOption> = emptyList(),
+  val hasManualVideoQualityOverride: Boolean = false,
+  val activeVideoBitrateKbps: Int = 0,
+  val streamProtocolBadge: String? = null,
+  val droppedFramesCount: Int = 0,
+  val firstFrameLatencyMs: Long = 0L,
+  val capabilityWarning: String? = null,
+)
+
+@Singleton
+@OptIn(UnstableApi::class)
+class AuraPlayerManager
+@Inject
+constructor(
+  private val exoPlayerFactory: ExoPlayerFactory,
+  private val codecSelector: AuraMediaCodecSelector,
+  private val errorHandler: ErrorHandler,
+  private val sessionBridge: PlaybackSessionBridge,
+  val capabilityReport: ResolutionSupportReport,
+) {
+  constructor(
+    exoPlayerFactory: ExoPlayerFactory,
+    codecSelector: AuraMediaCodecSelector,
+    errorHandler: ErrorHandler,
+    sessionBridge: PlaybackSessionBridge = NoOpPlaybackSessionBridge,
+  ) : this(
+    exoPlayerFactory = exoPlayerFactory,
+    codecSelector = codecSelector,
+    errorHandler = errorHandler,
+    sessionBridge = sessionBridge,
+    capabilityReport =
+      MediaCodecCapabilityInspector.evaluateResolutionSupport(
+        codecs = emptyList(),
+        memoryProfile = DeviceMemoryProfile.fromSpecs(2_048L, 192, isLowRamDevice = true),
+      ),
+  )
+
+  constructor(
+    exoPlayerFactory: ExoPlayerFactory,
+    codecSelector: AuraMediaCodecSelector,
+    errorHandler: ErrorHandler,
+  ) : this(exoPlayerFactory, codecSelector, errorHandler, NoOpPlaybackSessionBridge)
+
+  private var _exoPlayer: ExoPlayer? = null
+  val currentPlayer: ExoPlayer?
+    get() = _exoPlayer
+
+  private val _playerFlow = MutableStateFlow<ExoPlayer?>(null)
+  val playerFlow: StateFlow<ExoPlayer?> = _playerFlow.asStateFlow()
+
+  private val _state = MutableStateFlow(PlayerPlaybackState())
+  val state: StateFlow<PlayerPlaybackState> = _state.asStateFlow()
+
+  private val _subtitleCues = MutableStateFlow<List<Cue>>(emptyList())
+  val subtitleCues: StateFlow<List<Cue>> = _subtitleCues.asStateFlow()
+
+  private val _progressSnapshots = MutableSharedFlow<ProgressSnapshot>(extraBufferCapacity = 16)
+  val progressSnapshots: SharedFlow<ProgressSnapshot> = _progressSnapshots.asSharedFlow()
+
+  @Volatile var isUiActive: Boolean = false
+    private set
+
+  private var attemptedAutoSoftwareFallbackForMediaId: String? = null
+  private var lastTrackedVideoId: String? = null
+  private var lastTrackedPositionMs: Long = 0L
+  private var lastTrackedDurationMs: Long = 0L
+  private var playRequestStartedElapsedMs: Long = 0L
+
+  private val externalSubtitlesByVideo = mutableMapOf<String, List<ExternalSubtitleAttachment>>()
+  private val parsedCuesBySubtitleUri = LinkedHashMap<String, List<TimedTextCue>>(8, 0.75f, true)
+  private val delayedCueQueue = DelayedCueQueue()
+  private var pendingSelectExternalSubtitleUri: String? = null
+
+  private val playerListener =
+    object : Player.Listener {
+      override fun onIsPlayingChanged(isPlaying: Boolean) {
+        _state.update { it.copy(isPlaying = isPlaying) }
+        if (!isPlaying) {
+          emitCurrentProgressSnapshot()
+        }
+      }
+
+      override fun onPlaybackStateChanged(playbackState: Int) {
+        val player = _exoPlayer ?: return
+        val currentIdx = player.currentMediaItemIndex
+        val queue = _state.value.queue
+        val activeItem = queue.getOrNull(currentIdx) ?: _state.value.currentVideo
+        val resolvedDuration =
+          player.duration.takeIf { d -> d > 0L } ?: (activeItem?.durationMs ?: 0L)
+        val pos = player.currentPosition.coerceAtLeast(0L)
+        if (activeItem != null) {
+          lastTrackedVideoId = activeItem.id
+          lastTrackedPositionMs = pos
+          lastTrackedDurationMs = resolvedDuration
+        }
+        _state.update {
+          it.copy(
+            isBuffering = playbackState == Player.STATE_BUFFERING,
+            currentIndex = currentIdx.coerceAtLeast(0),
+            currentVideo = activeItem,
+            currentPositionMs = pos,
+            durationMs = resolvedDuration,
+            bufferedPositionMs = player.bufferedPosition.coerceAtLeast(0L),
+            bufferedPercentage = player.bufferedPercentage.coerceIn(0, 100),
+            isCurrentItemLive = player.isCurrentMediaItemLive,
+            hasNext = player.hasNextMediaItem(),
+            hasPrevious = player.hasPreviousMediaItem(),
+          )
+        }
+        if (playbackState == Player.STATE_ENDED) {
+          emitCurrentProgressSnapshot()
+        }
+      }
+
+      override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+        val player = _exoPlayer ?: return
+        emitLastTrackedSnapshot()
+
+        val idx = player.currentMediaItemIndex
+        val activeItem = _state.value.queue.getOrNull(idx)
+        val resolvedDuration =
+          player.duration.takeIf { d -> d > 0L } ?: (activeItem?.durationMs ?: 0L)
+        val pos = player.currentPosition.coerceAtLeast(0L)
+        attemptedAutoSoftwareFallbackForMediaId = null
+        lastTrackedVideoId = activeItem?.id
+        lastTrackedPositionMs = pos
+        lastTrackedDurationMs = resolvedDuration
+        delayedCueQueue.clear()
+        _subtitleCues.value = emptyList()
+
+        val assessment =
+          activeItem?.let {
+            MediaCodecCapabilityInspector.assessVideoPlayback(
+              width = it.width,
+              height = it.height,
+              mimeType = it.mimeType,
+              report = capabilityReport,
+            )
+          }
+        playRequestStartedElapsedMs = SystemClock.elapsedRealtime()
+        val externals = activeItem?.let { externalSubtitlesByVideo[it.id].orEmpty() }.orEmpty()
+        _state.update {
+          it.copy(
+            currentIndex = idx.coerceAtLeast(0),
+            currentVideo = activeItem ?: it.currentVideo,
+            currentPositionMs = pos,
+            durationMs = resolvedDuration,
+            bufferedPositionMs = 0L,
+            bufferedPercentage = 0,
+            isCurrentItemLive = player.isCurrentMediaItemLive,
+            hasNext = player.hasNextMediaItem(),
+            hasPrevious = player.hasPreviousMediaItem(),
+            videoCodecMime = null,
+            activeDecoderName = null,
+            unsupportedTrackWarning = null,
+            playerError = null,
+            errorTitle = null,
+            canRetryWithSoftwareDecoder = false,
+            externalSubtitles = externals,
+            subtitleDelayMs = 0L,
+            videoQualities = emptyList(),
+            hasManualVideoQualityOverride = false,
+            activeVideoBitrateKbps = 0,
+            streamProtocolBadge = resolveProtocolBadge(activeItem),
+            droppedFramesCount = 0,
+            firstFrameLatencyMs = 0L,
+            capabilityWarning = assessment?.warningMessage,
+          )
+        }
+      }
+
+      override fun onTracksChanged(tracks: Tracks) {
+        val player = _exoPlayer
+        val activeId = _state.value.currentVideo?.id
+        val externals = activeId?.let { externalSubtitlesByVideo[it].orEmpty() }.orEmpty()
+
+        val pendingUri = pendingSelectExternalSubtitleUri
+        if (pendingUri != null && player != null) {
+          val matchingSub =
+            TrackInspector.extractSubtitleTracks(tracks, externals).firstOrNull {
+              it.externalUri == pendingUri && it.groupIndex != null && it.trackIndex != null
+            }
+          if (matchingSub != null) {
+            pendingSelectExternalSubtitleUri = null
+            applySubtitleOverride(player, tracks, matchingSub)
+          }
+        }
+
+        val audioTracks = TrackInspector.extractAudioTracks(tracks)
+        val subtitleTracks = TrackInspector.extractSubtitleTracks(tracks, externals)
+        val videoQualities = TrackInspector.extractVideoQualities(tracks)
+        val warning = PlaybackErrorClassifier.findUnsupportedVideoTrackMessage(tracks)
+        val selectedSub = subtitleTracks.firstOrNull { it.isSelected }
+        val activeExternalDelay =
+          selectedSub?.externalUri?.let { uri ->
+            externals.firstOrNull { it.subtitleUri == uri }?.delayMs
+          } ?: _state.value.subtitleDelayMs
+
+        val adjustedDelay =
+          if (selectedSub != null && !selectedSub.supportsNegativeDelay && activeExternalDelay < 0L) {
+            0L
+          } else {
+            activeExternalDelay
+          }
+
+        _state.update {
+          it.copy(
+            unsupportedTrackWarning = warning,
+            audioTracks = audioTracks,
+            subtitleTracks = subtitleTracks,
+            externalSubtitles = externals,
+            subtitleDelayMs = adjustedDelay,
+            videoQualities = videoQualities,
+          )
+        }
+      }
+
+      override fun onCues(cueGroup: CueGroup) {
+        val snapshot = _state.value
+        if (!snapshot.subtitlesEnabled) {
+          _subtitleCues.value = emptyList()
+          return
+        }
+        val selectedExternalCues = activeParsedExternalCues()
+        val delayMs = snapshot.subtitleDelayMs
+        if (selectedExternalCues != null && delayMs != 0L) {
+          // Handled via SrtVttSynchronizer in updateSyncedCues
+          return
+        }
+        if (delayMs > 0L) {
+          val pos = _exoPlayer?.currentPosition?.coerceAtLeast(0L) ?: snapshot.currentPositionMs
+          delayedCueQueue.enqueue(cueGroup.cues, pos, delayMs)
+          _subtitleCues.value = delayedCueQueue.poll(pos)
+        } else {
+          _subtitleCues.value = cueGroup.cues
+        }
+      }
+
+      override fun onPositionDiscontinuity(
+        oldPosition: Player.PositionInfo,
+        newPosition: Player.PositionInfo,
+        reason: Int,
+      ) {
+        delayedCueQueue.clear()
+        val snapshot = _state.value
+        if (!snapshot.subtitlesEnabled) {
+          _subtitleCues.value = emptyList()
+          return
+        }
+        val parsed = activeParsedExternalCues()
+        if (parsed != null && snapshot.subtitleDelayMs != 0L) {
+          _subtitleCues.value =
+            SrtVttSynchronizer.lookupCues(
+              cues = parsed,
+              videoPositionMs = newPosition.positionMs,
+              delayMs = snapshot.subtitleDelayMs,
+            )
+        } else if (snapshot.subtitleDelayMs > 0L) {
+          _subtitleCues.value = emptyList()
+        }
+      }
+
+      override fun onRepeatModeChanged(repeatMode: Int) {
+        _state.update { it.copy(repeatMode = repeatMode) }
+      }
+
+      override fun onPlayerError(error: PlaybackException) {
+        val snapshot = _state.value
+        val mime = snapshot.videoCodecMime ?: snapshot.currentVideo?.mimeType
+        val softwareAvailable = codecSelector.hasSoftwareDecoder(mime)
+        val diagnostics =
+          PlaybackErrorClassifier.classify(
+            error = error,
+            videoMimeType = mime,
+            usingSoftwareFallback = codecSelector.preferSoftwareOnly,
+            softwareDecoderAvailable = softwareAvailable,
+          )
+
+        val currentId = snapshot.currentVideo?.id
+        if (
+          diagnostics.canRetryWithSoftwareDecoder &&
+            !codecSelector.preferSoftwareOnly &&
+            currentId != null &&
+            attemptedAutoSoftwareFallbackForMediaId != currentId
+        ) {
+          attemptedAutoSoftwareFallbackForMediaId = currentId
+          retryWithSoftwareDecoder()
+          return
+        }
+
+        _state.update {
+          it.copy(
+            playerError = diagnostics.appError,
+            errorTitle = diagnostics.title,
+            canRetryWithSoftwareDecoder = diagnostics.canRetryWithSoftwareDecoder,
+            isPlaying = false,
+            isBuffering = false,
+          )
+        }
+        errorHandler.report(
+          error = diagnostics.appError,
+          onRetry = if (diagnostics.appError.isRetryable) ::retry else null,
+        )
+      }
+    }
+
+  private val analyticsListener =
+    object : AnalyticsListener {
+      override fun onVideoDecoderInitialized(
+        eventTime: AnalyticsListener.EventTime,
+        decoderName: String,
+        initializedTimestampMs: Long,
+        initializationDurationMs: Long,
+      ) {
+        val isHardware = AuraMediaCodecSelector.isHardwareDecoderName(decoderName)
+        _state.update {
+          it.copy(
+            activeDecoderName = decoderName,
+            isHardwareDecoder = isHardware,
+            decoderMode =
+              if (isHardware && !codecSelector.preferSoftwareOnly) {
+                DecoderMode.HARDWARE_PREFERRED
+              } else {
+                DecoderMode.SOFTWARE_FALLBACK
+              },
+          )
+        }
+      }
+
+      override fun onVideoInputFormatChanged(
+        eventTime: AnalyticsListener.EventTime,
+        format: Format,
+        decoderReuseEvaluation: DecoderReuseEvaluation?,
+      ) {
+        val nextW = if (format.width > 0) format.width else _state.value.videoWidth
+        val nextH = if (format.height > 0) format.height else _state.value.videoHeight
+        val nextMime = format.sampleMimeType ?: _state.value.videoCodecMime
+        val assessment =
+          MediaCodecCapabilityInspector.assessVideoPlayback(
+            width = nextW,
+            height = nextH,
+            mimeType = nextMime,
+            report = capabilityReport,
+          )
+        _state.update {
+          it.copy(
+            videoCodecMime = nextMime,
+            videoWidth = nextW,
+            videoHeight = nextH,
+            activeVideoBitrateKbps =
+              if (format.bitrate > 0) format.bitrate / 1000 else it.activeVideoBitrateKbps,
+            capabilityWarning = assessment.warningMessage ?: it.capabilityWarning,
+          )
+        }
+      }
+
+      override fun onVideoSizeChanged(
+        eventTime: AnalyticsListener.EventTime,
+        videoSize: VideoSize,
+      ) {
+        if (videoSize.width > 0 && videoSize.height > 0) {
+          val assessment =
+            MediaCodecCapabilityInspector.assessVideoPlayback(
+              width = videoSize.width,
+              height = videoSize.height,
+              mimeType = _state.value.videoCodecMime,
+              report = capabilityReport,
+            )
+          _state.update {
+            it.copy(
+              videoWidth = videoSize.width,
+              videoHeight = videoSize.height,
+              capabilityWarning = assessment.warningMessage ?: it.capabilityWarning,
+            )
+          }
+        }
+      }
+
+      override fun onRenderedFirstFrame(
+        eventTime: AnalyticsListener.EventTime,
+        output: Any,
+        renderTimeMs: Long,
+      ) {
+        if (playRequestStartedElapsedMs > 0L) {
+          val latency = (SystemClock.elapsedRealtime() - playRequestStartedElapsedMs).coerceAtLeast(1L)
+          playRequestStartedElapsedMs = 0L
+          _state.update { it.copy(firstFrameLatencyMs = latency) }
+        }
+      }
+
+      override fun onDroppedVideoFrames(
+        eventTime: AnalyticsListener.EventTime,
+        droppedFrames: Int,
+        elapsedMs: Long,
+      ) {
+        if (droppedFrames <= 0) return
+        _state.update { current ->
+          val totalDropped = current.droppedFramesCount + droppedFrames
+          val heavyDropsWarning =
+            if (
+              totalDropped >= 45 &&
+                current.capabilityWarning == null &&
+                maxOf(current.videoWidth, current.videoHeight) >= 1920
+            ) {
+              "High frame drop count ($totalDropped frames). Consider lowering stream resolution or disabling speed boost."
+            } else {
+              current.capabilityWarning
+            }
+          current.copy(
+            droppedFramesCount = totalDropped,
+            capabilityWarning = heavyDropsWarning,
+          )
+        }
+      }
+    }
+
+  fun setUiActive(active: Boolean) {
+    isUiActive = active
+  }
+
+  fun acquirePlayer(): ExoPlayer {
+    _exoPlayer?.let { return it }
+    val created = exoPlayerFactory.create()
+    created.videoScalingMode = C.VIDEO_SCALING_MODE_SCALE_TO_FIT
+    created.addListener(playerListener)
+    created.addAnalyticsListener(analyticsListener)
+    created.repeatMode = _state.value.repeatMode
+    _exoPlayer = created
+    _playerFlow.value = created
+    return created
+  }
+
+  fun playQueue(
+    videos: List<VideoItem>,
+    startIndex: Int,
+    resumeSavedPosition: Boolean,
+    initialSpeed: Float,
+    aspectMode: AspectResizeMode,
+    subtitlesEnabled: Boolean = true,
+    preferredAudioLanguage: String? = null,
+    initialExternalSubtitles: Map<String, List<ExternalSubtitleAttachment>> = emptyMap(),
+  ) {
+    if (videos.isEmpty()) return
+
+    val clampedIndex = startIndex.coerceIn(0, videos.lastIndex)
+    val startVideo = videos[clampedIndex]
+
+    initialExternalSubtitles.forEach { (id, list) ->
+      externalSubtitlesByVideo[id] = list
+    }
+
+    if (codecSelector.preferSoftwareOnly) {
+      codecSelector.preferSoftwareOnly = false
+      releasePlayerInternal(preserveState = true)
+    }
+
+    val player = acquirePlayer()
+    applyInitialTrackPreferences(player, subtitlesEnabled, preferredAudioLanguage)
+    val mediaItems = buildMediaItems(videos)
+    val startPosition =
+      if (
+        resumeSavedPosition &&
+          startVideo.lastPlayedPositionMs > 1_500L &&
+          (startVideo.durationMs <= 0L ||
+            startVideo.lastPlayedPositionMs < startVideo.durationMs - 2_000L)
+      ) {
+        startVideo.lastPlayedPositionMs
+      } else {
+        0L
+      }
+
+    attemptedAutoSoftwareFallbackForMediaId = null
+    lastTrackedVideoId = startVideo.id
+    lastTrackedPositionMs = startPosition
+    lastTrackedDurationMs = startVideo.durationMs
+    delayedCueQueue.clear()
+    _subtitleCues.value = emptyList()
+
+    val startExternals = externalSubtitlesByVideo[startVideo.id].orEmpty()
+    val defaultDelay = startExternals.firstOrNull()?.delayMs ?: 0L
+    val assessment =
+      MediaCodecCapabilityInspector.assessVideoPlayback(
+        width = startVideo.width,
+        height = startVideo.height,
+        mimeType = startVideo.mimeType,
+        report = capabilityReport,
+      )
+    playRequestStartedElapsedMs = SystemClock.elapsedRealtime()
+
+    _state.update {
+      it.copy(
+        queue = videos,
+        currentIndex = clampedIndex,
+        currentVideo = startVideo,
+        playbackSpeed = initialSpeed,
+        aspectMode = aspectMode,
+        currentPositionMs = startPosition,
+        durationMs = startVideo.durationMs,
+        bufferedPositionMs = 0L,
+        bufferedPercentage = 0,
+        isCurrentItemLive = false,
+        videoWidth = startVideo.width,
+        videoHeight = startVideo.height,
+        videoCodecMime = null,
+        activeDecoderName = null,
+        isHardwareDecoder = true,
+        decoderMode = DecoderMode.HARDWARE_PREFERRED,
+        unsupportedTrackWarning = null,
+        playerError = null,
+        errorTitle = null,
+        canRetryWithSoftwareDecoder = false,
+        audioTracks = emptyList(),
+        subtitleTracks = emptyList(),
+        externalSubtitles = startExternals,
+        subtitlesEnabled = subtitlesEnabled,
+        subtitleDelayMs = defaultDelay,
+        hasManualAudioOverride = false,
+        videoQualities = emptyList(),
+        hasManualVideoQualityOverride = false,
+        activeVideoBitrateKbps = 0,
+        streamProtocolBadge = resolveProtocolBadge(startVideo),
+        droppedFramesCount = 0,
+        firstFrameLatencyMs = 0L,
+        capabilityWarning = assessment.warningMessage,
+      )
+    }
+
+    player.setMediaItems(mediaItems, clampedIndex, startPosition)
+    player.setPlaybackSpeed(initialSpeed)
+    player.prepare()
+    player.playWhenReady = true
+    sessionBridge.ensureSessionActive()
+  }
+
+  fun attachExternalSubtitle(
+    videoId: String,
+    attachment: ExternalSubtitleAttachment,
+    parsedCues: List<TimedTextCue>,
+    autoSelect: Boolean = true,
+  ) {
+    if (parsedCues.isNotEmpty()) {
+      putBoundedSubtitleCues(attachment.subtitleUri, parsedCues)
+    }
+    val existing = externalSubtitlesByVideo[videoId].orEmpty()
+    val updated =
+      buildList {
+        add(attachment)
+        existing.filterTo(this) { it.subtitleUri != attachment.subtitleUri }
+      }
+    externalSubtitlesByVideo[videoId] = updated
+
+    val currentVideo = _state.value.currentVideo
+    if (currentVideo?.id != videoId) return
+
+    val player = _exoPlayer ?: return
+    val currentIdx = player.currentMediaItemIndex.coerceIn(0, _state.value.queue.lastIndex)
+    val resumePos = player.currentPosition.coerceAtLeast(0L)
+    val wasPlaying = player.playWhenReady
+
+    if (autoSelect) {
+      pendingSelectExternalSubtitleUri = attachment.subtitleUri
+      player.trackSelectionParameters =
+        player.trackSelectionParameters.buildUpon().setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false).build()
+      _state.update {
+        it.copy(
+          subtitlesEnabled = true,
+          externalSubtitles = updated,
+          subtitleDelayMs = attachment.delayMs,
+        )
+      }
+    } else {
+      _state.update { it.copy(externalSubtitles = updated) }
+    }
+
+    val mediaItems = buildMediaItems(_state.value.queue)
+    player.setMediaItems(mediaItems, currentIdx, resumePos)
+    player.prepare()
+    player.playWhenReady = wasPlaying
+  }
+
+  fun cacheParsedExternalSubtitles(
+    videoId: String,
+    attachments: List<ExternalSubtitleAttachment>,
+    parsedByUri: Map<String, List<TimedTextCue>>,
+  ) {
+    parsedByUri.forEach { (uri, cues) -> putBoundedSubtitleCues(uri, cues) }
+    externalSubtitlesByVideo[videoId] = attachments
+    if (_state.value.currentVideo?.id == videoId) {
+      _state.update { state ->
+        state.copy(
+          externalSubtitles = attachments,
+          subtitleTracks =
+            _exoPlayer?.currentTracks?.let {
+              TrackInspector.extractSubtitleTracks(it, attachments)
+            } ?: state.subtitleTracks,
+        )
+      }
+    }
+  }
+
+  fun trimMemory(aggressive: Boolean) {
+    val activeVideoId = _state.value.currentVideo?.id
+    val activeSubUris =
+      activeVideoId?.let { externalSubtitlesByVideo[it] }.orEmpty().mapTo(HashSet()) { it.subtitleUri }
+    val subIterator = parsedCuesBySubtitleUri.entries.iterator()
+    while (subIterator.hasNext()) {
+      val entry = subIterator.next()
+      if (entry.key !in activeSubUris) {
+        subIterator.remove()
+      }
+    }
+    if (aggressive) {
+      externalSubtitlesByVideo.keys.retainAll(setOfNotNull(activeVideoId))
+      delayedCueQueue.clear()
+    }
+  }
+
+  private fun putBoundedSubtitleCues(uri: String, cues: List<TimedTextCue>) {
+    parsedCuesBySubtitleUri[uri] = cues
+    while (parsedCuesBySubtitleUri.size > MAX_CACHED_SUBTITLE_URIS) {
+      val eldestKey = parsedCuesBySubtitleUri.keys.firstOrNull() ?: break
+      parsedCuesBySubtitleUri.remove(eldestKey)
+    }
+  }
+
+  fun setPreferredAudioLanguage(languageCode: String?) {
+    val player = _exoPlayer ?: return
+    player.trackSelectionParameters =
+      player.trackSelectionParameters
+        .buildUpon()
+        .setPreferredAudioLanguage(languageCode)
+        .build()
+  }
+
+  fun selectAudioTrack(option: AudioTrackOption) {
+    val player = _exoPlayer ?: return
+    if (!option.isSupported) return
+    val group = player.currentTracks.groups.getOrNull(option.groupIndex) ?: return
+    if (group.type != C.TRACK_TYPE_AUDIO) return
+
+    player.trackSelectionParameters =
+      player.trackSelectionParameters
+        .buildUpon()
+        .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+        .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, option.trackIndex))
+        .build()
+    _state.update { it.copy(hasManualAudioOverride = true) }
+  }
+
+  fun resetAudioTrackToAuto() {
+    val player = _exoPlayer ?: return
+    player.trackSelectionParameters =
+      player.trackSelectionParameters
+        .buildUpon()
+        .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
+        .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+        .build()
+    _state.update { it.copy(hasManualAudioOverride = false) }
+  }
+
+  fun selectVideoQuality(option: VideoQualityOption) {
+    val player = _exoPlayer ?: return
+    if (!option.isSupported) return
+    val group = player.currentTracks.groups.getOrNull(option.groupIndex) ?: return
+    if (group.type != C.TRACK_TYPE_VIDEO) return
+
+    player.trackSelectionParameters =
+      player.trackSelectionParameters
+        .buildUpon()
+        .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
+        .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, option.trackIndex))
+        .build()
+    _state.update { it.copy(hasManualVideoQualityOverride = true) }
+  }
+
+  fun resetVideoQualityToAuto() {
+    val player = _exoPlayer ?: return
+    player.trackSelectionParameters =
+      player.trackSelectionParameters
+        .buildUpon()
+        .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
+        .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+        .build()
+    _state.update { it.copy(hasManualVideoQualityOverride = false) }
+  }
+
+  fun setSubtitlesEnabled(enabled: Boolean) {
+    val player = _exoPlayer
+    if (player != null) {
+      player.trackSelectionParameters =
+        player.trackSelectionParameters
+          .buildUpon()
+          .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !enabled)
+          .build()
+    }
+    if (!enabled) {
+      delayedCueQueue.clear()
+      _subtitleCues.value = emptyList()
+    }
+    _state.update { it.copy(subtitlesEnabled = enabled) }
+  }
+
+  fun selectSubtitleTrack(option: SubtitleTrackOption) {
+    if (!option.isSupported) return
+    val player = _exoPlayer ?: return
+    delayedCueQueue.clear()
+    _subtitleCues.value = emptyList()
+
+    val gIdx = option.groupIndex
+    val tIdx = option.trackIndex
+    if (gIdx != null && tIdx != null) {
+      applySubtitleOverride(player, player.currentTracks, option)
+    } else if (option.externalUri != null) {
+      val attachment =
+        _state.value.externalSubtitles.firstOrNull { it.subtitleUri == option.externalUri }
+      val currentId = _state.value.currentVideo?.id
+      if (attachment != null && currentId != null) {
+        val cached = parsedCuesBySubtitleUri[attachment.subtitleUri].orEmpty()
+        attachExternalSubtitle(currentId, attachment, cached, autoSelect = true)
+      }
+    }
+  }
+
+  private fun applySubtitleOverride(
+    player: ExoPlayer,
+    tracks: Tracks,
+    option: SubtitleTrackOption,
+  ) {
+    val groupIndex = option.groupIndex ?: return
+    val trackIndex = option.trackIndex ?: return
+    val group = tracks.groups.getOrNull(groupIndex) ?: return
+    if (group.type != C.TRACK_TYPE_TEXT) return
+
+    player.trackSelectionParameters =
+      player.trackSelectionParameters
+        .buildUpon()
+        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+        .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, trackIndex))
+        .build()
+
+    val delay =
+      option.externalUri?.let { uri ->
+        _state.value.externalSubtitles.firstOrNull { it.subtitleUri == uri }?.delayMs
+      } ?: 0L
+
+    _state.update { it.copy(subtitlesEnabled = true, subtitleDelayMs = delay) }
+  }
+
+  fun setSubtitleDelayMs(delayMs: Long) {
+    val selected = _state.value.subtitleTracks.firstOrNull { it.isSelected }
+    val minDelay = if (selected?.supportsNegativeDelay == true) -10_000L else 0L
+    val clamped = delayMs.coerceIn(minDelay, 10_000L)
+    delayedCueQueue.clear()
+    _state.update { it.copy(subtitleDelayMs = clamped) }
+
+    val pos = _exoPlayer?.currentPosition?.coerceAtLeast(0L) ?: _state.value.currentPositionMs
+    val parsed = activeParsedExternalCues()
+    if (!_state.value.subtitlesEnabled) {
+      _subtitleCues.value = emptyList()
+    } else if (parsed != null && clamped != 0L) {
+      _subtitleCues.value = SrtVttSynchronizer.lookupCues(parsed, pos, clamped)
+    } else if (clamped == 0L && _exoPlayer != null) {
+      _subtitleCues.value = _exoPlayer?.currentCues?.cues ?: emptyList()
+    } else {
+      _subtitleCues.value = emptyList()
+    }
+  }
+
+  fun togglePlayPause() {
+    val player = _exoPlayer ?: return
+    if (player.isPlaying) {
+      player.pause()
+    } else {
+      if (player.playbackState == Player.STATE_ENDED) {
+        player.seekTo(0L)
+      }
+      player.play()
+      sessionBridge.ensureSessionActive()
+    }
+  }
+
+  fun seekTo(positionMs: Long) {
+    val player = _exoPlayer ?: return
+    val maxDuration =
+      player.duration.takeIf { it > 0L } ?: _state.value.durationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
+    val target = positionMs.coerceIn(0L, maxDuration)
+    delayedCueQueue.clear()
+    player.seekTo(target)
+    lastTrackedPositionMs = target
+    _state.update { it.copy(currentPositionMs = target) }
+  }
+
+  fun seekBy(deltaMs: Long) {
+    val currentPos = _exoPlayer?.currentPosition ?: _state.value.currentPositionMs
+    seekTo(currentPos + deltaMs)
+  }
+
+  fun setPlaybackSpeed(speed: Float) {
+    val clamped = speed.coerceIn(0.25f, 3.0f)
+    _exoPlayer?.setPlaybackSpeed(clamped)
+    _state.update { it.copy(playbackSpeed = clamped) }
+  }
+
+  fun cycleRepeatMode() {
+    val nextMode =
+      when (_state.value.repeatMode) {
+        Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ONE
+        Player.REPEAT_MODE_ONE -> Player.REPEAT_MODE_ALL
+        else -> Player.REPEAT_MODE_OFF
+      }
+    _exoPlayer?.repeatMode = nextMode
+    _state.update { it.copy(repeatMode = nextMode) }
+  }
+
+  fun setAspectMode(mode: AspectResizeMode) {
+    _state.update { it.copy(aspectMode = mode) }
+  }
+
+  fun next() {
+    val player = _exoPlayer ?: return
+    if (player.hasNextMediaItem()) {
+      emitCurrentProgressSnapshot()
+      player.seekToNextMediaItem()
+      player.playWhenReady = true
+    }
+  }
+
+  fun previous() {
+    val player = _exoPlayer ?: return
+    if (player.currentPosition > 3_000L || !player.hasPreviousMediaItem()) {
+      seekTo(0L)
+    } else {
+      emitCurrentProgressSnapshot()
+      player.seekToPreviousMediaItem()
+      player.playWhenReady = true
+    }
+  }
+
+  fun retry() {
+    val snapshot = _state.value
+    val player = _exoPlayer
+    if (player != null && player.mediaItemCount > 0) {
+      val resumePos =
+        (player.currentPosition.takeIf { it > 0L } ?: snapshot.currentPositionMs).coerceAtLeast(0L)
+      _state.update {
+        it.copy(
+          playerError = null,
+          errorTitle = null,
+          canRetryWithSoftwareDecoder = false,
+          unsupportedTrackWarning = null,
+          isBuffering = true,
+        )
+      }
+      if (!snapshot.isCurrentItemLive && resumePos > 0L && player.currentPosition <= 0L) {
+        player.seekTo(resumePos)
+      }
+      player.prepare()
+      player.playWhenReady = true
+    } else if (snapshot.queue.isNotEmpty()) {
+      rebuildAndPrepareCurrentQueue(resumePosMs = snapshot.currentPositionMs)
+    }
+  }
+
+  fun retryWithSoftwareDecoder() {
+    val snapshot = _state.value
+    val resumePos =
+      (_exoPlayer?.currentPosition ?: snapshot.currentPositionMs).coerceAtLeast(0L)
+    codecSelector.preferSoftwareOnly = true
+    releasePlayerInternal(preserveState = true)
+    rebuildAndPrepareCurrentQueue(resumePosMs = resumePos)
+  }
+
+  fun pause() {
+    _exoPlayer?.pause()
+    emitCurrentProgressSnapshot()
+  }
+
+  fun pollPosition() {
+    val player = _exoPlayer ?: return
+    val pos = player.currentPosition.coerceAtLeast(0L)
+    val dur = player.duration.takeIf { it > 0L } ?: _state.value.durationMs
+    val bufferedPos = player.bufferedPosition.coerceAtLeast(0L)
+    val bufferedPct = player.bufferedPercentage.coerceIn(0, 100)
+    val isLive = player.isCurrentMediaItemLive
+    _state.value.currentVideo?.let { active ->
+      lastTrackedVideoId = active.id
+      lastTrackedPositionMs = pos
+      lastTrackedDurationMs = dur
+    }
+    _state.update {
+      it.copy(
+        currentPositionMs = pos,
+        durationMs = dur,
+        bufferedPositionMs = bufferedPos,
+        bufferedPercentage = bufferedPct,
+        isCurrentItemLive = isLive,
+        isPlaying = player.isPlaying,
+      )
+    }
+    syncSubtitlesAtPosition(pos)
+  }
+
+  private fun syncSubtitlesAtPosition(posMs: Long) {
+    val snapshot = _state.value
+    if (!snapshot.subtitlesEnabled) {
+      if (_subtitleCues.value.isNotEmpty()) _subtitleCues.value = emptyList()
+      return
+    }
+    val delayMs = snapshot.subtitleDelayMs
+    val parsed = activeParsedExternalCues()
+    if (parsed != null && delayMs != 0L) {
+      _subtitleCues.value = SrtVttSynchronizer.lookupCues(parsed, posMs, delayMs)
+    } else if (delayMs > 0L) {
+      _subtitleCues.value = delayedCueQueue.poll(posMs)
+    }
+  }
+
+  private fun activeParsedExternalCues(): List<TimedTextCue>? {
+    val selected = _state.value.subtitleTracks.firstOrNull { it.isSelected } ?: return null
+    val uri = selected.externalUri ?: return null
+    return parsedCuesBySubtitleUri[uri]
+  }
+
+  fun currentProgressSnapshot(): ProgressSnapshot? {
+    val video = _state.value.currentVideo ?: return null
+    val player = _exoPlayer
+    val pos = (player?.currentPosition ?: _state.value.currentPositionMs).coerceAtLeast(0L)
+    val dur =
+      player?.duration?.takeIf { it > 0L } ?: _state.value.durationMs.takeIf { it > 0L }
+        ?: video.durationMs
+    return ProgressSnapshot(videoId = video.id, positionMs = pos, durationMs = dur)
+  }
+
+  fun releasePlayer() {
+    emitCurrentProgressSnapshot()
+    codecSelector.preferSoftwareOnly = false
+    releasePlayerInternal(preserveState = false)
+    sessionBridge.releaseSession()
+  }
+
+  private fun applyInitialTrackPreferences(
+    player: ExoPlayer,
+    subtitlesEnabled: Boolean,
+    preferredAudioLanguage: String?,
+  ) {
+    val builder =
+      player.trackSelectionParameters
+        .buildUpon()
+        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !subtitlesEnabled)
+        .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+        .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+        .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+    if (!preferredAudioLanguage.isNullOrBlank()) {
+      builder.setPreferredAudioLanguage(preferredAudioLanguage)
+    } else {
+      builder.setPreferredAudioLanguage(null)
+    }
+    player.trackSelectionParameters = builder.build()
+  }
+
+  private fun rebuildAndPrepareCurrentQueue(resumePosMs: Long) {
+    val snapshot = _state.value
+    if (snapshot.queue.isEmpty()) return
+    val clampedIndex = snapshot.currentIndex.coerceIn(0, snapshot.queue.lastIndex)
+    val player = acquirePlayer()
+    val mediaItems = buildMediaItems(snapshot.queue)
+
+    _state.update {
+      it.copy(
+        playerError = null,
+        errorTitle = null,
+        canRetryWithSoftwareDecoder = false,
+        unsupportedTrackWarning = null,
+        decoderMode =
+          if (codecSelector.preferSoftwareOnly) DecoderMode.SOFTWARE_FALLBACK
+          else DecoderMode.HARDWARE_PREFERRED,
+      )
+    }
+
+    player.setMediaItems(mediaItems, clampedIndex, resumePosMs.coerceAtLeast(0L))
+    player.setPlaybackSpeed(snapshot.playbackSpeed)
+    player.prepare()
+    player.playWhenReady = true
+  }
+
+  private fun releasePlayerInternal(preserveState: Boolean) {
+    val player = _exoPlayer ?: return
+    playRequestStartedElapsedMs = 0L
+    player.removeListener(playerListener)
+    player.removeAnalyticsListener(analyticsListener)
+    player.clearVideoSurface()
+    player.stop()
+    player.clearMediaItems()
+    player.release()
+    _exoPlayer = null
+    _playerFlow.value = null
+    delayedCueQueue.clear()
+    _subtitleCues.value = emptyList()
+    if (!preserveState) {
+      parsedCuesBySubtitleUri.clear()
+      externalSubtitlesByVideo.clear()
+    }
+    _state.update {
+      if (preserveState) {
+        it.copy(isPlaying = false, isBuffering = false)
+      } else {
+        PlayerPlaybackState(
+          playbackSpeed = it.playbackSpeed,
+          repeatMode = it.repeatMode,
+          aspectMode = it.aspectMode,
+          subtitlesEnabled = it.subtitlesEnabled,
+        )
+      }
+    }
+  }
+
+  private fun emitCurrentProgressSnapshot() {
+    currentProgressSnapshot()?.let { _progressSnapshots.tryEmit(it) }
+  }
+
+  private fun emitLastTrackedSnapshot() {
+    val id = lastTrackedVideoId ?: return
+    _progressSnapshots.tryEmit(
+      ProgressSnapshot(
+        videoId = id,
+        positionMs = lastTrackedPositionMs.coerceAtLeast(0L),
+        durationMs = lastTrackedDurationMs.coerceAtLeast(0L),
+      )
+    )
+  }
+
+  private fun resolveProtocolBadge(video: VideoItem?): String? {
+    if (video == null || video.sourceType != VideoSourceType.NETWORK_STREAM) return null
+    return NetworkStreamUrlValidator.detectProtocolBadge(video.uri, video.mimeType)
+  }
+
+  internal fun buildMediaItems(videos: List<VideoItem>): List<MediaItem> =
+    videos.map { video ->
+      val externals = externalSubtitlesByVideo[video.id].orEmpty()
+      val subConfigs =
+        externals.mapIndexed { idx, attachment ->
+          MediaItem.SubtitleConfiguration.Builder(Uri.parse(attachment.subtitleUri))
+            .setId(attachment.subtitleUri)
+            .setMimeType(attachment.mimeType)
+            .setLanguage(attachment.language)
+            .setLabel(attachment.displayName)
+            .setSelectionFlags(if (idx == 0) C.SELECTION_FLAG_DEFAULT else 0)
+            .build()
+        }
+      val builder =
+        MediaItem.Builder()
+          .setMediaId(video.id)
+          .setUri(Uri.parse(video.uri))
+          .setSubtitleConfigurations(subConfigs)
+          .setMediaMetadata(
+            MediaMetadata.Builder()
+              .setTitle(video.title)
+              .setArtist(video.folderName)
+              .setSubtitle(video.folderName)
+              .setMediaType(MediaMetadata.MEDIA_TYPE_VIDEO)
+              .build()
+          )
+
+      if (video.sourceType == VideoSourceType.NETWORK_STREAM) {
+        when (val validated = NetworkStreamUrlValidator.validate(video.uri)) {
+          is StreamUrlValidationResult.Valid -> {
+            validated.protocol.media3MimeType?.let { builder.setMimeType(it) }
+          }
+          is StreamUrlValidationResult.Invalid -> {
+            if (video.mimeType == MimeTypes.APPLICATION_M3U8 || video.mimeType == MimeTypes.APPLICATION_MPD) {
+              builder.setMimeType(video.mimeType)
+            }
+          }
+        }
+      }
+
+      builder.build()
+    }
+
+  companion object {
+    private const val MAX_CACHED_SUBTITLE_URIS = 8
+  }
+}

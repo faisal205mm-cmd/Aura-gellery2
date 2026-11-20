@@ -1,0 +1,425 @@
+package com.example.data.repository
+
+import android.net.Uri
+import androidx.room.withTransaction
+import com.example.data.mapper.toDomain
+import com.example.data.mapper.toEntity
+import com.example.database.AuraDatabase
+import com.example.database.dao.FavoriteDao
+import com.example.database.dao.PlaybackHistoryDao
+import com.example.database.dao.ResumePositionDao
+import com.example.database.dao.VideoDao
+import com.example.database.entity.FavoriteEntity
+import com.example.database.entity.ResumePositionEntity
+import com.example.database.entity.VideoEntity
+import com.example.domain.model.VideoItem
+import com.example.domain.repository.VideoRepository
+import com.example.media.MediaMetadataExtractor
+import com.example.media.MediaStoreVideoDataSource
+import com.example.utils.AppError
+import com.example.utils.AppResult
+import com.example.utils.ErrorHandler
+import com.example.utils.IoDispatcher
+import com.example.utils.safeCall
+import javax.inject.Inject
+import javax.inject.Singleton
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+
+@Singleton
+class VideoRepositoryImpl
+private constructor(
+  private val database: AuraDatabase?,
+  private val videoDao: VideoDao,
+  private val playbackHistoryDao: PlaybackHistoryDao,
+  private val favoriteDao: FavoriteDao,
+  private val resumePositionDao: ResumePositionDao,
+  private val metadataExtractor: MediaMetadataExtractor,
+  private val mediaStoreDataSource: MediaStoreVideoDataSource,
+  private val errorHandler: ErrorHandler,
+  private val ioDispatcher: CoroutineDispatcher,
+  @Suppress("UNUSED_PARAMETER") internalMarker: Byte,
+) : VideoRepository {
+
+  @Inject
+  constructor(
+    database: AuraDatabase,
+    videoDao: VideoDao,
+    playbackHistoryDao: PlaybackHistoryDao,
+    favoriteDao: FavoriteDao,
+    resumePositionDao: ResumePositionDao,
+    metadataExtractor: MediaMetadataExtractor,
+    mediaStoreDataSource: MediaStoreVideoDataSource,
+    errorHandler: ErrorHandler,
+    @IoDispatcher ioDispatcher: CoroutineDispatcher,
+  ) : this(
+    database = database,
+    videoDao = videoDao,
+    playbackHistoryDao = playbackHistoryDao,
+    favoriteDao = favoriteDao,
+    resumePositionDao = resumePositionDao,
+    metadataExtractor = metadataExtractor,
+    mediaStoreDataSource = mediaStoreDataSource,
+    errorHandler = errorHandler,
+    ioDispatcher = ioDispatcher,
+    internalMarker = 0,
+  )
+
+  constructor(
+    videoDao: VideoDao,
+    playbackHistoryDao: PlaybackHistoryDao,
+    favoriteDao: FavoriteDao,
+    resumePositionDao: ResumePositionDao,
+    metadataExtractor: MediaMetadataExtractor,
+    mediaStoreDataSource: MediaStoreVideoDataSource,
+    errorHandler: ErrorHandler,
+    ioDispatcher: CoroutineDispatcher,
+  ) : this(
+    database = null,
+    videoDao = videoDao,
+    playbackHistoryDao = playbackHistoryDao,
+    favoriteDao = favoriteDao,
+    resumePositionDao = resumePositionDao,
+    metadataExtractor = metadataExtractor,
+    mediaStoreDataSource = mediaStoreDataSource,
+    errorHandler = errorHandler,
+    ioDispatcher = ioDispatcher,
+    internalMarker = 0,
+  )
+
+  private val syncMutex = Mutex()
+
+  private suspend inline fun <T> runInTransaction(crossinline block: suspend () -> T): T {
+    val db = database
+    return if (db != null) {
+      db.withTransaction { block() }
+    } else {
+      block()
+    }
+  }
+
+  override fun observeAllVideos(): Flow<List<VideoItem>> =
+    combine(
+      videoDao.observeAllVideos(),
+      favoriteDao.observeFavoriteIds(),
+      resumePositionDao.observeAll(),
+      playbackHistoryDao.observeAll(),
+    ) { entities, favoriteIds, resumeList, historyList ->
+      val favSet = favoriteIds.toHashSet()
+      val resumeMap = resumeList.associateBy { it.videoId }
+      val historyMap = historyList.associateBy { it.videoId }
+      entities.map { entity ->
+        mergeEntityWithNormalizedTables(
+          entity = entity,
+          isFavoriteOverride = entity.id in favSet || entity.isFavorite,
+          resumePos = resumeMap[entity.id]?.positionMs,
+          historyPlayedAt = historyMap[entity.id]?.playedAtMs,
+        )
+      }
+    }
+
+  override fun observeVideoById(videoId: String): Flow<VideoItem?> =
+    combine(
+      videoDao.observeVideoById(videoId),
+      favoriteDao.observeFavoriteIds(),
+      resumePositionDao.observeAll(),
+      playbackHistoryDao.observeAll(),
+    ) { entity, favoriteIds, resumeList, historyList ->
+      entity?.let {
+        mergeEntityWithNormalizedTables(
+          entity = it,
+          isFavoriteOverride = it.id in favoriteIds || it.isFavorite,
+          resumePos = resumeList.firstOrNull { r -> r.videoId == it.id }?.positionMs,
+          historyPlayedAt = historyList.firstOrNull { h -> h.videoId == it.id }?.playedAtMs,
+        )
+      }
+    }
+
+  override suspend fun getVideoById(videoId: String): VideoItem? =
+    withContext(ioDispatcher) {
+      val entity = videoDao.getVideoById(videoId) ?: return@withContext null
+      val isFav = entity.isFavorite || favoriteDao.getByVideoId(videoId) != null
+      val resumePos = resumePositionDao.getByVideoId(videoId)?.positionMs
+      val historyAt = playbackHistoryDao.getByVideoId(videoId)?.playedAtMs
+      mergeEntityWithNormalizedTables(entity, isFav, resumePos, historyAt)
+    }
+
+  private fun mergeEntityWithNormalizedTables(
+    entity: VideoEntity,
+    isFavoriteOverride: Boolean,
+    resumePos: Long?,
+    historyPlayedAt: Long?,
+  ): VideoItem {
+    val domain = entity.toDomain()
+    return domain.copy(
+      isFavorite = isFavoriteOverride,
+      lastPlayedPositionMs = resumePos ?: domain.lastPlayedPositionMs,
+      lastPlayedAtMs = historyPlayedAt ?: domain.lastPlayedAtMs,
+    )
+  }
+
+  override suspend fun syncMediaStoreLibrary(): AppResult<Int> {
+    val result =
+      withContext(ioDispatcher) {
+        syncMutex.withLock {
+          safeCall {
+            val existingMediaStoreMap =
+              videoDao.getAllMediaStoreVideos().associateBy { it.uri }
+            val activeUris = HashSet<String>()
+
+            mediaStoreDataSource.scanAllAccessibleVideos(
+              pageSize = MediaStoreVideoDataSource.DEFAULT_SCAN_PAGE_SIZE,
+              onPageDiscovered = { pageItems ->
+                val mergedEntities =
+                  pageItems.map { fresh ->
+                    activeUris.add(fresh.uri)
+                    val existing =
+                      existingMediaStoreMap[fresh.uri] ?: videoDao.getVideoByUri(fresh.uri)
+                    if (existing != null) {
+                      fresh
+                        .copy(
+                          id = existing.id,
+                          lastPlayedPositionMs = existing.lastPlayedPositionMs,
+                          lastPlayedAtMs = existing.lastPlayedAtMs,
+                          isFavorite = existing.isFavorite,
+                        )
+                        .toEntity()
+                    } else {
+                      fresh.toEntity()
+                    }
+                  }
+                videoDao.upsertVideos(mergedEntities)
+              },
+            )
+
+            val staleIds =
+              existingMediaStoreMap.values
+                .filter { it.uri !in activeUris }
+                .map { it.id }
+            if (staleIds.isNotEmpty()) {
+              runInTransaction {
+                staleIds.chunked(200).forEach { batch ->
+                  videoDao.deleteVideosByIds(batch)
+                  playbackHistoryDao.deleteByVideoIds(batch)
+                  favoriteDao.deleteByVideoIds(batch)
+                  resumePositionDao.deleteByVideoIds(batch)
+                }
+              }
+            }
+
+            activeUris.size
+          }
+        }
+      }
+    if (result is AppResult.Error) errorHandler.report(result.error)
+    return result
+  }
+
+  override suspend fun importLocalVideos(
+    uris: List<Uri>,
+    persistPermission: Boolean,
+  ): AppResult<List<VideoItem>> {
+    if (uris.isEmpty()) return AppResult.Success(emptyList())
+    val result =
+      withContext(ioDispatcher) {
+        syncMutex.withLock {
+          safeCall {
+            val distinctUris = uris.distinctBy { it.toString() }
+            val imported =
+              distinctUris.map { uri ->
+                val existing = videoDao.getVideoByUri(uri.toString())
+                val extracted = metadataExtractor.extractFromLocalUri(uri, persistPermission)
+                if (existing != null) {
+                  val isFav =
+                    existing.isFavorite || favoriteDao.getByVideoId(existing.id) != null
+                  val resumePos =
+                    resumePositionDao.getByVideoId(existing.id)?.positionMs
+                      ?: existing.lastPlayedPositionMs
+                  val historyAt =
+                    playbackHistoryDao.getByVideoId(existing.id)?.playedAtMs
+                      ?: existing.lastPlayedAtMs
+                  extracted.copy(
+                    id = existing.id,
+                    dateAddedMs = existing.dateAddedMs,
+                    lastPlayedPositionMs = resumePos,
+                    lastPlayedAtMs = historyAt,
+                    isFavorite = isFav,
+                  )
+                } else {
+                  extracted
+                }
+              }
+            videoDao.upsertVideos(imported.map { it.toEntity() })
+            imported
+          }
+        }
+      }
+    if (result is AppResult.Error) errorHandler.report(result.error)
+    return result
+  }
+
+  override suspend fun addNetworkStream(url: String, title: String?): AppResult<VideoItem> {
+    val validation = com.example.player.NetworkStreamUrlValidator.validate(url)
+    if (validation is com.example.player.StreamUrlValidationResult.Invalid) {
+      val validationError = AppError.Validation(validation.reason)
+      errorHandler.report(validationError)
+      return AppResult.Error(validationError)
+    }
+    val trimmed = (validation as com.example.player.StreamUrlValidationResult.Valid).normalizedUrl
+
+    val result =
+      withContext(ioDispatcher) {
+        syncMutex.withLock {
+          safeCall {
+            val existing = videoDao.getVideoByUri(trimmed)
+            val item =
+              metadataExtractor.createNetworkStreamItem(trimmed, title).let { fresh ->
+                if (existing != null) {
+                  val isFav =
+                    existing.isFavorite || favoriteDao.getByVideoId(existing.id) != null
+                  val resumePos =
+                    resumePositionDao.getByVideoId(existing.id)?.positionMs
+                      ?: existing.lastPlayedPositionMs
+                  val historyAt =
+                    playbackHistoryDao.getByVideoId(existing.id)?.playedAtMs
+                      ?: existing.lastPlayedAtMs
+                  fresh.copy(
+                    id = existing.id,
+                    dateAddedMs = existing.dateAddedMs,
+                    lastPlayedPositionMs = resumePos,
+                    lastPlayedAtMs = historyAt,
+                    isFavorite = isFav,
+                  )
+                } else {
+                  fresh
+                }
+              }
+            videoDao.upsertVideo(item.toEntity())
+            item
+          }
+        }
+      }
+    if (result is AppResult.Error) errorHandler.report(result.error)
+    return result
+  }
+
+  override suspend fun toggleFavorite(videoId: String, isFavorite: Boolean): AppResult<Unit> {
+    val result =
+      withContext(ioDispatcher) {
+        safeCall {
+          runInTransaction {
+            videoDao.updateFavorite(videoId, isFavorite)
+            if (isFavorite) {
+              favoriteDao.upsert(FavoriteEntity(videoId = videoId))
+            } else {
+              favoriteDao.deleteByVideoId(videoId)
+            }
+          }
+        }
+      }
+    if (result is AppResult.Error) errorHandler.report(result.error)
+    return result
+  }
+
+  override suspend fun updatePlaybackProgress(
+    videoId: String,
+    positionMs: Long,
+    durationMs: Long,
+  ): AppResult<Unit> {
+    val result =
+      withContext(ioDispatcher) {
+        safeCall {
+          val safePosition = positionMs.coerceAtLeast(0L)
+          val safeDuration = durationMs.coerceAtLeast(0L)
+          val now = System.currentTimeMillis()
+          runInTransaction {
+            videoDao.updatePlaybackProgress(
+              videoId = videoId,
+              positionMs = safePosition,
+              durationMs = safeDuration,
+              playedAtMs = now,
+            )
+            resumePositionDao.upsert(
+              ResumePositionEntity(
+                videoId = videoId,
+                positionMs = safePosition,
+                durationMs = safeDuration,
+                updatedAtMs = now,
+              )
+            )
+            playbackHistoryDao.recordPlayback(
+              videoId = videoId,
+              positionMs = safePosition,
+              durationMs = safeDuration,
+              playedAtMs = now,
+            )
+          }
+        }
+      }
+    if (result is AppResult.Error) errorHandler.report(result.error)
+    return result
+  }
+
+  override suspend fun renameVideo(videoId: String, newTitle: String): AppResult<Unit> {
+    val cleanTitle = newTitle.trim()
+    if (cleanTitle.isEmpty()) {
+      val err = AppError.Validation("Video title cannot be empty.")
+      errorHandler.report(err)
+      return AppResult.Error(err)
+    }
+    val result =
+      withContext(ioDispatcher) { safeCall { videoDao.renameVideo(videoId, cleanTitle) } }
+    if (result is AppResult.Error) errorHandler.report(result.error)
+    return result
+  }
+
+  override suspend fun removeVideo(videoId: String): AppResult<Unit> {
+    val result =
+      withContext(ioDispatcher) {
+        safeCall {
+          runInTransaction {
+            videoDao.deleteVideoById(videoId)
+            playbackHistoryDao.deleteByVideoId(videoId)
+            favoriteDao.deleteByVideoId(videoId)
+            resumePositionDao.deleteByVideoId(videoId)
+          }
+        }
+      }
+    if (result is AppResult.Error) errorHandler.report(result.error)
+    return result
+  }
+
+  override suspend fun clearVideoHistory(videoId: String): AppResult<Unit> {
+    val result =
+      withContext(ioDispatcher) {
+        safeCall {
+          runInTransaction {
+            videoDao.clearVideoHistory(videoId)
+            playbackHistoryDao.deleteByVideoId(videoId)
+            resumePositionDao.deleteByVideoId(videoId)
+          }
+        }
+      }
+    if (result is AppResult.Error) errorHandler.report(result.error)
+    return result
+  }
+
+  override suspend fun clearWatchHistory(): AppResult<Unit> {
+    val result =
+      withContext(ioDispatcher) {
+        safeCall {
+          runInTransaction {
+            videoDao.clearWatchHistory()
+            playbackHistoryDao.clearAll()
+            resumePositionDao.clearAll()
+          }
+        }
+      }
+    if (result is AppResult.Error) errorHandler.report(result.error)
+    return result
+  }
+}

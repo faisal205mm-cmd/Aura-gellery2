@@ -1,0 +1,122 @@
+package com.example.ui.stream
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.domain.model.VideoItem
+import com.example.domain.model.VideoSourceType
+import com.example.domain.repository.VideoRepository
+import com.example.player.NetworkStreamUrlValidator
+import com.example.player.StreamUrlValidationResult
+import com.example.utils.AppResult
+import dagger.hilt.android.lifecycle.HiltViewModel
+import javax.inject.Inject
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+data class NetworkStreamUiState(
+  val urlInput: String = "",
+  val titleInput: String = "",
+  val validation: StreamUrlValidationResult? = null,
+  val inlineError: String? = null,
+  val isSubmitting: Boolean = false,
+  val recentStreams: List<VideoItem> = emptyList(),
+)
+
+@HiltViewModel
+class NetworkStreamViewModel
+@Inject
+constructor(
+  private val videoRepository: VideoRepository,
+) : ViewModel() {
+
+  private data class DraftState(
+    val urlInput: String = "",
+    val titleInput: String = "",
+    val inlineError: String? = null,
+    val isSubmitting: Boolean = false,
+  )
+
+  private val draft = MutableStateFlow(DraftState())
+
+  private val recentStreamsFlow =
+    videoRepository.observeAllVideos().map { videos ->
+      videos
+        .filter { it.sourceType == VideoSourceType.NETWORK_STREAM }
+        .sortedWith(
+          compareByDescending<VideoItem> { it.lastPlayedAtMs != null }
+            .thenByDescending { it.lastPlayedAtMs ?: 0L }
+            .thenByDescending { it.dateAddedMs }
+        )
+    }
+
+  val uiState: StateFlow<NetworkStreamUiState> =
+    combine(draft, recentStreamsFlow) { form, streams ->
+      val liveValidation =
+        if (form.urlInput.isBlank()) null
+        else NetworkStreamUrlValidator.validate(form.urlInput)
+      NetworkStreamUiState(
+        urlInput = form.urlInput,
+        titleInput = form.titleInput,
+        validation = liveValidation,
+        inlineError = form.inlineError,
+        isSubmitting = form.isSubmitting,
+        recentStreams = streams,
+      )
+    }.stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.WhileSubscribed(5_000),
+      initialValue = NetworkStreamUiState(),
+    )
+
+  fun onUrlChanged(value: String) {
+    draft.update { it.copy(urlInput = value, inlineError = null) }
+  }
+
+  fun onTitleChanged(value: String) {
+    draft.update { it.copy(titleInput = value) }
+  }
+
+  fun clearUrl() {
+    draft.update { it.copy(urlInput = "", inlineError = null) }
+  }
+
+  fun submitAndPlay(onStreamReady: (videoId: String) -> Unit) {
+    val snapshot = draft.value
+    when (val validation = NetworkStreamUrlValidator.validate(snapshot.urlInput)) {
+      is StreamUrlValidationResult.Invalid -> {
+        draft.update { it.copy(inlineError = validation.reason) }
+      }
+      is StreamUrlValidationResult.Valid -> {
+        if (snapshot.isSubmitting) return
+        viewModelScope.launch {
+          draft.update { it.copy(isSubmitting = true, inlineError = null) }
+          val customTitle = snapshot.titleInput.trim().takeIf { it.isNotEmpty() }
+          when (val result = videoRepository.addNetworkStream(validation.normalizedUrl, customTitle)) {
+            is AppResult.Success -> {
+              draft.value = DraftState()
+              onStreamReady(result.data.id)
+            }
+            is AppResult.Error -> {
+              draft.update {
+                it.copy(
+                  isSubmitting = false,
+                  inlineError = result.error.message,
+                )
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  fun removeStream(videoId: String) {
+    viewModelScope.launch { videoRepository.removeVideo(videoId) }
+  }
+}
