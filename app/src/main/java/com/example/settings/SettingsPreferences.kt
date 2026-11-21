@@ -35,4 +35,5 @@ object SettingsKeys {
   val SUBTITLE_TEXT_COLOR = stringPreferencesKey("subtitle_text_color")
   val SUBTITLE_BACKGROUND_STYLE = stringPreferencesKey("subtitle_background_style")
   val PREFERRED_AUDIO_LANGUAGE = stringPreferencesKey("preferred_audio_language")
+  val PREFER_SOFTWARE_DECODER = booleanPreferencesKey("prefer_software_decoder")
 }

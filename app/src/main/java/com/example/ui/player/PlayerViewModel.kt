@@ -177,6 +177,7 @@ constructor(
             } else {
               emptyMap()
             },
+          preferSoftwareDecoder = currentSettings.preferSoftwareDecoder,
         )
       }
       isLoadingSource.value = false
@@ -392,6 +393,11 @@ constructor(
   fun retry() = playerManager.retry()
 
   fun retryWithSoftwareDecoder() = playerManager.retryWithSoftwareDecoder()
+
+  fun setPreferSoftwareDecoder(enabled: Boolean) {
+    playerManager.setPreferSoftwareDecoder(enabled)
+    viewModelScope.launch { settingsRepository.setPreferSoftwareDecoder(enabled) }
+  }
 
   fun switchToTextureViewFallback(reason: String) =
     playerManager.switchToTextureViewFallback(reason)

@@ -176,7 +176,7 @@ object PlayerModule {
           .setSeekForwardIncrementMs(10_000L)
           .build()
           .also { exoPlayer ->
-            exoPlayer.addAnalyticsListener(EventLogger(trackSelector, EVENT_LOGGER_TAG))
+            exoPlayer.addAnalyticsListener(EventLogger(EVENT_LOGGER_TAG))
           }
       }
     }

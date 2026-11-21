@@ -92,6 +92,7 @@ constructor(
             } ?: SubtitleBackgroundStyle.TRANSLUCENT,
           preferredAudioLanguage =
             prefs[SettingsKeys.PREFERRED_AUDIO_LANGUAGE]?.takeIf { it.isNotBlank() },
+          preferSoftwareDecoder = prefs[SettingsKeys.PREFER_SOFTWARE_DECODER] ?: true,
         )
       }
 
@@ -198,6 +199,10 @@ constructor(
         prefs[SettingsKeys.PREFERRED_AUDIO_LANGUAGE] = languageCode.lowercase()
       }
     }
+  }
+
+  override suspend fun setPreferSoftwareDecoder(enabled: Boolean) {
+    updatePreference { it[SettingsKeys.PREFER_SOFTWARE_DECODER] = enabled }
   }
 
   override suspend fun resetToDefaults() {

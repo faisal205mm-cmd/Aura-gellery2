@@ -1498,6 +1498,11 @@ fun PlayerScreen(
       firstFrameLatencyMs = playback.firstFrameLatencyMs,
       videoDiagnostics = playback.videoDiagnostics,
       onSwitchSurfaceMode = { nextMode -> viewModel.setSurfaceMode(nextMode) },
+      preferSoftwareDecoder = uiState.settings.preferSoftwareDecoder,
+      onToggleSoftwareDecoder = { useSw ->
+        showInfoSheet = false
+        viewModel.setPreferSoftwareDecoder(useSw)
+      },
       onDismiss = { showInfoSheet = false },
     )
   }

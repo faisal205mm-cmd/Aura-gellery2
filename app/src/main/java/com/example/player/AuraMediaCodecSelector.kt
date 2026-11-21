@@ -11,7 +11,8 @@ import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegLibrary
 @OptIn(UnstableApi::class)
 class AuraMediaCodecSelector : MediaCodecSelector {
 
-  @Volatile var preferSoftwareOnly: Boolean = false
+  @Volatile var preferSoftwareOnly: Boolean = true
+  @Volatile var strictSoftwareOnly: Boolean = false
 
   override fun getDecoderInfos(
     mimeType: String,
@@ -40,13 +41,21 @@ class AuraMediaCodecSelector : MediaCodecSelector {
     if (resolvedDecoders.isEmpty()) return resolvedDecoders
 
     val (software, hardware) = resolvedDecoders.partition { isSoftwareCodec(it) }
-    return if (preferSoftwareOnly) {
-      software.toMutableList()
-    } else {
-      // Strictly prefer hardware-accelerated decoders first, keeping OS software codecs as fallback.
-      ArrayList<MediaCodecInfo>(resolvedDecoders.size).apply {
-        addAll(hardware)
-        addAll(software)
+    return when {
+      preferSoftwareOnly && strictSoftwareOnly -> software.toMutableList()
+      preferSoftwareOnly -> {
+        // Put OS software decoders first and retain hardware codecs only as safety fallback
+        ArrayList<MediaCodecInfo>(resolvedDecoders.size).apply {
+          addAll(software)
+          addAll(hardware)
+        }
+      }
+      else -> {
+        // Prefer hardware-accelerated decoders first, keeping OS software codecs as fallback.
+        ArrayList<MediaCodecInfo>(resolvedDecoders.size).apply {
+          addAll(hardware)
+          addAll(software)
+        }
       }
     }
   }
@@ -137,9 +146,9 @@ class AuraMediaCodecSelector : MediaCodecSelector {
       val version = bundledFfmpegVersion()
       return if (isBundledFfmpegAvailable()) {
         val verLabel = version?.let { "FFmpeg $it" } ?: "FFmpeg native"
-        "$verLabel active • H.264, HEVC, VP8/VP9, MPEG-2 + AAC, AC-3, E-AC-3, DTS, TrueHD, FLAC"
+        "$verLabel active • Universal SW decoding (H.264, HEVC, VP8/VP9, MPEG-2, AC-3, E-AC-3, DTS, TrueHD, AAC, FLAC, Opus)"
       } else {
-        "NextLib FFmpeg SW Extension ready • H.264, HEVC, VP8/VP9, MPEG-2 + AC-3, E-AC-3, DTS, TrueHD"
+        "NextLib FFmpeg SW Extension ready • Universal SW video & audio decoding across supported formats"
       }
     }
 

@@ -307,6 +307,21 @@ fun SettingsScreen(
             )
           }
           HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+          ListItem(
+            headlineContent = { Text("Use Software Decoder (FFmpeg)") },
+            supportingContent = {
+              Text("Decode video and audio with the bundled FFmpeg software decoder for maximum compatibility")
+            },
+            leadingContent = { Icon(Icons.Outlined.Tune, contentDescription = null) },
+            trailingContent = {
+              Switch(
+                checked = settings.preferSoftwareDecoder,
+                onCheckedChange = viewModel::setPreferSoftwareDecoder,
+                modifier = Modifier.testTag("prefer_software_decoder_switch"),
+              )
+            },
+          )
+          HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
 
           Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {

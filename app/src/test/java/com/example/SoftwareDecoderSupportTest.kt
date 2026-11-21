@@ -5,18 +5,20 @@ import android.os.Handler
 import android.os.Looper
 import androidx.annotation.OptIn
 import androidx.media3.common.C
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioRendererEventListener
-import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.metadata.MetadataOutput
 import androidx.media3.exoplayer.text.TextOutput
 import androidx.media3.exoplayer.video.VideoRendererEventListener
 import androidx.test.core.app.ApplicationProvider
+import com.example.domain.model.PlaybackSettings
 import com.example.player.AuraMediaCodecSelector
 import com.example.player.PlayerModule
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegAudioRenderer
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegLibrary
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegVideoRenderer
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory
 import org.junit.Assert.assertEquals
@@ -43,7 +45,16 @@ class SoftwareDecoderSupportTest {
   }
 
   @Test
-  fun `PlayerModule uses NextRenderersFactory and toggles extension renderer priority with preferSoftwareOnly`() {
+  fun `Software decoder is enabled by default and places NextLib FFmpeg renderers first`() {
+    assertTrue(
+      "Expected PlaybackSettings().preferSoftwareDecoder to default to true",
+      PlaybackSettings().preferSoftwareDecoder,
+    )
+    assertTrue(
+      "Expected AuraMediaCodecSelector().preferSoftwareOnly to default to true",
+      codecSelector.preferSoftwareOnly,
+    )
+
     assertEquals(
       DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON,
       PlayerModule.resolveExtensionRendererMode(preferSoftwareOnly = false),
@@ -53,14 +64,15 @@ class SoftwareDecoderSupportTest {
       PlayerModule.resolveExtensionRendererMode(preferSoftwareOnly = true),
     )
 
-    val factory = PlayerModule.createRenderersFactory(context, codecSelector)
+    // Default factory uses EXTENSION_RENDERER_MODE_PREFER -> FfmpegVideoRenderer & FfmpegAudioRenderer primary
+    val defaultFactory = PlayerModule.createRenderersFactory(context, codecSelector)
     assertTrue(
       "Expected NextRenderersFactory to be wired for bundled SW decoding",
-      factory is NextRenderersFactory,
+      defaultFactory is NextRenderersFactory,
     )
 
-    val renderers =
-      factory.createRenderers(
+    val defaultRenderers =
+      defaultFactory.createRenderers(
         Handler(Looper.getMainLooper()),
         object : VideoRendererEventListener {},
         object : AudioRendererEventListener {},
@@ -70,38 +82,53 @@ class SoftwareDecoderSupportTest {
 
     assertTrue(
       "Expected FfmpegVideoRenderer in created ExoPlayer renderers",
-      renderers.any { it is FfmpegVideoRenderer },
+      defaultRenderers.any { it.name == "FfmpegVideoRenderer" },
     )
     assertTrue(
       "Expected FfmpegAudioRenderer in created ExoPlayer renderers",
-      renderers.any { it is FfmpegAudioRenderer },
+      defaultRenderers.any { it is FfmpegAudioRenderer },
+    )
+    val defaultFirstVideoIdx = defaultRenderers.indexOfFirst { it.trackType == C.TRACK_TYPE_VIDEO }
+    assertEquals(
+      "FfmpegVideoRenderer",
+      defaultRenderers.getOrNull(defaultFirstVideoIdx)?.name,
     )
 
-    // When preferSoftwareOnly = true, FfmpegVideoRenderer must precede MediaCodec video renderer
-    codecSelector.preferSoftwareOnly = true
-    val swFirstFactory = PlayerModule.createRenderersFactory(context, codecSelector)
-    val swFirstRenderers =
-      swFirstFactory.createRenderers(
+    // Switching preferSoftwareOnly = false moves MediaCodec video renderer ahead of FfmpegVideoRenderer
+    codecSelector.preferSoftwareOnly = false
+    val hwFirstFactory = PlayerModule.createRenderersFactory(context, codecSelector)
+    val hwFirstRenderers =
+      hwFirstFactory.createRenderers(
         Handler(Looper.getMainLooper()),
         object : VideoRendererEventListener {},
         object : AudioRendererEventListener {},
         TextOutput { _ -> },
         MetadataOutput { _ -> },
       )
-    val firstVideoIdx = swFirstRenderers.indexOfFirst { it.trackType == C.TRACK_TYPE_VIDEO }
-    assertTrue(
-      "Expected FfmpegVideoRenderer as primary video renderer in software-preferred mode",
-      swFirstRenderers.getOrNull(firstVideoIdx) is FfmpegVideoRenderer,
+    val hwFirstVideoIdx = hwFirstRenderers.indexOfFirst { it.trackType == C.TRACK_TYPE_VIDEO }
+    assertFalse(
+      "Expected MediaCodecVideoRenderer first when preferSoftwareOnly = false",
+      hwFirstRenderers.getOrNull(hwFirstVideoIdx)?.name == "FfmpegVideoRenderer",
     )
   }
 
   @Test
-  fun `AuraMediaCodecSelector classifies bundled FFmpeg decoder names as software and builds ExoPlayer cleanly`() {
-    assertTrue(AuraMediaCodecSelector.isFfmpegDecoderName("ffmpeg7.1.1-h264"))
-    assertTrue(AuraMediaCodecSelector.isFfmpegDecoderName("ffmpeg-hevc"))
+  fun `NextLib 1_11_1 bundles FFmpeg plus libdav1d codec mapping and builds ExoPlayer cleanly`() {
+    val getCodecName =
+      FfmpegLibrary::class.java.getDeclaredMethod("getCodecName", String::class.java).apply {
+        isAccessible = true
+      }
+    assertEquals("h264", getCodecName.invoke(null, MimeTypes.VIDEO_H264))
+    assertEquals("hevc", getCodecName.invoke(null, MimeTypes.VIDEO_H265))
+    assertEquals("vp9", getCodecName.invoke(null, MimeTypes.VIDEO_VP9))
+    assertEquals("libdav1d", getCodecName.invoke(null, MimeTypes.VIDEO_AV1))
+    assertEquals("aac", getCodecName.invoke(null, MimeTypes.AUDIO_AAC))
+
+    assertTrue(AuraMediaCodecSelector.isFfmpegDecoderName("ffmpeg9.0.1-h264"))
+    assertTrue(AuraMediaCodecSelector.isFfmpegDecoderName("ffmpeg9.0.1-libdav1d"))
     assertFalse(AuraMediaCodecSelector.isFfmpegDecoderName("c2.qti.avc.decoder"))
 
-    assertFalse(AuraMediaCodecSelector.isHardwareDecoderName("ffmpeg7.1.1-h264"))
+    assertFalse(AuraMediaCodecSelector.isHardwareDecoderName("ffmpeg9.0.1-h264"))
     assertFalse(AuraMediaCodecSelector.isHardwareDecoderName("c2.android.hevc.decoder"))
     assertTrue(AuraMediaCodecSelector.isHardwareDecoderName("c2.qti.avc.decoder"))
 

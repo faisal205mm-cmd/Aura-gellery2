@@ -429,6 +429,10 @@ class PipAndBackgroundPlaybackTest {
       flow.value = flow.value.copy(preferredAudioLanguage = languageCode)
     }
 
+    override suspend fun setPreferSoftwareDecoder(enabled: Boolean) {
+      flow.value = flow.value.copy(preferSoftwareDecoder = enabled)
+    }
+
     override suspend fun resetToDefaults() {
       flow.value = PlaybackSettings()
     }

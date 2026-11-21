@@ -748,6 +748,7 @@ constructor(
     subtitlesEnabled: Boolean = true,
     preferredAudioLanguage: String? = null,
     initialExternalSubtitles: Map<String, List<ExternalSubtitleAttachment>> = emptyMap(),
+    preferSoftwareDecoder: Boolean = true,
   ) {
     if (videos.isEmpty()) return
 
@@ -758,8 +759,9 @@ constructor(
       externalSubtitlesByVideo[id] = list
     }
 
-    if (codecSelector.preferSoftwareOnly) {
-      codecSelector.preferSoftwareOnly = false
+    codecSelector.strictSoftwareOnly = false
+    if (codecSelector.preferSoftwareOnly != preferSoftwareDecoder) {
+      codecSelector.preferSoftwareOnly = preferSoftwareDecoder
       releasePlayerInternal(preserveState = true)
     }
 
@@ -1186,8 +1188,22 @@ constructor(
     val resumePos =
       (_exoPlayer?.currentPosition ?: snapshot.currentPositionMs).coerceAtLeast(0L)
     codecSelector.preferSoftwareOnly = true
+    codecSelector.strictSoftwareOnly = true
     releasePlayerInternal(preserveState = true)
     rebuildAndPrepareCurrentQueue(resumePosMs = resumePos)
+  }
+
+  fun setPreferSoftwareDecoder(enabled: Boolean) {
+    if (codecSelector.preferSoftwareOnly == enabled && !codecSelector.strictSoftwareOnly) return
+    val snapshot = _state.value
+    val resumePos =
+      (_exoPlayer?.currentPosition ?: snapshot.currentPositionMs).coerceAtLeast(0L)
+    codecSelector.preferSoftwareOnly = enabled
+    codecSelector.strictSoftwareOnly = false
+    if (_exoPlayer != null && snapshot.queue.isNotEmpty()) {
+      releasePlayerInternal(preserveState = true)
+      rebuildAndPrepareCurrentQueue(resumePosMs = resumePos)
+    }
   }
 
   fun pause() {
@@ -1336,7 +1352,7 @@ constructor(
 
   fun releasePlayer() {
     emitCurrentProgressSnapshot()
-    codecSelector.preferSoftwareOnly = false
+    codecSelector.strictSoftwareOnly = false
     releasePlayerInternal(preserveState = false)
     sessionBridge.releaseSession()
   }

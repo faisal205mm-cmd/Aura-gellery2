@@ -183,6 +183,8 @@ fun VideoInfoSheet(
   firstFrameLatencyMs: Long = 0L,
   videoDiagnostics: VideoRenderDiagnostics? = null,
   onSwitchSurfaceMode: ((VideoSurfaceMode) -> Unit)? = null,
+  preferSoftwareDecoder: Boolean = true,
+  onToggleSoftwareDecoder: ((Boolean) -> Unit)? = null,
 ) {
   ModalBottomSheet(onDismissRequest = onDismiss) {
     Column(
@@ -226,6 +228,17 @@ fun VideoInfoSheet(
         InfoRow("Dropped Frames", "$droppedFramesCount frames")
       }
       InfoRow("Location", video.uri)
+      if (onToggleSoftwareDecoder != null) {
+        OutlinedButton(
+          onClick = { onToggleSoftwareDecoder(!preferSoftwareDecoder) },
+          modifier = Modifier.fillMaxWidth().testTag("switch_decoder_mode_button"),
+        ) {
+          Text(
+            if (preferSoftwareDecoder) "Switch Decoder to Hardware Preferred (HW)"
+            else "Switch Decoder to Software (FFmpeg SW)"
+          )
+        }
+      }
       if (videoDiagnostics != null && onSwitchSurfaceMode != null) {
         val altMode =
           if (videoDiagnostics.surfaceMode == VideoSurfaceMode.SURFACE_VIEW) {

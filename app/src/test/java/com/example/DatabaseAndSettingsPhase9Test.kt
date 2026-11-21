@@ -412,6 +412,7 @@ class DatabaseAndSettingsPhase9Test {
         repo1.setPreferredAudioLanguage("ja")
         repo1.setLibraryLayoutMode(LibraryLayoutMode.LIST)
         repo1.setDefaultSortOption(VideoSortOption.SIZE_DESC)
+        repo1.setPreferSoftwareDecoder(false)
       } finally {
         scope1.cancel()
       }
@@ -437,6 +438,7 @@ class DatabaseAndSettingsPhase9Test {
         assertEquals("ja", restored.preferredAudioLanguage)
         assertEquals(LibraryLayoutMode.LIST, restored.libraryLayoutMode)
         assertEquals(VideoSortOption.SIZE_DESC, restored.defaultSortOption)
+        assertFalse(restored.preferSoftwareDecoder)
 
         repo2.resetToDefaults()
         val cleared = repo2.settings.first()
@@ -444,6 +446,7 @@ class DatabaseAndSettingsPhase9Test {
         assertEquals(VideoSortOption.DATE_ADDED_DESC, cleared.defaultSortOption)
         assertEquals(-1f, cleared.preferredBrightness, 0.001f)
         assertNull(cleared.preferredAudioLanguage)
+        assertTrue(cleared.preferSoftwareDecoder)
       } finally {
         scope2.cancel()
       }
