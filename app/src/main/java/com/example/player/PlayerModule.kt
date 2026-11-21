@@ -5,13 +5,13 @@ import android.os.Build
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
-import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.RenderersFactory
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.util.EventLogger
@@ -22,6 +22,7 @@ import dagger.Provides
 import dagger.hilt.InstallIn
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory
 import javax.inject.Singleton
 
 interface ExoPlayerFactory {
@@ -42,24 +43,30 @@ object PlayerModule {
     sdkInt < Build.VERSION_CODES.S
 
   @OptIn(UnstableApi::class)
-  fun resolvePreferredVideoMimeTypes(
-    preferAv1: Boolean,
-    av1Supported: Boolean,
-  ): List<String> =
-    if (preferAv1 && av1Supported) {
-      listOf(
-        MimeTypes.VIDEO_AV1,
-        MimeTypes.VIDEO_H265,
-        MimeTypes.VIDEO_H264,
-        MimeTypes.VIDEO_VP9,
-      )
+  fun resolveExtensionRendererMode(preferSoftwareOnly: Boolean): Int =
+    if (preferSoftwareOnly) {
+      DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
     } else {
-      listOf(
-        MimeTypes.VIDEO_H265,
-        MimeTypes.VIDEO_H264,
-        MimeTypes.VIDEO_VP9,
-      )
+      DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
     }
+
+  @OptIn(UnstableApi::class)
+  fun createRenderersFactory(
+    context: Context,
+    codecSelector: AuraMediaCodecSelector,
+  ): RenderersFactory =
+    NextRenderersFactory(context)
+      .setEnableDecoderFallback(true)
+      .setMediaCodecSelector(codecSelector)
+      .setExtensionRendererMode(resolveExtensionRendererMode(codecSelector.preferSoftwareOnly))
+      .setAllowedVideoJoiningTimeMs(VIDEO_JOINING_TIME_MS)
+      .apply {
+        if (shouldForceDisableAsyncMediaCodecQueueing()) {
+          // Vendor OMX decoders on Android < 12 (e.g., Galaxy Tab SM-T295) can stall or
+          // emit blank frames when asynchronous MediaCodec buffer queueing is forced.
+          forceDisableMediaCodecAsynchronousQueueing()
+        }
+      }
 
   @Provides
   @Singleton
@@ -101,19 +108,7 @@ object PlayerModule {
   ): ExoPlayerFactory {
     return object : ExoPlayerFactory {
       override fun create(): ExoPlayer {
-        val renderersFactory =
-          DefaultRenderersFactory(context)
-            .setEnableDecoderFallback(true)
-            .setMediaCodecSelector(codecSelector)
-            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
-            .setAllowedVideoJoiningTimeMs(VIDEO_JOINING_TIME_MS)
-            .apply {
-              if (shouldForceDisableAsyncMediaCodecQueueing()) {
-                // Vendor OMX decoders on Android < 12 (e.g., Galaxy Tab SM-T295) can stall or
-                // emit blank frames when asynchronous MediaCodec buffer queueing is forced.
-                forceDisableMediaCodecAsynchronousQueueing()
-              }
-            }
+        val renderersFactory = createRenderersFactory(context, codecSelector)
 
         val httpDataSourceFactory =
           DefaultHttpDataSource.Factory()
@@ -146,12 +141,6 @@ object PlayerModule {
             )
             .build()
 
-        val preferredMimes =
-          resolvePreferredVideoMimeTypes(
-            preferAv1 = true,
-            av1Supported = capabilityReport.av1Support.isSupported,
-          )
-
         // Adaptive streams stay capped to verified device resolution, while non-adaptive local
         // files remain allowed to select their video track even when portrait or oversized.
         val trackSelector =
@@ -162,7 +151,6 @@ object PlayerModule {
                   capabilityReport.preferredAdaptiveMaxWidth,
                   capabilityReport.preferredAdaptiveMaxHeight,
                 )
-                .setPreferredVideoMimeTypes(*preferredMimes.toTypedArray())
                 .setExceedVideoConstraintsIfNecessary(true)
                 .setExceedRendererCapabilitiesIfNecessary(true)
                 .setAllowVideoMixedMimeTypeAdaptiveness(true)

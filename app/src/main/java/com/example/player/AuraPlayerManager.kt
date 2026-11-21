@@ -748,7 +748,6 @@ constructor(
     subtitlesEnabled: Boolean = true,
     preferredAudioLanguage: String? = null,
     initialExternalSubtitles: Map<String, List<ExternalSubtitleAttachment>> = emptyMap(),
-    preferAv1Codec: Boolean = true,
   ) {
     if (videos.isEmpty()) return
 
@@ -765,7 +764,7 @@ constructor(
     }
 
     val player = acquirePlayer()
-    applyInitialTrackPreferences(player, subtitlesEnabled, preferredAudioLanguage, preferAv1Codec)
+    applyInitialTrackPreferences(player, subtitlesEnabled, preferredAudioLanguage)
     val mediaItems = buildMediaItems(videos)
     val startPosition =
       if (
@@ -1342,35 +1341,14 @@ constructor(
     sessionBridge.releaseSession()
   }
 
-  fun setPreferAv1Codec(enabled: Boolean) {
-    val player = _exoPlayer ?: return
-    val preferredMimes =
-      PlayerModule.resolvePreferredVideoMimeTypes(
-        preferAv1 = enabled,
-        av1Supported = capabilityReport.av1Support.isSupported,
-      )
-    player.trackSelectionParameters =
-      player.trackSelectionParameters
-        .buildUpon()
-        .setPreferredVideoMimeTypes(*preferredMimes.toTypedArray())
-        .build()
-  }
-
   private fun applyInitialTrackPreferences(
     player: ExoPlayer,
     subtitlesEnabled: Boolean,
     preferredAudioLanguage: String?,
-    preferAv1Codec: Boolean = true,
   ) {
-    val preferredMimes =
-      PlayerModule.resolvePreferredVideoMimeTypes(
-        preferAv1 = preferAv1Codec,
-        av1Supported = capabilityReport.av1Support.isSupported,
-      )
     val builder =
       player.trackSelectionParameters
         .buildUpon()
-        .setPreferredVideoMimeTypes(*preferredMimes.toTypedArray())
         .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !subtitlesEnabled)
         .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
         .clearOverridesOfType(C.TRACK_TYPE_TEXT)

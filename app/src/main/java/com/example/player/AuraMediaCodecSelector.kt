@@ -6,6 +6,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
+import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegLibrary
 
 @OptIn(UnstableApi::class)
 class AuraMediaCodecSelector : MediaCodecSelector {
@@ -39,14 +40,13 @@ class AuraMediaCodecSelector : MediaCodecSelector {
     if (resolvedDecoders.isEmpty()) return resolvedDecoders
 
     val (software, hardware) = resolvedDecoders.partition { isSoftwareCodec(it) }
-    val prioritizedSoftware = software.sortedByDescending { isDav1dDecoderName(it.name) }
     return if (preferSoftwareOnly) {
-      prioritizedSoftware.toMutableList()
+      software.toMutableList()
     } else {
-      // Strictly prefer hardware-accelerated decoders first, keeping software codecs (dav1d first) as fallback.
+      // Strictly prefer hardware-accelerated decoders first, keeping OS software codecs as fallback.
       ArrayList<MediaCodecInfo>(resolvedDecoders.size).apply {
         addAll(hardware)
-        addAll(prioritizedSoftware)
+        addAll(software)
       }
     }
   }
@@ -54,6 +54,7 @@ class AuraMediaCodecSelector : MediaCodecSelector {
   fun hasSoftwareDecoder(mimeType: String?, codecs: String? = null): Boolean {
     val candidates = resolveDecoderLookupMimeTypes(mimeType, codecs)
     if (candidates.isEmpty()) return false
+    if (candidates.any { hasBundledFfmpegDecoder(it) }) return true
     return candidates.any { candidate ->
       runCatching {
           MediaCodecUtil.getDecoderInfos(candidate, false, false).any { isSoftwareCodec(it) }
@@ -65,6 +66,7 @@ class AuraMediaCodecSelector : MediaCodecSelector {
   fun hasAnyDecoder(mimeType: String?, codecs: String? = null): Boolean {
     val candidates = resolveDecoderLookupMimeTypes(mimeType, codecs)
     if (candidates.isEmpty()) return false
+    if (candidates.any { hasBundledFfmpegDecoder(it) }) return true
     return candidates.any { candidate ->
       runCatching { MediaCodecUtil.getDecoderInfos(candidate, false, false).isNotEmpty() }
         .getOrDefault(false)
@@ -73,7 +75,13 @@ class AuraMediaCodecSelector : MediaCodecSelector {
 
   companion object {
     fun resolveDecoderLookupMimeTypes(mimeType: String?, codecs: String? = null): List<String> {
-      val mappedFromCodecString = resolveCodecStringToMimeType(codecs)
+      val mappedFromCodecString =
+        codecs
+          ?.trim()
+          ?.takeIf { it.isNotBlank() }
+          ?.let { AviContainerInspector.describeVideoFourCc(it) }
+          ?.takeIf { it.category == AviCodecSupportCategory.ANDROID_STANDARD }
+          ?.sampleMimeType
 
       val normalizedPrimary = mimeType?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
       val result = LinkedHashSet<String>()
@@ -97,17 +105,16 @@ class AuraMediaCodecSelector : MediaCodecSelector {
         "video/h264" -> listOf(lower, MimeTypes.VIDEO_H264)
         "video/h265" -> listOf(lower, MimeTypes.VIDEO_H265)
         "video/3gp" -> listOf(lower, MimeTypes.VIDEO_H263)
-        "video/av1",
-        "video/x-av1" -> listOf(lower, MimeTypes.VIDEO_AV1)
-        MimeTypes.VIDEO_AV1 -> listOf(MimeTypes.VIDEO_AV1)
         "video/mp4v-es" -> listOf(lower)
         else -> {
-          val fromCodecString = resolveCodecStringToMimeType(codecs)
-          if (
-            fromCodecString != null &&
-              fromCodecString != lower &&
-              !AviContainerInspector.isContainerMimeType(fromCodecString)
-          ) {
+          val fromCodecString =
+            codecs
+              ?.trim()
+              ?.takeIf { it.isNotBlank() }
+              ?.let { AviContainerInspector.describeVideoFourCc(it) }
+              ?.takeIf { it.category == AviCodecSupportCategory.ANDROID_STANDARD }
+              ?.sampleMimeType
+          if (fromCodecString != null && fromCodecString != lower) {
             listOf(lower, fromCodecString)
           } else {
             listOf(lower)
@@ -116,29 +123,29 @@ class AuraMediaCodecSelector : MediaCodecSelector {
       }
     }
 
-    fun isAv1Codec(mimeType: String?, codecs: String? = null): Boolean {
-      val lowerMime = mimeType?.trim()?.lowercase()
-      if (lowerMime == MimeTypes.VIDEO_AV1 || lowerMime == "video/av1" || lowerMime == "video/x-av1") {
-        return true
+    fun isBundledFfmpegAvailable(): Boolean =
+      runCatching { FfmpegLibrary.isAvailable() }.getOrDefault(false)
+
+    fun hasBundledFfmpegDecoder(mimeType: String): Boolean =
+      runCatching { FfmpegLibrary.isAvailable() && FfmpegLibrary.supportsFormat(mimeType) }
+        .getOrDefault(false)
+
+    fun bundledFfmpegVersion(): String? =
+      runCatching { FfmpegLibrary.getVersion() }.getOrNull()
+
+    fun bundledSoftwareDecoderSummary(): String {
+      val version = bundledFfmpegVersion()
+      return if (isBundledFfmpegAvailable()) {
+        val verLabel = version?.let { "FFmpeg $it" } ?: "FFmpeg native"
+        "$verLabel active • H.264, HEVC, VP8/VP9, MPEG-2 + AAC, AC-3, E-AC-3, DTS, TrueHD, FLAC"
+      } else {
+        "NextLib FFmpeg SW Extension ready • H.264, HEVC, VP8/VP9, MPEG-2 + AC-3, E-AC-3, DTS, TrueHD"
       }
-      val cleanCodec = codecs?.trim()?.lowercase() ?: return false
-      return cleanCodec == "av01" || cleanCodec == "av1" || cleanCodec.startsWith("av01.")
     }
 
-    fun isDav1dDecoderName(decoderName: String?): Boolean {
+    fun isFfmpegDecoderName(decoderName: String?): Boolean {
       if (decoderName.isNullOrBlank()) return false
-      return decoderName.lowercase().contains("dav1d")
-    }
-
-    private fun resolveCodecStringToMimeType(codecs: String?): String? {
-      val clean = codecs?.trim()?.takeIf { it.isNotBlank() } ?: return null
-      val lower = clean.lowercase()
-      if (lower == "av01" || lower == "av1" || lower.startsWith("av01.")) {
-        return MimeTypes.VIDEO_AV1
-      }
-      return AviContainerInspector.describeVideoFourCc(clean)
-        .takeIf { it.category == AviCodecSupportCategory.ANDROID_STANDARD }
-        ?.sampleMimeType
+      return decoderName.lowercase().startsWith("ffmpeg")
     }
 
     fun isSoftwareCodec(codecInfo: MediaCodecInfo): Boolean {
@@ -147,7 +154,8 @@ class AuraMediaCodecSelector : MediaCodecSelector {
       val name = codecInfo.name.lowercase()
       return name.startsWith("omx.google.") ||
         name.startsWith("c2.android.") ||
-        name.contains(".sw.")
+        name.contains(".sw.") ||
+        name.startsWith("ffmpeg")
     }
 
     fun isHardwareDecoderName(decoderName: String?): Boolean {
@@ -155,7 +163,8 @@ class AuraMediaCodecSelector : MediaCodecSelector {
       val lower = decoderName.lowercase()
       return !(lower.startsWith("omx.google.") ||
         lower.startsWith("c2.android.") ||
-        lower.contains(".sw."))
+        lower.contains(".sw.") ||
+        lower.startsWith("ffmpeg"))
     }
   }
 }

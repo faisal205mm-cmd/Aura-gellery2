@@ -297,11 +297,7 @@ object PlaybackErrorClassifier {
         normalizedMime == "video/x-avi-codec"
     ) {
       return if (cleanFourCc != null) {
-        if (AuraMediaCodecSelector.isAv1Codec(normalizedMime, cleanFourCc)) {
-          "AV1 ($cleanFourCc)"
-        } else {
-          AviContainerInspector.describeVideoFourCc(cleanFourCc).displayLabel
-        }
+        AviContainerInspector.describeVideoFourCc(cleanFourCc).displayLabel
       } else {
         "Unidentified Video Stream"
       }
@@ -312,7 +308,7 @@ object PlaybackErrorClassifier {
       "video/hevc", "video/h265" -> "H.265 (HEVC)"
       "video/x-vnd.on2.vp8" -> "VP8"
       "video/x-vnd.on2.vp9" -> "VP9"
-      "video/av01", "video/av1", "video/x-av1" -> "AV1"
+      "video/av01" -> "AV1"
       "video/mp4v-es", "video/mpeg4" -> {
         when (cleanFourCc?.uppercase()) {
           "XVID" -> "Xvid (MPEG-4 Part 2)"
@@ -334,30 +330,10 @@ object PlaybackErrorClassifier {
         if (cleanFourCc != null) "Uncompressed Video ($cleanFourCc)" else "Uncompressed Raw Video"
       "application/x-mpegurl" -> "HLS (.m3u8)"
       "application/dash+xml" -> "DASH (.mpd)"
-      "video/x-matroska" ->
-        if (cleanFourCc != null && AuraMediaCodecSelector.isAv1Codec(normalizedMime, cleanFourCc)) {
-          "AV1 ($cleanFourCc)"
-        } else {
-          "Matroska Container Stream"
-        }
-      "video/mp4" ->
-        if (cleanFourCc != null && AuraMediaCodecSelector.isAv1Codec(normalizedMime, cleanFourCc)) {
-          "AV1 ($cleanFourCc)"
-        } else {
-          "MP4 Container Stream"
-        }
-      "video/webm" ->
-        if (cleanFourCc != null && AuraMediaCodecSelector.isAv1Codec(normalizedMime, cleanFourCc)) {
-          "AV1 ($cleanFourCc)"
-        } else {
-          "WebM Container Stream"
-        }
-      "video/quicktime" ->
-        if (cleanFourCc != null && AuraMediaCodecSelector.isAv1Codec(normalizedMime, cleanFourCc)) {
-          "AV1 ($cleanFourCc)"
-        } else {
-          "QuickTime Container Stream"
-        }
+      "video/x-matroska" -> "Matroska Container Stream"
+      "video/mp4" -> "MP4 Container Stream"
+      "video/webm" -> "WebM Container Stream"
+      "video/quicktime" -> "QuickTime Container Stream"
       else -> if (cleanFourCc != null) "$mimeType ($cleanFourCc)" else mimeType
     }
   }

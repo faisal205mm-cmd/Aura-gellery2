@@ -410,7 +410,6 @@ class DatabaseAndSettingsPhase9Test {
         repo1.setSubtitleTextColor(SubtitleTextColor.YELLOW)
         repo1.setSubtitleBackgroundStyle(SubtitleBackgroundStyle.SOLID_BLACK)
         repo1.setPreferredAudioLanguage("ja")
-        repo1.setPreferAv1Codec(false)
         repo1.setLibraryLayoutMode(LibraryLayoutMode.LIST)
         repo1.setDefaultSortOption(VideoSortOption.SIZE_DESC)
       } finally {
@@ -436,7 +435,6 @@ class DatabaseAndSettingsPhase9Test {
         assertEquals(SubtitleTextColor.YELLOW, restored.subtitleTextColor)
         assertEquals(SubtitleBackgroundStyle.SOLID_BLACK, restored.subtitleBackgroundStyle)
         assertEquals("ja", restored.preferredAudioLanguage)
-        assertFalse(restored.preferAv1Codec)
         assertEquals(LibraryLayoutMode.LIST, restored.libraryLayoutMode)
         assertEquals(VideoSortOption.SIZE_DESC, restored.defaultSortOption)
 
@@ -446,7 +444,6 @@ class DatabaseAndSettingsPhase9Test {
         assertEquals(VideoSortOption.DATE_ADDED_DESC, cleared.defaultSortOption)
         assertEquals(-1f, cleared.preferredBrightness, 0.001f)
         assertNull(cleared.preferredAudioLanguage)
-        assertTrue(cleared.preferAv1Codec)
       } finally {
         scope2.cancel()
       }

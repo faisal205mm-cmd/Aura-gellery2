@@ -537,7 +537,7 @@ object AviContainerInspector {
           category = AviCodecSupportCategory.ANDROID_STANDARD,
         )
 
-      "AV01", "AV1" ->
+      "AV01" ->
         AviVideoCodecDescriptor(
           fourCc = clean,
           sampleMimeType = MimeTypes.VIDEO_AV1,

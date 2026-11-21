@@ -26,6 +26,12 @@
     public <init>(...);
 }
 
+# Preserve NextLib FFmpeg software decoder & JNI bridge
+-keep class io.github.anilbeesetti.nextlib.media3ext.** { *; }
+-keepclasseswithmembernames class * {
+    native <methods>;
+}
+
 # Strip debug/verbose android.util.Log calls in release bytecode
 -assumenosideeffects class android.util.Log {
     public static boolean isLoggable(java.lang.String, int);

@@ -92,7 +92,6 @@ constructor(
             } ?: SubtitleBackgroundStyle.TRANSLUCENT,
           preferredAudioLanguage =
             prefs[SettingsKeys.PREFERRED_AUDIO_LANGUAGE]?.takeIf { it.isNotBlank() },
-          preferAv1Codec = prefs[SettingsKeys.PREFER_AV1_CODEC] ?: true,
         )
       }
 
@@ -199,10 +198,6 @@ constructor(
         prefs[SettingsKeys.PREFERRED_AUDIO_LANGUAGE] = languageCode.lowercase()
       }
     }
-  }
-
-  override suspend fun setPreferAv1Codec(enabled: Boolean) {
-    updatePreference { it[SettingsKeys.PREFER_AV1_CODEC] = enabled }
   }
 
   override suspend fun resetToDefaults() {

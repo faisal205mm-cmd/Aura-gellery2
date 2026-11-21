@@ -123,6 +123,7 @@ dependencies {
   implementation(libs.androidx.media3.ui)
   // implementation(libs.androidx.media3.ui.compose)
   implementation(libs.androidx.media3.common.ktx)
+  implementation(libs.nextlib.media3ext)
   // implementation(libs.converter.moshi)
   // implementation(libs.firebase.ai)
   // Uncomment to use Firestore:

@@ -203,8 +203,8 @@ fun VideoInfoSheet(
         val mode =
           when {
             isHardwareDecoder -> "Hardware"
-            com.example.player.AuraMediaCodecSelector.isDav1dDecoderName(activeDecoderName) ->
-              "Software (dav1d)"
+            com.example.player.AuraMediaCodecSelector.isFfmpegDecoderName(activeDecoderName) ->
+              "Software (FFmpeg)"
             else -> "Software Fallback"
           }
         InfoRow("Decoder", "$mode ($activeDecoderName)")
