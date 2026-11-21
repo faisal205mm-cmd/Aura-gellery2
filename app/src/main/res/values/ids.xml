@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item name="aura_player_layout_listener_tag" type="id" />
+    <item name="aura_player_holder_callback_tag" type="id" />
+</resources>

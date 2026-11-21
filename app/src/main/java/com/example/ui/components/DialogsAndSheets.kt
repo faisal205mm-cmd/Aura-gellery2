@@ -24,6 +24,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -39,6 +40,8 @@ import androidx.compose.ui.unit.dp
 import com.example.domain.model.VideoItem
 import com.example.domain.model.VideoPlaylist
 import com.example.player.PlaybackErrorClassifier
+import com.example.player.VideoRenderDiagnostics
+import com.example.player.VideoSurfaceMode
 import com.example.utils.Formatters
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -178,6 +181,8 @@ fun VideoInfoSheet(
   videoCodecFourCc: String? = null,
   droppedFramesCount: Int = 0,
   firstFrameLatencyMs: Long = 0L,
+  videoDiagnostics: VideoRenderDiagnostics? = null,
+  onSwitchSurfaceMode: ((VideoSurfaceMode) -> Unit)? = null,
 ) {
   ModalBottomSheet(onDismissRequest = onDismiss) {
     Column(
@@ -198,6 +203,16 @@ fun VideoInfoSheet(
         val mode = if (isHardwareDecoder) "Hardware" else "Software Fallback"
         InfoRow("Decoder", "$mode ($activeDecoderName)")
       }
+      if (videoDiagnostics != null) {
+        val surfaceDims =
+          if (videoDiagnostics.surfaceWidth > 0 && videoDiagnostics.surfaceHeight > 0) {
+            " (${videoDiagnostics.surfaceWidth}×${videoDiagnostics.surfaceHeight})"
+          } else {
+            ""
+          }
+        InfoRow("Render Surface", "${videoDiagnostics.surfaceMode.label}$surfaceDims")
+        InfoRow("Render Health", "${videoDiagnostics.diagnosis.code}: ${videoDiagnostics.diagnosis.summary}")
+      }
       if (firstFrameLatencyMs > 0L) {
         InfoRow("Startup Latency", "${firstFrameLatencyMs} ms")
       }
@@ -205,6 +220,20 @@ fun VideoInfoSheet(
         InfoRow("Dropped Frames", "$droppedFramesCount frames")
       }
       InfoRow("Location", video.uri)
+      if (videoDiagnostics != null && onSwitchSurfaceMode != null) {
+        val altMode =
+          if (videoDiagnostics.surfaceMode == VideoSurfaceMode.SURFACE_VIEW) {
+            VideoSurfaceMode.TEXTURE_VIEW
+          } else {
+            VideoSurfaceMode.SURFACE_VIEW
+          }
+        OutlinedButton(
+          onClick = { onSwitchSurfaceMode(altMode) },
+          modifier = Modifier.fillMaxWidth().testTag("switch_surface_mode_button"),
+        ) {
+          Text("Switch Video Surface to ${altMode.label}")
+        }
+      }
     }
   }
 }

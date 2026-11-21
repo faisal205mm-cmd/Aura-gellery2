@@ -1,6 +1,8 @@
 package com.example.navigation
 
 import android.graphics.Rect
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -337,7 +339,12 @@ fun AuraAppScaffold(
             )
           }
 
-          composable<AuraRoute.Player> { backStack ->
+          composable<AuraRoute.Player>(
+            enterTransition = { EnterTransition.None },
+            exitTransition = { ExitTransition.None },
+            popEnterTransition = { EnterTransition.None },
+            popExitTransition = { ExitTransition.None },
+          ) { backStack ->
             val route = backStack.toRoute<AuraRoute.Player>()
             PlayerScreen(
               videoId = route.videoId,

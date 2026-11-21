@@ -2,6 +2,7 @@ package com.example.player
 
 import android.net.Uri
 import android.os.SystemClock
+import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.C
 import androidx.media3.common.Format
@@ -16,6 +17,7 @@ import androidx.media3.common.VideoSize
 import androidx.media3.common.text.Cue
 import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DecoderCounters
 import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
@@ -43,6 +45,43 @@ import kotlinx.coroutines.flow.update
 enum class DecoderMode(val badgeLabel: String) {
   HARDWARE_PREFERRED("HW"),
   SOFTWARE_FALLBACK("SW Fallback"),
+}
+
+enum class VideoSurfaceMode(val label: String) {
+  SURFACE_VIEW("SurfaceView"),
+  TEXTURE_VIEW("TextureView Fallback"),
+}
+
+enum class VideoRenderDiagnosis(val code: String, val summary: String) {
+  PENDING("Pending", "Waiting for media tracks and rendering surface"),
+  HEALTHY("Healthy", "Video track decoded and rendering frames"),
+  A_VIDEO_TRACK_MISSING("A", "Video track is missing from stream or container"),
+  B_VIDEO_TRACK_DISABLED("B", "Video track is disabled or unselected"),
+  C_DECODER_FAILED("C", "Video decoder initialization or decoding failed"),
+  D_DECODED_NOT_RENDERED("D", "Frames decoded or audio advancing without rendered video output"),
+  E_SURFACE_DETACHED_OR_INVALID("E", "Video rendering surface is detached or invalid"),
+}
+
+data class VideoRenderDiagnostics(
+  val surfaceMode: VideoSurfaceMode = VideoSurfaceMode.SURFACE_VIEW,
+  val surfaceAttached: Boolean = false,
+  val surfaceWidth: Int = 0,
+  val surfaceHeight: Int = 0,
+  val totalVideoTrackCount: Int = 0,
+  val supportedVideoTrackCount: Int = 0,
+  val selectedVideoTrackCount: Int = 0,
+  val decoderInitialized: Boolean = false,
+  val decoderInitDurationMs: Long = 0L,
+  val lastDecoderException: String? = null,
+  val firstFrameRendered: Boolean = false,
+  val videoSizeChangeCount: Int = 0,
+  val frameProcessingSamples: Long = 0L,
+  val droppedFramesCount: Int = 0,
+  val tracksEvaluated: Boolean = false,
+  val diagnosis: VideoRenderDiagnosis = VideoRenderDiagnosis.PENDING,
+) {
+  val hasValidSurface: Boolean
+    get() = surfaceAttached && surfaceWidth > 0 && surfaceHeight > 0
 }
 
 data class ProgressSnapshot(
@@ -92,6 +131,9 @@ data class PlayerPlaybackState(
   val droppedFramesCount: Int = 0,
   val firstFrameLatencyMs: Long = 0L,
   val capabilityWarning: String? = null,
+  val surfaceMode: VideoSurfaceMode = VideoSurfaceMode.SURFACE_VIEW,
+  val videoDiagnostics: VideoRenderDiagnostics = VideoRenderDiagnostics(),
+  val hasAttemptedTextureFallbackForCurrentItem: Boolean = false,
 )
 
 @Singleton
@@ -161,7 +203,7 @@ constructor(
   private val playerListener =
     object : Player.Listener {
       override fun onIsPlayingChanged(isPlaying: Boolean) {
-        _state.update { it.copy(isPlaying = isPlaying) }
+        updatePlaybackState { it.copy(isPlaying = isPlaying) }
         if (!isPlaying) {
           emitCurrentProgressSnapshot()
         }
@@ -180,7 +222,7 @@ constructor(
           lastTrackedPositionMs = pos
           lastTrackedDurationMs = resolvedDuration
         }
-        _state.update {
+        updatePlaybackState {
           it.copy(
             isBuffering = playbackState == Player.STATE_BUFFERING,
             currentIndex = currentIdx.coerceAtLeast(0),
@@ -226,7 +268,7 @@ constructor(
           }
         playRequestStartedElapsedMs = SystemClock.elapsedRealtime()
         val externals = activeItem?.let { externalSubtitlesByVideo[it.id].orEmpty() }.orEmpty()
-        _state.update {
+        updatePlaybackState {
           it.copy(
             currentIndex = idx.coerceAtLeast(0),
             currentVideo = activeItem ?: it.currentVideo,
@@ -254,6 +296,22 @@ constructor(
             droppedFramesCount = 0,
             firstFrameLatencyMs = 0L,
             capabilityWarning = assessment?.warningMessage,
+            hasAttemptedTextureFallbackForCurrentItem = false,
+            videoDiagnostics =
+              it.videoDiagnostics.copy(
+                surfaceMode = it.surfaceMode,
+                totalVideoTrackCount = 0,
+                supportedVideoTrackCount = 0,
+                selectedVideoTrackCount = 0,
+                decoderInitialized = false,
+                decoderInitDurationMs = 0L,
+                lastDecoderException = null,
+                firstFrameRendered = false,
+                videoSizeChangeCount = 0,
+                frameProcessingSamples = 0L,
+                droppedFramesCount = 0,
+                tracksEvaluated = false,
+              ),
           )
         }
       }
@@ -280,6 +338,12 @@ constructor(
         val videoQualities = TrackInspector.extractVideoQualities(tracks)
 
         val videoGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO }
+        val totalVideoTrackCount = videoGroups.sumOf { it.length }
+        val supportedVideoTrackCount =
+          videoGroups.sumOf { g -> (0 until g.length).count { idx -> g.isTrackSupported(idx) } }
+        val selectedVideoTrackCount =
+          videoGroups.sumOf { g -> (0 until g.length).count { idx -> g.isTrackSelected(idx) } }
+
         val primaryVideoFormat =
           videoGroups
             .flatMap { group -> (0 until group.length).map { idx -> group.isTrackSelected(idx) to group.getTrackFormat(idx) } }
@@ -323,7 +387,7 @@ constructor(
             activeExternalDelay
           }
 
-        _state.update {
+        updatePlaybackState {
           it.copy(
             videoCodecMime = resolvedVideoMime ?: it.videoCodecMime,
             videoCodecFourCc = resolvedVideoFourCc ?: it.videoCodecFourCc,
@@ -334,8 +398,16 @@ constructor(
             externalSubtitles = externals,
             subtitleDelayMs = adjustedDelay,
             videoQualities = videoQualities,
+            videoDiagnostics =
+              it.videoDiagnostics.copy(
+                totalVideoTrackCount = totalVideoTrackCount,
+                supportedVideoTrackCount = supportedVideoTrackCount,
+                selectedVideoTrackCount = selectedVideoTrackCount,
+                tracksEvaluated = true,
+              ),
           )
         }
+        logDiagnosticSnapshot("tracksChanged")
       }
 
       override fun onCues(cueGroup: CueGroup) {
@@ -420,15 +492,31 @@ constructor(
           return
         }
 
-        _state.update {
+        val isDecoderError =
+          error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
+            error.errorCode == PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED ||
+            error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
+            error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
+            error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES
+
+        updatePlaybackState {
           it.copy(
             playerError = diagnostics.appError,
             errorTitle = diagnostics.title,
             canRetryWithSoftwareDecoder = diagnostics.canRetryWithSoftwareDecoder,
             isPlaying = false,
             isBuffering = false,
+            videoDiagnostics =
+              if (isDecoderError) {
+                it.videoDiagnostics.copy(
+                  lastDecoderException = error.cause?.message ?: error.message ?: error.errorCodeName,
+                )
+              } else {
+                it.videoDiagnostics
+              },
           )
         }
+        logDiagnosticSnapshot("playerError:${error.errorCodeName}")
         errorHandler.report(
           error = diagnostics.appError,
           onRetry = if (diagnostics.appError.isRetryable) ::retry else null,
@@ -438,6 +526,13 @@ constructor(
 
   private val analyticsListener =
     object : AnalyticsListener {
+      override fun onVideoEnabled(
+        eventTime: AnalyticsListener.EventTime,
+        decoderCounters: DecoderCounters,
+      ) {
+        logDiagnosticSnapshot("videoEnabled")
+      }
+
       override fun onVideoDecoderInitialized(
         eventTime: AnalyticsListener.EventTime,
         decoderName: String,
@@ -445,7 +540,7 @@ constructor(
         initializationDurationMs: Long,
       ) {
         val isHardware = AuraMediaCodecSelector.isHardwareDecoderName(decoderName)
-        _state.update {
+        updatePlaybackState {
           it.copy(
             activeDecoderName = decoderName,
             isHardwareDecoder = isHardware,
@@ -455,8 +550,15 @@ constructor(
               } else {
                 DecoderMode.SOFTWARE_FALLBACK
               },
+            videoDiagnostics =
+              it.videoDiagnostics.copy(
+                decoderInitialized = true,
+                decoderInitDurationMs = initializationDurationMs.coerceAtLeast(0L),
+                lastDecoderException = null,
+              ),
           )
         }
+        logDiagnosticSnapshot("decoderInitialized:$decoderName")
       }
 
       override fun onVideoInputFormatChanged(
@@ -474,7 +576,7 @@ constructor(
             mimeType = nextMime,
             report = capabilityReport,
           )
-        _state.update {
+        updatePlaybackState {
           it.copy(
             videoCodecMime = nextMime,
             videoCodecFourCc = format.codecs ?: it.videoCodecFourCc,
@@ -486,6 +588,7 @@ constructor(
             capabilityWarning = assessment.warningMessage ?: it.capabilityWarning,
           )
         }
+        logDiagnosticSnapshot("videoInputFormatChanged:${nextMime ?: "unknown"}:${nextW}x$nextH")
       }
 
       override fun onVideoSizeChanged(
@@ -500,14 +603,38 @@ constructor(
               mimeType = _state.value.videoCodecMime,
               report = capabilityReport,
             )
-          _state.update {
+          updatePlaybackState {
             it.copy(
               videoWidth = videoSize.width,
               videoHeight = videoSize.height,
               capabilityWarning = assessment.warningMessage ?: it.capabilityWarning,
+              videoDiagnostics =
+                it.videoDiagnostics.copy(
+                  videoSizeChangeCount = it.videoDiagnostics.videoSizeChangeCount + 1,
+                ),
             )
           }
+          logDiagnosticSnapshot("videoSizeChanged:${videoSize.width}x${videoSize.height}")
         }
+      }
+
+      override fun onSurfaceSizeChanged(
+        eventTime: AnalyticsListener.EventTime,
+        width: Int,
+        height: Int,
+      ) {
+        updatePlaybackState { current ->
+          current.copy(
+            videoDiagnostics =
+              current.videoDiagnostics.copy(
+                surfaceAttached =
+                  current.videoDiagnostics.surfaceAttached || (width > 0 && height > 0),
+                surfaceWidth = if (width > 0) width else current.videoDiagnostics.surfaceWidth,
+                surfaceHeight = if (height > 0) height else current.videoDiagnostics.surfaceHeight,
+              )
+          )
+        }
+        logDiagnosticSnapshot("exoSurfaceSizeChanged:${width}x$height")
       }
 
       override fun onRenderedFirstFrame(
@@ -515,11 +642,50 @@ constructor(
         output: Any,
         renderTimeMs: Long,
       ) {
-        if (playRequestStartedElapsedMs > 0L) {
-          val latency = (SystemClock.elapsedRealtime() - playRequestStartedElapsedMs).coerceAtLeast(1L)
-          playRequestStartedElapsedMs = 0L
-          _state.update { it.copy(firstFrameLatencyMs = latency) }
+        val latency =
+          if (playRequestStartedElapsedMs > 0L) {
+            (SystemClock.elapsedRealtime() - playRequestStartedElapsedMs).coerceAtLeast(1L)
+          } else {
+            _state.value.firstFrameLatencyMs
+          }
+        playRequestStartedElapsedMs = 0L
+        updatePlaybackState {
+          it.copy(
+            firstFrameLatencyMs = latency,
+            videoDiagnostics = it.videoDiagnostics.copy(firstFrameRendered = true),
+          )
         }
+        logDiagnosticSnapshot("renderedFirstFrame:${latency}ms")
+      }
+
+      override fun onVideoFrameProcessingOffset(
+        eventTime: AnalyticsListener.EventTime,
+        totalProcessingOffsetUs: Long,
+        frameCount: Int,
+      ) {
+        val count = frameCount.coerceAtLeast(1)
+        updatePlaybackState { current ->
+          current.copy(
+            videoDiagnostics =
+              current.videoDiagnostics.copy(
+                frameProcessingSamples = current.videoDiagnostics.frameProcessingSamples + count,
+              )
+          )
+        }
+      }
+
+      override fun onVideoCodecError(
+        eventTime: AnalyticsListener.EventTime,
+        videoCodecError: Exception,
+      ) {
+        val errText =
+          "${videoCodecError::class.java.simpleName}: ${videoCodecError.message ?: "decoder exception"}"
+        updatePlaybackState {
+          it.copy(
+            videoDiagnostics = it.videoDiagnostics.copy(lastDecoderException = errText),
+          )
+        }
+        logDiagnosticSnapshot("videoCodecError:$errText")
       }
 
       override fun onDroppedVideoFrames(
@@ -528,7 +694,7 @@ constructor(
         elapsedMs: Long,
       ) {
         if (droppedFrames <= 0) return
-        _state.update { current ->
+        updatePlaybackState { current ->
           val totalDropped = current.droppedFramesCount + droppedFrames
           val heavyDropsWarning =
             if (
@@ -543,8 +709,17 @@ constructor(
           current.copy(
             droppedFramesCount = totalDropped,
             capabilityWarning = heavyDropsWarning,
+            videoDiagnostics =
+              current.videoDiagnostics.copy(droppedFramesCount = totalDropped),
           )
         }
+      }
+
+      override fun onVideoDisabled(
+        eventTime: AnalyticsListener.EventTime,
+        decoderCounters: DecoderCounters,
+      ) {
+        logDiagnosticSnapshot("videoDisabled")
       }
     }
 
@@ -621,7 +796,7 @@ constructor(
       )
     playRequestStartedElapsedMs = SystemClock.elapsedRealtime()
 
-    _state.update {
+    updatePlaybackState {
       it.copy(
         queue = videos,
         currentIndex = clampedIndex,
@@ -658,6 +833,15 @@ constructor(
         droppedFramesCount = 0,
         firstFrameLatencyMs = 0L,
         capabilityWarning = assessment.warningMessage,
+        surfaceMode = VideoSurfaceMode.SURFACE_VIEW,
+        hasAttemptedTextureFallbackForCurrentItem = false,
+        videoDiagnostics =
+          VideoRenderDiagnostics(
+            surfaceMode = VideoSurfaceMode.SURFACE_VIEW,
+            surfaceAttached = it.videoDiagnostics.surfaceAttached,
+            surfaceWidth = it.videoDiagnostics.surfaceWidth,
+            surfaceHeight = it.videoDiagnostics.surfaceHeight,
+          ),
       )
     }
 
@@ -1011,6 +1195,89 @@ constructor(
     emitCurrentProgressSnapshot()
   }
 
+  fun updateVideoSurfaceState(
+    attached: Boolean,
+    width: Int,
+    height: Int,
+    mode: VideoSurfaceMode = _state.value.surfaceMode,
+    reason: String? = null,
+  ) {
+    updatePlaybackState { current ->
+      current.copy(
+        surfaceMode = mode,
+        videoDiagnostics =
+          current.videoDiagnostics.copy(
+            surfaceMode = mode,
+            surfaceAttached = attached,
+            surfaceWidth = width.coerceAtLeast(0),
+            surfaceHeight = height.coerceAtLeast(0),
+          ),
+      )
+    }
+    logDiagnosticSnapshot(reason ?: "surfaceState:${mode.name}:${attached}:${width}x$height")
+  }
+
+  fun setSurfaceMode(mode: VideoSurfaceMode, reason: String = "manual") {
+    val previous = _state.value.surfaceMode
+    if (previous == mode) return
+    updatePlaybackState { current ->
+      current.copy(
+        surfaceMode = mode,
+        videoDiagnostics =
+          current.videoDiagnostics.copy(
+            surfaceMode = mode,
+            firstFrameRendered = false,
+          ),
+      )
+    }
+    logDiagnosticSnapshot("surfaceModeSwitch:$previous->$mode ($reason)")
+  }
+
+  fun switchToTextureViewFallback(
+    reason: String = "Audio/playback active without rendered first video frame on SurfaceView",
+  ): Boolean {
+    val snapshot = _state.value
+    if (
+      snapshot.surfaceMode == VideoSurfaceMode.TEXTURE_VIEW ||
+        snapshot.hasAttemptedTextureFallbackForCurrentItem
+    ) {
+      return false
+    }
+    updatePlaybackState { current ->
+      current.copy(
+        surfaceMode = VideoSurfaceMode.TEXTURE_VIEW,
+        hasAttemptedTextureFallbackForCurrentItem = true,
+        videoDiagnostics =
+          current.videoDiagnostics.copy(
+            surfaceMode = VideoSurfaceMode.TEXTURE_VIEW,
+            firstFrameRendered = false,
+          ),
+      )
+    }
+    logDiagnosticSnapshot("textureViewFallback:$reason")
+    return true
+  }
+
+  fun tryAutoSoftwareFallbackOnBlackFrames(): Boolean {
+    val s = _state.value
+    val activeId = s.currentVideo?.id ?: return false
+    if (codecSelector.preferSoftwareOnly || attemptedAutoSoftwareFallbackForMediaId == activeId) {
+      return false
+    }
+    val mime =
+      s.videoCodecMime
+        ?: s.currentVideo.mimeType.takeUnless { AviContainerInspector.isContainerMimeType(it) }
+    val fourCc = s.videoCodecFourCc
+    if (!codecSelector.hasSoftwareDecoder(mime, fourCc)) {
+      logDiagnosticSnapshot("noSwDecoderForRenderStall")
+      return false
+    }
+    attemptedAutoSoftwareFallbackForMediaId = activeId
+    logDiagnosticSnapshot("autoSwFallbackAfterTextureStall")
+    retryWithSoftwareDecoder()
+    return true
+  }
+
   fun pollPosition() {
     val player = _exoPlayer ?: return
     val pos = player.currentPosition.coerceAtLeast(0L)
@@ -1023,7 +1290,7 @@ constructor(
       lastTrackedPositionMs = pos
       lastTrackedDurationMs = dur
     }
-    _state.update {
+    updatePlaybackState {
       it.copy(
         currentPositionMs = pos,
         durationMs = dur,
@@ -1136,9 +1403,18 @@ constructor(
       parsedCuesBySubtitleUri.clear()
       externalSubtitlesByVideo.clear()
     }
-    _state.update {
+    updatePlaybackState {
       if (preserveState) {
-        it.copy(isPlaying = false, isBuffering = false)
+        it.copy(
+          isPlaying = false,
+          isBuffering = false,
+          videoDiagnostics =
+            it.videoDiagnostics.copy(
+              decoderInitialized = false,
+              firstFrameRendered = false,
+              lastDecoderException = null,
+            ),
+        )
       } else {
         PlayerPlaybackState(
           playbackSpeed = it.playbackSpeed,
@@ -1146,6 +1422,52 @@ constructor(
           aspectMode = it.aspectMode,
           subtitlesEnabled = it.subtitlesEnabled,
         )
+      }
+    }
+  }
+
+  private inline fun updatePlaybackState(
+    crossinline transform: (PlayerPlaybackState) -> PlayerPlaybackState,
+  ) {
+    _state.update { previous ->
+      val next = transform(previous)
+      val computedDiagnosis =
+        computeVideoRenderDiagnosis(
+          diagnostics = next.videoDiagnostics,
+          isPlaying = next.isPlaying,
+          currentPositionMs = next.currentPositionMs,
+          playerError = next.playerError,
+        )
+      if (next.videoDiagnostics.diagnosis == computedDiagnosis) {
+        next
+      } else {
+        next.copy(videoDiagnostics = next.videoDiagnostics.copy(diagnosis = computedDiagnosis))
+      }
+    }
+  }
+
+  fun logDiagnosticSnapshot(trigger: String) {
+    val s = _state.value
+    val d = s.videoDiagnostics
+    val line =
+      "trigger=$trigger diag=${d.diagnosis.code}(${d.diagnosis.name}) " +
+        "surface=${d.surfaceMode.name}[attached=${d.surfaceAttached},size=${d.surfaceWidth}x${d.surfaceHeight}] " +
+        "tracks=${d.selectedVideoTrackCount}/${d.supportedVideoTrackCount}/${d.totalVideoTrackCount} " +
+        "mime=${s.videoCodecMime ?: "none"} codec=${s.videoCodecFourCc ?: "none"} " +
+        "container=${s.containerMimeType ?: "none"} res=${s.videoWidth}x${s.videoHeight} " +
+        "decoder=${s.activeDecoderName ?: "none"}(hw=${s.isHardwareDecoder},init=${d.decoderInitialized},${d.decoderInitDurationMs}ms) " +
+        "firstFrame=${d.firstFrameRendered}(latency=${s.firstFrameLatencyMs}ms) " +
+        "dropped=${d.droppedFramesCount} sizeChanges=${d.videoSizeChangeCount} " +
+        "procSamples=${d.frameProcessingSamples} playing=${s.isPlaying} posMs=${s.currentPositionMs} " +
+        "decoderErr=${d.lastDecoderException ?: "none"} playerErr=${s.playerError?.message ?: "none"}"
+    runCatching {
+      if (d.diagnosis == VideoRenderDiagnosis.C_DECODER_FAILED ||
+        d.diagnosis == VideoRenderDiagnosis.D_DECODED_NOT_RENDERED ||
+        d.diagnosis == VideoRenderDiagnosis.E_SURFACE_DETACHED_OR_INVALID
+      ) {
+        Log.w(DIAG_LOG_TAG, line)
+      } else {
+        Log.i(DIAG_LOG_TAG, line)
       }
     }
   }
@@ -1215,5 +1537,55 @@ constructor(
 
   companion object {
     private const val MAX_CACHED_SUBTITLE_URIS = 8
+    const val DIAG_LOG_TAG = "AuraVideoDiag"
+
+    fun computeVideoRenderDiagnosis(
+      diagnostics: VideoRenderDiagnostics,
+      isPlaying: Boolean,
+      currentPositionMs: Long,
+      playerError: AppError.Playback?,
+    ): VideoRenderDiagnosis {
+      val isDecoderFailureCode =
+        playerError?.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
+          playerError?.errorCode == PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED ||
+          playerError?.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
+          playerError?.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
+          playerError?.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES
+
+      if (diagnostics.lastDecoderException != null || isDecoderFailureCode) {
+        return VideoRenderDiagnosis.C_DECODER_FAILED
+      }
+      if (diagnostics.tracksEvaluated && diagnostics.totalVideoTrackCount == 0) {
+        return VideoRenderDiagnosis.A_VIDEO_TRACK_MISSING
+      }
+      if (
+        diagnostics.tracksEvaluated &&
+          diagnostics.totalVideoTrackCount > 0 &&
+          diagnostics.selectedVideoTrackCount == 0
+      ) {
+        return VideoRenderDiagnosis.B_VIDEO_TRACK_DISABLED
+      }
+      if (diagnostics.firstFrameRendered) {
+        return VideoRenderDiagnosis.HEALTHY
+      }
+      if (
+        diagnostics.selectedVideoTrackCount > 0 &&
+          (!diagnostics.surfaceAttached ||
+            diagnostics.surfaceWidth <= 0 ||
+            diagnostics.surfaceHeight <= 0)
+      ) {
+        return VideoRenderDiagnosis.E_SURFACE_DETACHED_OR_INVALID
+      }
+      if (
+        diagnostics.selectedVideoTrackCount > 0 &&
+          diagnostics.decoderInitialized &&
+          diagnostics.hasValidSurface &&
+          !diagnostics.firstFrameRendered &&
+          (isPlaying || currentPositionMs > 0L || diagnostics.frameProcessingSamples > 0L)
+      ) {
+        return VideoRenderDiagnosis.D_DECODED_NOT_RENDERED
+      }
+      return VideoRenderDiagnosis.PENDING
+    }
   }
 }

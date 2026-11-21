@@ -8,6 +8,12 @@ import android.graphics.Color as AndroidColor
 import android.graphics.Rect
 import android.os.Build
 import android.util.TypedValue
+import android.view.LayoutInflater
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.TextureView
+import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -26,6 +32,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -78,6 +85,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -91,7 +99,6 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
@@ -115,10 +122,10 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
+import androidx.media3.ui.PlayerView
 import androidx.media3.ui.SubtitleView
-import androidx.media3.ui.compose.ContentFrame
-import androidx.media3.ui.compose.SURFACE_TYPE_SURFACE_VIEW
 import com.example.R
 import com.example.domain.model.AspectResizeMode
 import com.example.domain.model.PlaybackSettings
@@ -130,6 +137,7 @@ import com.example.player.DecoderMode
 import com.example.player.PipController
 import com.example.player.PlaybackErrorClassifier
 import com.example.player.TrackInspector
+import com.example.player.VideoSurfaceMode
 import com.example.ui.components.VideoInfoSheet
 import com.example.ui.theme.CinemaHudScrim
 import com.example.ui.theme.CinemaPlayerBackdrop
@@ -379,20 +387,58 @@ fun PlayerScreen(
     }
   }
 
-  val contentScale =
-    when (playback.aspectMode) {
-      AspectResizeMode.FIT -> ContentScale.Fit
-      AspectResizeMode.FILL -> ContentScale.Crop
-      AspectResizeMode.ZOOM,
-      AspectResizeMode.RATIO_16_9,
-      AspectResizeMode.RATIO_4_3 -> ContentScale.FillBounds
+  // Controlled SurfaceView -> TextureView -> compatible SW fallback if audio advances with black screen
+  LaunchedEffect(
+    playback.currentVideo?.id,
+    playback.isPlaying,
+    playback.surfaceMode,
+    playback.videoDiagnostics.firstFrameRendered,
+    playback.videoDiagnostics.totalVideoTrackCount,
+    playback.videoDiagnostics.surfaceAttached,
+    playback.playerError,
+  ) {
+    if (
+      playback.playerError == null &&
+        playback.isPlaying &&
+        !playback.videoDiagnostics.firstFrameRendered &&
+        playback.videoDiagnostics.totalVideoTrackCount > 0 &&
+        playback.videoDiagnostics.surfaceAttached
+    ) {
+      if (playback.surfaceMode == VideoSurfaceMode.SURFACE_VIEW) {
+        delay(1_800L)
+        viewModel.switchToTextureViewFallback(
+          "No first frame rendered on SurfaceView after 1.8s of active playback"
+        )
+      } else if (
+        playback.surfaceMode == VideoSurfaceMode.TEXTURE_VIEW &&
+          playback.isHardwareDecoder &&
+          playback.videoDiagnostics.decoderInitialized
+      ) {
+        delay(2_200L)
+        val snapshot = playerManager.state.value
+        if (
+          snapshot.isPlaying &&
+            !snapshot.videoDiagnostics.firstFrameRendered &&
+            snapshot.isHardwareDecoder &&
+            snapshot.playerError == null
+        ) {
+          viewModel.tryAutoSoftwareFallbackOnBlackFrames()
+        }
+      }
     }
+  }
 
-  val frameModifier =
-    when (playback.aspectMode) {
-      AspectResizeMode.RATIO_16_9 -> Modifier.fillMaxWidth().aspectRatio(16f / 9f)
-      AspectResizeMode.RATIO_4_3 -> Modifier.fillMaxWidth().aspectRatio(4f / 3f)
-      else -> Modifier.fillMaxSize()
+  val resizeMode =
+    if (isInPipMode) {
+      AspectRatioFrameLayout.RESIZE_MODE_FIT
+    } else {
+      when (playback.aspectMode) {
+        AspectResizeMode.FIT -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+        AspectResizeMode.FILL -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+        AspectResizeMode.ZOOM,
+        AspectResizeMode.RATIO_16_9,
+        AspectResizeMode.RATIO_4_3 -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+      }
     }
 
   val edgeGuard =
@@ -646,6 +692,21 @@ fun PlayerScreen(
         .testTag("video_player_root")
   ) {
     val isCompactHeight = maxHeight < 420.dp
+    val containerRatio = if (maxHeight > 0.dp) maxWidth / maxHeight else 16f / 9f
+    val frameModifier =
+      if (isInPipMode) {
+        Modifier.fillMaxSize()
+      } else {
+        when (playback.aspectMode) {
+          AspectResizeMode.RATIO_16_9 ->
+            if (containerRatio > 16f / 9f) Modifier.fillMaxHeight().aspectRatio(16f / 9f)
+            else Modifier.fillMaxWidth().aspectRatio(16f / 9f)
+          AspectResizeMode.RATIO_4_3 ->
+            if (containerRatio > 4f / 3f) Modifier.fillMaxHeight().aspectRatio(4f / 3f)
+            else Modifier.fillMaxWidth().aspectRatio(4f / 3f)
+          else -> Modifier.fillMaxSize()
+        }
+      }
 
     Box(
       modifier =
@@ -664,11 +725,20 @@ fun PlayerScreen(
         },
       contentAlignment = Alignment.Center,
     ) {
-      ContentFrame(
+      AuraVideoPlayerSurface(
         player = activePlayer,
-        modifier = if (isInPipMode) Modifier.fillMaxSize() else frameModifier,
-        surfaceType = SURFACE_TYPE_SURFACE_VIEW,
-        contentScale = if (isInPipMode) ContentScale.Fit else contentScale,
+        surfaceMode = playback.surfaceMode,
+        resizeMode = resizeMode,
+        modifier = frameModifier,
+        onSurfaceStateChanged = { attached, width, height, mode, reason ->
+          viewModel.reportVideoSurfaceState(
+            attached = attached,
+            width = width,
+            height = height,
+            mode = mode,
+            reason = reason,
+          )
+        },
       )
     }
 
@@ -1426,6 +1496,8 @@ fun PlayerScreen(
       videoCodecFourCc = playback.videoCodecFourCc,
       droppedFramesCount = playback.droppedFramesCount,
       firstFrameLatencyMs = playback.firstFrameLatencyMs,
+      videoDiagnostics = playback.videoDiagnostics,
+      onSwitchSurfaceMode = { nextMode -> viewModel.setSurfaceMode(nextMode) },
       onDismiss = { showInfoSheet = false },
     )
   }
@@ -1456,6 +1528,162 @@ fun PlayerScreen(
       onSetSubtitleBackgroundStyle = viewModel::setSubtitleBackgroundStyle,
       onDismiss = { showTrackSheet = false },
     )
+  }
+}
+
+@OptIn(UnstableApi::class)
+@Composable
+internal fun AuraVideoPlayerSurface(
+  player: Player?,
+  surfaceMode: VideoSurfaceMode,
+  resizeMode: Int,
+  modifier: Modifier = Modifier,
+  onSurfaceStateChanged: (attached: Boolean, width: Int, height: Int, mode: VideoSurfaceMode, reason: String?) -> Unit,
+) {
+  val latestSurfaceCallback by rememberUpdatedState(onSurfaceStateChanged)
+  val latestPlayer by rememberUpdatedState(player)
+  var currentPlayerView by remember(surfaceMode) { mutableStateOf<PlayerView?>(null) }
+
+  LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+    currentPlayerView?.onResume()
+  }
+  LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) {
+    currentPlayerView?.onPause()
+  }
+
+  key(surfaceMode) {
+    AndroidView(
+      modifier = modifier.testTag("player_video_surface"),
+      factory = { ctx ->
+        val layoutRes =
+          when (surfaceMode) {
+            VideoSurfaceMode.SURFACE_VIEW -> R.layout.aura_player_surface_view
+            VideoSurfaceMode.TEXTURE_VIEW -> R.layout.aura_player_texture_view
+          }
+        val inflated =
+          LayoutInflater.from(ctx).inflate(layoutRes, null, false) as PlayerView
+        inflated.apply {
+          layoutParams =
+            ViewGroup.LayoutParams(
+              ViewGroup.LayoutParams.MATCH_PARENT,
+              ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+          useController = false
+          setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
+          setShutterBackgroundColor(AndroidColor.TRANSPARENT)
+          setKeepContentOnPlayerReset(false)
+          subtitleView?.visibility = View.GONE
+          if (Build.VERSION.SDK_INT == Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            setEnableComposeSurfaceSyncWorkaround(true)
+          }
+          isClickable = false
+          isFocusable = false
+          this.resizeMode = resizeMode
+          this.player = latestPlayer
+
+          val videoSurface = videoSurfaceView
+          val layoutListener =
+            View.OnLayoutChangeListener { _, left, top, right, bottom, _, _, _, _ ->
+              val w = right - left
+              val h = bottom - top
+              val attached =
+                when (videoSurface) {
+                  is SurfaceView -> videoSurface.holder.surface?.isValid == true
+                  is TextureView -> videoSurface.isAvailable
+                  else -> isAttachedToWindow && w > 0 && h > 0
+                }
+              latestSurfaceCallback(attached, w, h, surfaceMode, "playerViewLayout:${w}x$h")
+            }
+          addOnLayoutChangeListener(layoutListener)
+          setTag(R.id.aura_player_layout_listener_tag, layoutListener)
+
+          if (videoSurface is SurfaceView) {
+            val holderCallback =
+              object : SurfaceHolder.Callback {
+                override fun surfaceCreated(holder: SurfaceHolder) {
+                  val valid = holder.surface?.isValid == true
+                  val w = videoSurface.width.takeIf { it > 0 } ?: holder.surfaceFrame.width()
+                  val h = videoSurface.height.takeIf { it > 0 } ?: holder.surfaceFrame.height()
+                  latestSurfaceCallback(valid, w, h, surfaceMode, "surfaceCreated:${w}x$h")
+                }
+
+                override fun surfaceChanged(
+                  holder: SurfaceHolder,
+                  format: Int,
+                  width: Int,
+                  height: Int,
+                ) {
+                  val valid = holder.surface?.isValid == true
+                  latestSurfaceCallback(valid, width, height, surfaceMode, "surfaceChanged:${width}x$height")
+                }
+
+                override fun surfaceDestroyed(holder: SurfaceHolder) {
+                  latestSurfaceCallback(false, 0, 0, surfaceMode, "surfaceDestroyed")
+                }
+              }
+            videoSurface.holder.addCallback(holderCallback)
+            setTag(R.id.aura_player_holder_callback_tag, holderCallback)
+          }
+        }.also { createdView ->
+          currentPlayerView = createdView
+        }
+      },
+      update = { playerView ->
+        currentPlayerView = playerView
+        if (playerView.resizeMode != resizeMode) {
+          playerView.resizeMode = resizeMode
+        }
+        playerView.subtitleView?.visibility = View.GONE
+        if (playerView.player !== player) {
+          playerView.player = player
+        }
+        val videoSurface = playerView.videoSurfaceView
+        if (videoSurface is TextureView) {
+          val w = videoSurface.width.takeIf { it > 0 } ?: playerView.width
+          val h = videoSurface.height.takeIf { it > 0 } ?: playerView.height
+          if (videoSurface.isAvailable && w > 0 && h > 0) {
+            latestSurfaceCallback(true, w, h, surfaceMode, "textureUpdateAvailable:${w}x$h")
+          }
+        } else if (videoSurface is SurfaceView) {
+          val valid = videoSurface.holder.surface?.isValid == true
+          val w = videoSurface.width.takeIf { it > 0 } ?: playerView.width
+          val h = videoSurface.height.takeIf { it > 0 } ?: playerView.height
+          if (valid && w > 0 && h > 0) {
+            latestSurfaceCallback(true, w, h, surfaceMode, "surfaceUpdateValid:${w}x$h")
+          }
+        }
+      },
+      onRelease = { playerView ->
+        (playerView.getTag(R.id.aura_player_layout_listener_tag) as? View.OnLayoutChangeListener)
+          ?.let { playerView.removeOnLayoutChangeListener(it) }
+        val videoSurface = playerView.videoSurfaceView
+        if (videoSurface is SurfaceView) {
+          (playerView.getTag(R.id.aura_player_holder_callback_tag) as? SurfaceHolder.Callback)
+            ?.let { videoSurface.holder.removeCallback(it) }
+        }
+        if (playerView.player === latestPlayer) {
+          playerView.player = null
+        }
+        if (currentPlayerView === playerView) {
+          currentPlayerView = null
+        }
+      },
+    )
+  }
+
+  // Poll TextureView availability shortly after attachment without replacing PlayerView's internal SurfaceTextureListener
+  LaunchedEffect(currentPlayerView, surfaceMode) {
+    val pv = currentPlayerView ?: return@LaunchedEffect
+    val tv = pv.videoSurfaceView as? TextureView ?: return@LaunchedEffect
+    repeat(10) {
+      val w = tv.width.takeIf { it > 0 } ?: pv.width
+      val h = tv.height.takeIf { it > 0 } ?: pv.height
+      if (tv.isAvailable && w > 0 && h > 0) {
+        latestSurfaceCallback(true, w, h, surfaceMode, "textureReady:${w}x$h")
+        return@LaunchedEffect
+      }
+      delay(60L)
+    }
   }
 }
 

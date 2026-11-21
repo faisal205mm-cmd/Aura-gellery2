@@ -23,6 +23,7 @@ import com.example.player.ExternalSubtitleDiscovery
 import com.example.player.PlayerPlaybackState
 import com.example.player.SubtitleImportResult
 import com.example.player.TimedTextCue
+import com.example.player.VideoSurfaceMode
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.Job
@@ -391,6 +392,22 @@ constructor(
   fun retry() = playerManager.retry()
 
   fun retryWithSoftwareDecoder() = playerManager.retryWithSoftwareDecoder()
+
+  fun switchToTextureViewFallback(reason: String) =
+    playerManager.switchToTextureViewFallback(reason)
+
+  fun tryAutoSoftwareFallbackOnBlackFrames(): Boolean =
+    playerManager.tryAutoSoftwareFallbackOnBlackFrames()
+
+  fun setSurfaceMode(mode: VideoSurfaceMode) = playerManager.setSurfaceMode(mode, "user_or_sheet")
+
+  fun reportVideoSurfaceState(
+    attached: Boolean,
+    width: Int,
+    height: Int,
+    mode: VideoSurfaceMode,
+    reason: String? = null,
+  ) = playerManager.updateVideoSurfaceState(attached, width, height, mode, reason)
 
   fun toggleCurrentFavorite() {
     val video = playerManager.state.value.currentVideo ?: return

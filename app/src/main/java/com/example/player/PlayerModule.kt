@@ -1,6 +1,7 @@
 package com.example.player
 
 import android.content.Context
+import android.os.Build
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -12,6 +13,7 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.util.EventLogger
 import com.example.media.MediaSessionCoordinator
 import com.example.media.PlaybackSessionBridge
 import dagger.Module
@@ -33,6 +35,10 @@ object PlayerModule {
   private const val CONNECT_TIMEOUT_MS = 12_000
   private const val READ_TIMEOUT_MS = 15_000
   private const val VIDEO_JOINING_TIME_MS = 2_500L
+  private const val EVENT_LOGGER_TAG = "AuraExoPlayer"
+
+  fun shouldForceDisableAsyncMediaCodecQueueing(sdkInt: Int = Build.VERSION.SDK_INT): Boolean =
+    sdkInt < Build.VERSION_CODES.S
 
   @Provides
   @Singleton
@@ -79,8 +85,14 @@ object PlayerModule {
             .setEnableDecoderFallback(true)
             .setMediaCodecSelector(codecSelector)
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
-            .forceEnableMediaCodecAsynchronousQueueing()
             .setAllowedVideoJoiningTimeMs(VIDEO_JOINING_TIME_MS)
+            .apply {
+              if (shouldForceDisableAsyncMediaCodecQueueing()) {
+                // Vendor OMX decoders on Android < 12 (e.g., Galaxy Tab SM-T295) can stall or
+                // emit blank frames when asynchronous MediaCodec buffer queueing is forced.
+                forceDisableMediaCodecAsynchronousQueueing()
+              }
+            }
 
         val httpDataSourceFactory =
           DefaultHttpDataSource.Factory()
@@ -113,7 +125,8 @@ object PlayerModule {
             )
             .build()
 
-        // Adaptive streams stay capped to verified device resolution so SM-T295 won't pull 4K rungs
+        // Adaptive streams stay capped to verified device resolution, while non-adaptive local
+        // files remain allowed to select their video track even when portrait or oversized.
         val trackSelector =
           DefaultTrackSelector(context).apply {
             setParameters(
@@ -122,6 +135,8 @@ object PlayerModule {
                   capabilityReport.preferredAdaptiveMaxWidth,
                   capabilityReport.preferredAdaptiveMaxHeight,
                 )
+                .setExceedVideoConstraintsIfNecessary(true)
+                .setExceedRendererCapabilitiesIfNecessary(true)
                 .setAllowVideoMixedMimeTypeAdaptiveness(true)
                 .setAllowAudioMixedMimeTypeAdaptiveness(true)
                 .setTunnelingEnabled(false)
@@ -144,6 +159,9 @@ object PlayerModule {
           .setSeekBackIncrementMs(10_000L)
           .setSeekForwardIncrementMs(10_000L)
           .build()
+          .also { exoPlayer ->
+            exoPlayer.addAnalyticsListener(EventLogger(trackSelector, EVENT_LOGGER_TAG))
+          }
       }
     }
   }
