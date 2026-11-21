@@ -197,7 +197,7 @@ class VideoRenderingRepairTest {
         playerError =
           AppError.Playback(
             message = "Decoder init failed",
-            code = PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+            errorCode = PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
             isRetryable = true,
           ),
       ),
