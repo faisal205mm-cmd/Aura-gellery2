@@ -200,7 +200,13 @@ fun VideoInfoSheet(
         InfoRow("Video Codec", PlaybackErrorClassifier.formatCodecLabel(videoCodecMime, videoCodecFourCc))
       }
       if (!activeDecoderName.isNullOrBlank()) {
-        val mode = if (isHardwareDecoder) "Hardware" else "Software Fallback"
+        val mode =
+          when {
+            isHardwareDecoder -> "Hardware"
+            com.example.player.AuraMediaCodecSelector.isDav1dDecoderName(activeDecoderName) ->
+              "Software (dav1d)"
+            else -> "Software Fallback"
+          }
         InfoRow("Decoder", "$mode ($activeDecoderName)")
       }
       if (videoDiagnostics != null) {

@@ -429,6 +429,10 @@ class PipAndBackgroundPlaybackTest {
       flow.value = flow.value.copy(preferredAudioLanguage = languageCode)
     }
 
+    override suspend fun setPreferAv1Codec(enabled: Boolean) {
+      flow.value = flow.value.copy(preferAv1Codec = enabled)
+    }
+
     override suspend fun resetToDefaults() {
       flow.value = PlaybackSettings()
     }

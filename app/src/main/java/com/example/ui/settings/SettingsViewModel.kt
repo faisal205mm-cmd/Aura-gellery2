@@ -136,6 +136,10 @@ constructor(
     viewModelScope.launch { settingsRepository.setPreferredAudioLanguage(languageCode) }
   }
 
+  fun setPreferAv1Codec(enabled: Boolean) {
+    viewModelScope.launch { settingsRepository.setPreferAv1Codec(enabled) }
+  }
+
   fun clearWatchHistory() {
     viewModelScope.launch {
       if (videoRepository.clearWatchHistory() is AppResult.Success) {

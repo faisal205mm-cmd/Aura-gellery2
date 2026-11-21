@@ -149,6 +149,27 @@ data class DeviceMemoryProfile(
   }
 }
 
+enum class Av1DecoderTier(val label: String) {
+  HARDWARE("HW AV1"),
+  SOFTWARE_DAV1D("SW AV1 (dav1d)"),
+  SOFTWARE_PLATFORM("SW AV1 (Platform)"),
+  UNSUPPORTED("Unsupported"),
+}
+
+data class Av1CodecStatus(
+  val tier: Av1DecoderTier = Av1DecoderTier.UNSUPPORTED,
+  val decoderName: String? = null,
+  val maxWidth: Int = 0,
+  val maxHeight: Int = 0,
+  val detail: String = "No hardware or platform AV1 decoder reported on this device",
+) {
+  val isSupported: Boolean
+    get() = tier != Av1DecoderTier.UNSUPPORTED
+
+  val isHardware: Boolean
+    get() = tier == Av1DecoderTier.HARDWARE
+}
+
 data class ResolutionSupportReport(
   val memoryProfile: DeviceMemoryProfile,
   val tier480p: ResolutionTestOutcome,
@@ -158,6 +179,7 @@ data class ResolutionSupportReport(
   val preferredAdaptiveMaxWidth: Int,
   val preferredAdaptiveMaxHeight: Int,
   val fourKReason: String,
+  val av1Support: Av1CodecStatus = Av1CodecStatus(),
 ) {
   val supports480p: Boolean
     get() = tier480p.isSupported
@@ -199,6 +221,9 @@ object MediaCodecCapabilityInspector {
   private val primaryVideoMimeTypes =
     setOf("video/avc", "video/hevc", "video/x-vnd.on2.vp9", "video/av01")
 
+  private val av1MimeTypes =
+    setOf("video/av01", "video/av1", "video/x-av1")
+
   fun inspectDeviceCapabilities(
     memoryProfile: DeviceMemoryProfile,
     mimeType: String? = null,
@@ -209,6 +234,60 @@ object MediaCodecCapabilityInspector {
       memoryProfile = memoryProfile,
       mimeType = mimeType,
     )
+  }
+
+  fun inspectAv1Support(): Av1CodecStatus = evaluateAv1Support(querySystemVideoDecoders())
+
+  fun evaluateAv1Support(codecs: List<CodecDecoderCapability>): Av1CodecStatus {
+    val av1Decoders = codecs.filter { it.mimeType.lowercase() in av1MimeTypes }
+    if (av1Decoders.isEmpty()) {
+      return Av1CodecStatus(
+        tier = Av1DecoderTier.UNSUPPORTED,
+        detail = "No AV1 decoder reported (requires Android 10+ platform AV1 codec or hardware AV1 decoder)",
+      )
+    }
+
+    val hw =
+      av1Decoders
+        .filter { it.isHardwareAccelerated && !it.isSoftwareOnly }
+        .maxByOrNull { it.maxWidth.toLong() * it.maxHeight.toLong() }
+    if (hw != null) {
+      return Av1CodecStatus(
+        tier = Av1DecoderTier.HARDWARE,
+        decoderName = hw.name,
+        maxWidth = hw.maxWidth,
+        maxHeight = hw.maxHeight,
+        detail = "Hardware AV1 (${hw.name}) up to ${hw.maxWidth}×${hw.maxHeight}",
+      )
+    }
+
+    val dav1d =
+      av1Decoders
+        .filter { it.name.contains("dav1d", ignoreCase = true) }
+        .maxByOrNull { it.maxWidth.toLong() * it.maxHeight.toLong() }
+    if (dav1d != null) {
+      return Av1CodecStatus(
+        tier = Av1DecoderTier.SOFTWARE_DAV1D,
+        decoderName = dav1d.name,
+        maxWidth = dav1d.maxWidth,
+        maxHeight = dav1d.maxHeight,
+        detail = "Platform dav1d AV1 (${dav1d.name}) up to ${dav1d.maxWidth}×${dav1d.maxHeight}",
+      )
+    }
+
+    val sw =
+      av1Decoders.maxByOrNull { it.maxWidth.toLong() * it.maxHeight.toLong() }
+    if (sw != null) {
+      return Av1CodecStatus(
+        tier = Av1DecoderTier.SOFTWARE_PLATFORM,
+        decoderName = sw.name,
+        maxWidth = sw.maxWidth,
+        maxHeight = sw.maxHeight,
+        detail = "Platform software AV1 (${sw.name}) up to ${sw.maxWidth}×${sw.maxHeight}",
+      )
+    }
+
+    return Av1CodecStatus()
   }
 
   fun evaluateResolutionSupport(
@@ -284,6 +363,7 @@ object MediaCodecCapabilityInspector {
       preferredAdaptiveMaxWidth = maxW,
       preferredAdaptiveMaxHeight = maxH,
       fourKReason = fourKReason,
+      av1Support = evaluateAv1Support(codecs),
     )
   }
 

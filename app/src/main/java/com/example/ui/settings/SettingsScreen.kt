@@ -307,6 +307,28 @@ fun SettingsScreen(
             )
           }
           HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+          val av1Status = viewModel.capabilityReport.av1Support
+          ListItem(
+            headlineContent = { Text("Prefer AV1 Codec") },
+            supportingContent = {
+              Text(
+                if (av1Status.isSupported) {
+                  "Prioritize AV1 video streams (${av1Status.tier.label}) when available"
+                } else {
+                  "Prioritize AV1 streams when a compatible AV1 decoder is available"
+                }
+              )
+            },
+            leadingContent = { Icon(Icons.Outlined.Tune, contentDescription = null) },
+            trailingContent = {
+              Switch(
+                checked = settings.preferAv1Codec,
+                onCheckedChange = viewModel::setPreferAv1Codec,
+                modifier = Modifier.testTag("prefer_av1_codec_switch"),
+              )
+            },
+          )
+          HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
 
           Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -686,6 +708,15 @@ fun SettingsScreen(
             },
             leadingContent = { Icon(Icons.Outlined.Speed, contentDescription = null) },
             modifier = Modifier.testTag("settings_codec_capability_row"),
+          )
+          HorizontalDivider(modifier = Modifier.padding(horizontal = 16.dp))
+          ListItem(
+            headlineContent = { Text("AV1 Codec Decoder") },
+            supportingContent = {
+              Text("${report.av1Support.tier.label} • ${report.av1Support.detail}")
+            },
+            leadingContent = { Icon(Icons.Outlined.Tune, contentDescription = null) },
+            modifier = Modifier.testTag("settings_av1_capability_row"),
           )
         }
       }

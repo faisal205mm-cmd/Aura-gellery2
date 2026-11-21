@@ -58,5 +58,7 @@ interface SettingsRepository {
 
   suspend fun setPreferredAudioLanguage(languageCode: String?)
 
+  suspend fun setPreferAv1Codec(enabled: Boolean)
+
   suspend fun resetToDefaults()
 }

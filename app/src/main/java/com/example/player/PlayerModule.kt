@@ -5,6 +5,7 @@ import android.os.Build
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
@@ -39,6 +40,26 @@ object PlayerModule {
 
   fun shouldForceDisableAsyncMediaCodecQueueing(sdkInt: Int = Build.VERSION.SDK_INT): Boolean =
     sdkInt < Build.VERSION_CODES.S
+
+  @OptIn(UnstableApi::class)
+  fun resolvePreferredVideoMimeTypes(
+    preferAv1: Boolean,
+    av1Supported: Boolean,
+  ): List<String> =
+    if (preferAv1 && av1Supported) {
+      listOf(
+        MimeTypes.VIDEO_AV1,
+        MimeTypes.VIDEO_H265,
+        MimeTypes.VIDEO_H264,
+        MimeTypes.VIDEO_VP9,
+      )
+    } else {
+      listOf(
+        MimeTypes.VIDEO_H265,
+        MimeTypes.VIDEO_H264,
+        MimeTypes.VIDEO_VP9,
+      )
+    }
 
   @Provides
   @Singleton
@@ -125,6 +146,12 @@ object PlayerModule {
             )
             .build()
 
+        val preferredMimes =
+          resolvePreferredVideoMimeTypes(
+            preferAv1 = true,
+            av1Supported = capabilityReport.av1Support.isSupported,
+          )
+
         // Adaptive streams stay capped to verified device resolution, while non-adaptive local
         // files remain allowed to select their video track even when portrait or oversized.
         val trackSelector =
@@ -135,6 +162,7 @@ object PlayerModule {
                   capabilityReport.preferredAdaptiveMaxWidth,
                   capabilityReport.preferredAdaptiveMaxHeight,
                 )
+                .setPreferredVideoMimeTypes(*preferredMimes.toTypedArray())
                 .setExceedVideoConstraintsIfNecessary(true)
                 .setExceedRendererCapabilitiesIfNecessary(true)
                 .setAllowVideoMixedMimeTypeAdaptiveness(true)

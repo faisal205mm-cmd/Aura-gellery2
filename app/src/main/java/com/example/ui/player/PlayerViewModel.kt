@@ -177,6 +177,7 @@ constructor(
             } else {
               emptyMap()
             },
+          preferAv1Codec = currentSettings.preferAv1Codec,
         )
       }
       isLoadingSource.value = false

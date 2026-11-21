@@ -69,4 +69,5 @@ data class PlaybackSettings(
   val subtitleTextColor: SubtitleTextColor = SubtitleTextColor.WHITE,
   val subtitleBackgroundStyle: SubtitleBackgroundStyle = SubtitleBackgroundStyle.TRANSLUCENT,
   val preferredAudioLanguage: String? = null,
+  val preferAv1Codec: Boolean = true,
 )

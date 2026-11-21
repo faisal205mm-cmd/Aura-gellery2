@@ -39,13 +39,14 @@ class AuraMediaCodecSelector : MediaCodecSelector {
     if (resolvedDecoders.isEmpty()) return resolvedDecoders
 
     val (software, hardware) = resolvedDecoders.partition { isSoftwareCodec(it) }
+    val prioritizedSoftware = software.sortedByDescending { isDav1dDecoderName(it.name) }
     return if (preferSoftwareOnly) {
-      software.toMutableList()
+      prioritizedSoftware.toMutableList()
     } else {
-      // Strictly prefer hardware-accelerated decoders first, keeping software codecs as fallback.
+      // Strictly prefer hardware-accelerated decoders first, keeping software codecs (dav1d first) as fallback.
       ArrayList<MediaCodecInfo>(resolvedDecoders.size).apply {
         addAll(hardware)
-        addAll(software)
+        addAll(prioritizedSoftware)
       }
     }
   }
@@ -72,20 +73,15 @@ class AuraMediaCodecSelector : MediaCodecSelector {
 
   companion object {
     fun resolveDecoderLookupMimeTypes(mimeType: String?, codecs: String? = null): List<String> {
-      val mappedFromFourCc =
-        codecs
-          ?.takeIf { it.isNotBlank() }
-          ?.let { AviContainerInspector.describeVideoFourCc(it) }
-          ?.takeIf { it.category == AviCodecSupportCategory.ANDROID_STANDARD }
-          ?.sampleMimeType
+      val mappedFromCodecString = resolveCodecStringToMimeType(codecs)
 
       val normalizedPrimary = mimeType?.trim()?.lowercase()?.takeIf { it.isNotBlank() }
       val result = LinkedHashSet<String>()
       if (normalizedPrimary != null && !AviContainerInspector.isContainerMimeType(normalizedPrimary)) {
         result.addAll(expandCompatibleMimeTypes(normalizedPrimary, codecs))
       }
-      if (mappedFromFourCc != null) {
-        result.addAll(expandCompatibleMimeTypes(mappedFromFourCc, codecs))
+      if (mappedFromCodecString != null) {
+        result.addAll(expandCompatibleMimeTypes(mappedFromCodecString, codecs))
       }
       return result.toList()
     }
@@ -101,21 +97,48 @@ class AuraMediaCodecSelector : MediaCodecSelector {
         "video/h264" -> listOf(lower, MimeTypes.VIDEO_H264)
         "video/h265" -> listOf(lower, MimeTypes.VIDEO_H265)
         "video/3gp" -> listOf(lower, MimeTypes.VIDEO_H263)
+        "video/av1",
+        "video/x-av1" -> listOf(lower, MimeTypes.VIDEO_AV1)
+        MimeTypes.VIDEO_AV1 -> listOf(MimeTypes.VIDEO_AV1)
         "video/mp4v-es" -> listOf(lower)
         else -> {
-          val fromFourCc =
-            codecs
-              ?.takeIf { it.isNotBlank() }
-              ?.let { AviContainerInspector.describeVideoFourCc(it) }
-              ?.takeIf { it.category == AviCodecSupportCategory.ANDROID_STANDARD }
-              ?.sampleMimeType
-          if (fromFourCc != null && fromFourCc != lower && !AviContainerInspector.isContainerMimeType(fromFourCc)) {
-            listOf(lower, fromFourCc)
+          val fromCodecString = resolveCodecStringToMimeType(codecs)
+          if (
+            fromCodecString != null &&
+              fromCodecString != lower &&
+              !AviContainerInspector.isContainerMimeType(fromCodecString)
+          ) {
+            listOf(lower, fromCodecString)
           } else {
             listOf(lower)
           }
         }
       }
+    }
+
+    fun isAv1Codec(mimeType: String?, codecs: String? = null): Boolean {
+      val lowerMime = mimeType?.trim()?.lowercase()
+      if (lowerMime == MimeTypes.VIDEO_AV1 || lowerMime == "video/av1" || lowerMime == "video/x-av1") {
+        return true
+      }
+      val cleanCodec = codecs?.trim()?.lowercase() ?: return false
+      return cleanCodec == "av01" || cleanCodec == "av1" || cleanCodec.startsWith("av01.")
+    }
+
+    fun isDav1dDecoderName(decoderName: String?): Boolean {
+      if (decoderName.isNullOrBlank()) return false
+      return decoderName.lowercase().contains("dav1d")
+    }
+
+    private fun resolveCodecStringToMimeType(codecs: String?): String? {
+      val clean = codecs?.trim()?.takeIf { it.isNotBlank() } ?: return null
+      val lower = clean.lowercase()
+      if (lower == "av01" || lower == "av1" || lower.startsWith("av01.")) {
+        return MimeTypes.VIDEO_AV1
+      }
+      return AviContainerInspector.describeVideoFourCc(clean)
+        .takeIf { it.category == AviCodecSupportCategory.ANDROID_STANDARD }
+        ?.sampleMimeType
     }
 
     fun isSoftwareCodec(codecInfo: MediaCodecInfo): Boolean {
