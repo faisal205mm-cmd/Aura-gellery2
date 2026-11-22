@@ -21,6 +21,7 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.ai.configureAppCheck
 import com.example.navigation.AuraAppScaffold
 import com.example.player.PipController
 import com.example.ui.MainViewModel
@@ -53,6 +54,7 @@ class MainActivity : ComponentActivity() {
   @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+    configureAppCheck(this, intent)
     enableEdgeToEdge()
     handleIncomingIntent(intent)
 
@@ -69,6 +71,7 @@ class MainActivity : ComponentActivity() {
       ) {
         AuraAppScaffold(
           widthSizeClass = widthSizeClass,
+          mainViewModel = mainViewModel,
           playerManager = mainViewModel.playerManager,
           errorEvents = mainViewModel.errorEvents,
           externalVideoOpen = mainViewModel.externalVideoOpen,
@@ -124,7 +127,11 @@ class MainActivity : ComponentActivity() {
       isPipReceiverRegistered = false
     }
     super.onStop()
-    if (isPlayerScreenActive && !isInPipModeState.value && !isChangingConfigurations) {
+    if (
+      (isPlayerScreenActive || mainViewModel.isAnyPlaybackActive()) &&
+        !isInPipModeState.value &&
+        !isChangingConfigurations
+    ) {
       mainViewModel.onBackgroundedWithoutPip()
     }
   }

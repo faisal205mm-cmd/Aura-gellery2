@@ -2,6 +2,9 @@ package com.example.ui.settings
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.ai.ExternalAiProviderClient
+import com.example.domain.model.AiProvider
+import com.example.domain.model.AiProviderSettingsState
 import com.example.domain.model.AspectResizeMode
 import com.example.domain.model.GestureSensitivity
 import com.example.domain.model.LibraryLayoutMode
@@ -11,6 +14,9 @@ import com.example.domain.model.SubtitleFontSize
 import com.example.domain.model.SubtitleTextColor
 import com.example.domain.model.ThemeMode
 import com.example.domain.model.VideoSortOption
+import com.example.domain.model.isValidAiEndpointUrl
+import com.example.domain.model.normalizeAiEndpointUrl
+import com.example.domain.repository.AiProviderConfigRepository
 import com.example.domain.repository.FolderPreferenceRepository
 import com.example.domain.repository.SettingsRepository
 import com.example.domain.repository.VideoRepository
@@ -32,6 +38,8 @@ constructor(
   private val settingsRepository: SettingsRepository,
   private val videoRepository: VideoRepository,
   private val folderPreferenceRepository: FolderPreferenceRepository,
+  private val aiProviderConfigRepository: AiProviderConfigRepository,
+  private val externalAiProviderClient: ExternalAiProviderClient,
   val capabilityReport: ResolutionSupportReport,
 ) : ViewModel() {
 
@@ -42,11 +50,136 @@ constructor(
       initialValue = PlaybackSettings(),
     )
 
+  val aiConfigState: StateFlow<AiProviderSettingsState> =
+    aiProviderConfigRepository.state.stateIn(
+      scope = viewModelScope,
+      started = SharingStarted.WhileSubscribed(5_000),
+      initialValue = AiProviderSettingsState(),
+    )
+
+  private val _aiFeedbackMessage = MutableStateFlow<String?>(null)
+  val aiFeedbackMessage: StateFlow<String?> = _aiFeedbackMessage.asStateFlow()
+
+  private val _aiFeedbackIsError = MutableStateFlow(false)
+  val aiFeedbackIsError: StateFlow<Boolean> = _aiFeedbackIsError.asStateFlow()
+
+  private val _ollamaModels = MutableStateFlow<List<String>>(emptyList())
+  val ollamaModels: StateFlow<List<String>> = _ollamaModels.asStateFlow()
+
+  private val _isFetchingOllamaModels = MutableStateFlow(false)
+  val isFetchingOllamaModels: StateFlow<Boolean> = _isFetchingOllamaModels.asStateFlow()
+
   private val _historyClearedBanner = MutableStateFlow(false)
   val historyClearedBanner: StateFlow<Boolean> = _historyClearedBanner.asStateFlow()
 
   private val _settingsResetBanner = MutableStateFlow(false)
   val settingsResetBanner: StateFlow<Boolean> = _settingsResetBanner.asStateFlow()
+
+  fun selectActiveAiProvider(provider: AiProvider) {
+    viewModelScope.launch {
+      aiProviderConfigRepository.setActiveProvider(provider)
+      _aiFeedbackIsError.value = false
+      val entry = aiConfigState.value.entryFor(provider)
+      _aiFeedbackMessage.value =
+        when {
+          provider == AiProvider.GEMINI && !entry.hasApiKey ->
+            "Active AI: Gemini (Built-in AI ready)"
+          entry.isConfigured ->
+            "Active AI: ${provider.displayName} (${entry.effectiveModelName()})"
+          else ->
+            "${provider.displayName} selected — enter API key below to activate."
+        }
+    }
+  }
+
+  fun saveAiProviderConfig(
+    provider: AiProvider,
+    apiKey: String,
+    modelName: String,
+    baseUrl: String,
+  ) {
+    val cleanKey = apiKey.trim()
+    val cleanBaseUrl = normalizeAiEndpointUrl(baseUrl).ifEmpty { provider.defaultBaseUrl }
+    val cleanModel = modelName.trim().ifEmpty { provider.defaultModel }
+
+    if (provider.requiresApiKey && cleanKey.isEmpty()) {
+      _aiFeedbackIsError.value = true
+      _aiFeedbackMessage.value = "Please enter an API key for ${provider.displayName}."
+      return
+    }
+    if (provider.supportsCustomBaseUrl && !isValidAiEndpointUrl(cleanBaseUrl)) {
+      _aiFeedbackIsError.value = true
+      _aiFeedbackMessage.value =
+        "Please enter a valid http:// or https:// URL for ${provider.displayName}."
+      return
+    }
+
+    viewModelScope.launch {
+      aiProviderConfigRepository.saveProviderConfig(
+        provider = provider,
+        apiKey = cleanKey,
+        modelName = cleanModel,
+        baseUrl = cleanBaseUrl,
+        activateProvider = true,
+      )
+      _aiFeedbackIsError.value = false
+      _aiFeedbackMessage.value =
+        when {
+          provider == AiProvider.GEMINI && cleanKey.isEmpty() ->
+            "Gemini active using built-in AI (no API key needed)."
+          else ->
+            "${provider.displayName} saved & activated — ready in the video Gemini chat bar."
+        }
+    }
+  }
+
+  fun clearAiProviderKey(provider: AiProvider) {
+    viewModelScope.launch {
+      aiProviderConfigRepository.clearProviderKey(provider)
+      _aiFeedbackIsError.value = false
+      _aiFeedbackMessage.value =
+        if (provider == AiProvider.GEMINI) {
+          "Custom Gemini key cleared — reverted to built-in Gemini AI."
+        } else {
+          "Cleared ${provider.displayName} API key."
+        }
+    }
+  }
+
+  fun fetchOllamaModels(baseUrl: String, apiKey: String) {
+    val targetUrl = normalizeAiEndpointUrl(baseUrl).ifEmpty { AiProvider.OLLAMA.defaultBaseUrl }
+    if (!isValidAiEndpointUrl(targetUrl)) {
+      _aiFeedbackIsError.value = true
+      _aiFeedbackMessage.value = "Enter a valid Ollama URL (e.g. http://192.168.1.10:11434)."
+      return
+    }
+    viewModelScope.launch {
+      _isFetchingOllamaModels.value = true
+      val result = externalAiProviderClient.fetchOllamaModels(targetUrl, apiKey)
+      _isFetchingOllamaModels.value = false
+      result.fold(
+        onSuccess = { models ->
+          _ollamaModels.value = models
+          _aiFeedbackIsError.value = false
+          _aiFeedbackMessage.value =
+            if (models.isEmpty()) {
+              "Connected to Ollama, but no downloaded models were found."
+            } else {
+              "Connected to Ollama (${models.size} model${if (models.size == 1) "" else "s"} found)."
+            }
+        },
+        onFailure = { error ->
+          _aiFeedbackIsError.value = true
+          _aiFeedbackMessage.value =
+            error.localizedMessage ?: "Could not connect to Ollama server at $targetUrl."
+        },
+      )
+    }
+  }
+
+  fun dismissAiFeedback() {
+    _aiFeedbackMessage.value = null
+  }
 
   fun setThemeMode(mode: ThemeMode) {
     viewModelScope.launch { settingsRepository.setThemeMode(mode) }

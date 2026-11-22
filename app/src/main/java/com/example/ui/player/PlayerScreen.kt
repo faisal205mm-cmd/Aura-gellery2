@@ -154,6 +154,7 @@ fun PlayerScreen(
   playerManager: AuraPlayerManager,
   onNavigateBack: () -> Unit,
   modifier: Modifier = Modifier,
+  preservePlayerOnBack: Boolean = false,
   isInPipMode: Boolean = false,
   onUpdatePipParams: (Int, Int, Boolean, Rect?, Boolean, Int) -> Unit = { _, _, _, _, _, _ -> },
   onRequestEnterPip: (Int, Int, Boolean, Rect?, Int) -> Boolean = { _, _, _, _, _ -> false },
@@ -209,6 +210,7 @@ fun PlayerScreen(
   val latestDurationMs by rememberUpdatedState(playback.durationMs)
   val latestSpeed by rememberUpdatedState(playback.playbackSpeed)
   val latestPlayerError by rememberUpdatedState(playback.playerError)
+  val latestPreservePlayerOnBack by rememberUpdatedState(preservePlayerOnBack)
 
   DisposableEffect(Unit) {
     viewModel.onPlayerScreenEntered()
@@ -218,7 +220,7 @@ fun PlayerScreen(
         isSpeedBoostActive = false
       }
       systemController.restoreSystemBrightness()
-      viewModel.onLeavePlayer()
+      viewModel.onLeavePlayer(preservePlayer = latestPreservePlayerOnBack)
       activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
       activity?.window?.let { window ->
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -1012,7 +1014,7 @@ fun PlayerScreen(
         ) {
           IconButton(
             onClick = {
-              viewModel.onLeavePlayer()
+              viewModel.onLeavePlayer(preservePlayer = preservePlayerOnBack)
               onNavigateBack()
             },
             modifier = Modifier.minimumInteractiveComponentSize().testTag("player_back_button"),

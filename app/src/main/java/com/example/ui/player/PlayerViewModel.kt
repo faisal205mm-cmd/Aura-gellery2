@@ -238,9 +238,14 @@ constructor(
     }
   }
 
-  fun onLeavePlayer() {
+  fun onLeavePlayer(preservePlayer: Boolean = false) {
     pollingJob?.cancel()
     persistCurrentProgress()
+    if (preservePlayer) {
+      playerManager.setUiActive(false)
+      loadedKey = null
+      return
+    }
     playerManager.setUiActive(false)
     val shouldKeepBackgroundAudio =
       uiState.value.settings.backgroundAudioPlayback &&

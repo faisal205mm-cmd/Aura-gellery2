@@ -23,5 +23,10 @@ sealed interface AuraRoute {
 
   @Serializable data object Settings : AuraRoute
 
-  @Serializable data class Player(val videoId: String, val playlistId: Long? = null) : AuraRoute
+  @Serializable
+  data class Player(
+    val videoId: String,
+    val playlistId: Long? = null,
+    val preservePlayerOnBack: Boolean = false,
+  ) : AuraRoute
 }

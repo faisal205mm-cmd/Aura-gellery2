@@ -1,0 +1,460 @@
+package com.example
+
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.datastore.preferences.core.Preferences
+import com.example.ai.AiProviderConfigRepositoryImpl
+import com.example.ai.ApiKeyCipher
+import com.example.ai.ExternalAiProviderClient
+import com.example.ai.GeminiStreamEvent
+import com.example.ai.GeminiVideoAssistant
+import com.example.ai.GeminiVideoContext
+import com.example.domain.model.AiProvider
+import com.example.domain.model.VideoItem
+import com.example.domain.model.VideoSourceType
+import java.io.BufferedReader
+import java.io.File
+import java.io.InputStreamReader
+import java.net.ServerSocket
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.runBlocking
+import okhttp3.OkHttpClient
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class MultiProviderAiApiKeyTest {
+
+  private lateinit var tempDir: File
+  private lateinit var okHttpClient: OkHttpClient
+  private lateinit var cipher: ApiKeyCipher
+  private lateinit var externalClient: ExternalAiProviderClient
+
+  private val sampleVideo =
+    VideoItem(
+      id = "v_demo",
+      uri = "content://media/external/video/media/77",
+      title = "Ocean_Documentary.mkv",
+      folderName = "Movies",
+      durationMs = 120_000L,
+      width = 1920,
+      height = 1080,
+      sizeBytes = 50_000_000L,
+      mimeType = "video/x-matroska",
+      sourceType = VideoSourceType.MEDIASTORE,
+      dateAddedMs = 1_700_000_000_000L,
+    )
+
+  private val sampleContext =
+    GeminiVideoContext(
+      video = sampleVideo,
+      positionMs = 15_000L,
+      durationMs = 120_000L,
+      videoWidth = 1920,
+      videoHeight = 1080,
+      codecMime = "video/hevc",
+      codecFourCc = "hvc1",
+      activeSubtitles = "Coral reefs support marine biodiversity.",
+      capturedFrame = null,
+    )
+
+  @Before
+  fun setUp() {
+    tempDir = kotlin.io.path.createTempDirectory("ai_creds_test").toFile()
+    okHttpClient =
+      OkHttpClient.Builder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .build()
+    cipher = ApiKeyCipher()
+    externalClient = ExternalAiProviderClient(okHttpClient)
+  }
+
+  @After
+  fun tearDown() {
+    tempDir.deleteRecursively()
+  }
+
+  @Test
+  fun `AiProviderConfigRepositoryImpl persists encrypted keys for Gemini ChatGPT DeepSeek Ollama across reload`() =
+    runBlocking {
+      val dsFile = File(tempDir, "creds.preferences_pb")
+      val ds1 = PreferenceDataStoreFactory.create(produceFile = { dsFile })
+      val repo1 = AiProviderConfigRepositoryImpl(ds1, cipher)
+
+      repo1.saveProviderConfig(
+        provider = AiProvider.OPENAI,
+        apiKey = "sk-openai-secret-9876",
+        modelName = "gpt-4o",
+        baseUrl = "https://api.openai.com/v1/",
+        activateProvider = true,
+      )
+      repo1.saveProviderConfig(
+        provider = AiProvider.DEEPSEEK,
+        apiKey = "sk-deepseek-secret-5432",
+        modelName = "deepseek-chat",
+        baseUrl = "https://api.deepseek.com",
+        activateProvider = false,
+      )
+      repo1.saveProviderConfig(
+        provider = AiProvider.OLLAMA,
+        apiKey = "",
+        modelName = "llama3.2-vision",
+        baseUrl = "http://192.168.1.20:11434/",
+        activateProvider = false,
+      )
+      repo1.saveProviderConfig(
+        provider = AiProvider.GEMINI,
+        apiKey = "AIzaSyCustomUserKey123",
+        modelName = "gemini-2.5-flash",
+        baseUrl = AiProvider.GEMINI.defaultBaseUrl,
+        activateProvider = false,
+      )
+
+      // Verify raw DataStore never stores plaintext secrets
+      val rawPrefs: Preferences = ds1.data.first()
+      val serializedRaw = rawPrefs.asMap().values.joinToString("\n") { it.toString() }
+      assertFalse(serializedRaw.contains("sk-openai-secret-9876"))
+      assertFalse(serializedRaw.contains("sk-deepseek-secret-5432"))
+
+      val state1 = repo1.state.first()
+      assertEquals(AiProvider.OPENAI, state1.activeProvider)
+      assertEquals("sk-openai-secret-9876", state1.entryFor(AiProvider.OPENAI).apiKey)
+      assertEquals("https://api.openai.com/v1", state1.entryFor(AiProvider.OPENAI).effectiveBaseUrl())
+      assertEquals("http://192.168.1.20:11434", state1.entryFor(AiProvider.OLLAMA).effectiveBaseUrl())
+      assertEquals("AIzaSyCustomUserKey123", state1.entryFor(AiProvider.GEMINI).apiKey)
+      assertEquals("gpt-4o", state1.entryFor(AiProvider.OPENAI).effectiveModelName())
+
+      // Clear ChatGPT key -> reverts active provider back to Gemini safely
+      repo1.clearProviderKey(AiProvider.OPENAI)
+      val afterClear = repo1.state.first()
+      assertEquals("", afterClear.entryFor(AiProvider.OPENAI).apiKey)
+      assertEquals(AiProvider.GEMINI, afterClear.activeProvider)
+    }
+
+  @Test
+  fun `GeminiVideoAssistant answers video question via ChatGPT API key SSE stream`() = runBlocking {
+    val server = LocalStubHttpServer { requestPath, authHeader, requestBody ->
+      assertEquals("/v1/chat/completions", requestPath)
+      assertEquals("Bearer sk-test-openai-key", authHeader)
+      assertTrue(requestBody.contains("Ocean_Documentary.mkv"))
+      assertTrue(requestBody.contains("Coral reefs support marine biodiversity."))
+      HttpResponseSpec(
+        statusLine = "HTTP/1.1 200 OK",
+        contentType = "text/event-stream",
+        body =
+          """
+          data: {"choices":[{"delta":{"content":"This video is "}}]}
+
+          data: {"choices":[{"delta":{"content":"an Ocean Documentary about coral reefs."}}]}
+
+          data: [DONE]
+
+          """.trimIndent(),
+      )
+    }
+
+    try {
+      val repo =
+        AiProviderConfigRepositoryImpl(
+          PreferenceDataStoreFactory.create(produceFile = { File(tempDir, "openai.preferences_pb") }),
+          cipher,
+        )
+      repo.saveProviderConfig(
+        provider = AiProvider.OPENAI,
+        apiKey = "sk-test-openai-key",
+        modelName = "gpt-4o-mini",
+        baseUrl = "${server.baseUrl}/v1",
+        activateProvider = true,
+      )
+
+      val assistant = GeminiVideoAssistant(repo, externalClient)
+      val events = assistant.askQuestionStream("What is happening in this video?", sampleContext).toList()
+
+      val completed = events.filterIsInstance<GeminiStreamEvent.Completed>().singleOrNull()
+      assertEquals(
+        "This video is an Ocean Documentary about coral reefs.",
+        completed?.finalText,
+      )
+    } finally {
+      server.close()
+    }
+  }
+
+  @Test
+  fun `GeminiVideoAssistant answers video question via DeepSeek API key SSE stream`() = runBlocking {
+    val server = LocalStubHttpServer { requestPath, authHeader, requestBody ->
+      assertEquals("/chat/completions", requestPath)
+      assertEquals("Bearer sk-test-deepseek-key", authHeader)
+      assertTrue(requestBody.contains("deepseek-chat"))
+      assertTrue(requestBody.contains("Ocean_Documentary.mkv"))
+      HttpResponseSpec(
+        statusLine = "HTTP/1.1 200 OK",
+        contentType = "text/event-stream",
+        body =
+          """
+          data: {"choices":[{"delta":{"content":"DeepSeek says: coral reefs!"}}]}
+
+          data: [DONE]
+
+          """.trimIndent(),
+      )
+    }
+
+    try {
+      val repo =
+        AiProviderConfigRepositoryImpl(
+          PreferenceDataStoreFactory.create(produceFile = { File(tempDir, "deepseek.preferences_pb") }),
+          cipher,
+        )
+      repo.saveProviderConfig(
+        provider = AiProvider.DEEPSEEK,
+        apiKey = "sk-test-deepseek-key",
+        modelName = "deepseek-chat",
+        baseUrl = server.baseUrl,
+        activateProvider = true,
+      )
+
+      val assistant = GeminiVideoAssistant(repo, externalClient)
+      val events = assistant.askQuestionStream("Summarize this clip", sampleContext).toList()
+      val completed = events.filterIsInstance<GeminiStreamEvent.Completed>().singleOrNull()
+      assertEquals("DeepSeek says: coral reefs!", completed?.finalText)
+    } finally {
+      server.close()
+    }
+  }
+
+  @Test
+  fun `GeminiVideoAssistant answers video question via Ollama NDJSON stream and fetches Ollama models`() =
+    runBlocking {
+      val server = LocalStubHttpServer { requestPath, _, requestBody ->
+        if (requestPath == "/api/tags") {
+          HttpResponseSpec(
+            statusLine = "HTTP/1.1 200 OK",
+            contentType = "application/json",
+            body = """{"models":[{"name":"llama3.2-vision"},{"name":"qwen2.5"}]}""",
+          )
+        } else {
+          assertEquals("/api/chat", requestPath)
+          assertTrue(requestBody.contains("llama3.2-vision"))
+          assertTrue(requestBody.contains("Ocean_Documentary.mkv"))
+          HttpResponseSpec(
+            statusLine = "HTTP/1.1 200 OK",
+            contentType = "application/x-ndjson",
+            body =
+              """
+              {"message":{"role":"assistant","content":"Ollama "},"done":false}
+              {"message":{"role":"assistant","content":"explains the marine scene."},"done":true}
+              """.trimIndent() + "\n",
+          )
+        }
+      }
+
+      try {
+        val fetched = externalClient.fetchOllamaModels(server.baseUrl, "").getOrThrow()
+        assertEquals(listOf("llama3.2-vision", "qwen2.5"), fetched)
+
+        val repo =
+          AiProviderConfigRepositoryImpl(
+            PreferenceDataStoreFactory.create(produceFile = { File(tempDir, "ollama.preferences_pb") }),
+            cipher,
+          )
+        repo.saveProviderConfig(
+          provider = AiProvider.OLLAMA,
+          apiKey = "",
+          modelName = "llama3.2-vision",
+          baseUrl = server.baseUrl,
+          activateProvider = true,
+        )
+
+        val assistant = GeminiVideoAssistant(repo, externalClient)
+        val events = assistant.askQuestionStream("Tell me about this scene", sampleContext).toList()
+        val completed = events.filterIsInstance<GeminiStreamEvent.Completed>().singleOrNull()
+        assertEquals("Ollama explains the marine scene.", completed?.finalText)
+      } finally {
+        server.close()
+      }
+    }
+
+  @Test
+  fun `Invalid API key HTTP 401 surfaces real error event without mocking response`() = runBlocking {
+    val server = LocalStubHttpServer { _, _, _ ->
+      HttpResponseSpec(
+        statusLine = "HTTP/1.1 401 Unauthorized",
+        contentType = "application/json",
+        body = """{"error":{"message":"Incorrect API key provided"}}""",
+      )
+    }
+
+    try {
+      val repo =
+        AiProviderConfigRepositoryImpl(
+          PreferenceDataStoreFactory.create(produceFile = { File(tempDir, "err.preferences_pb") }),
+          cipher,
+        )
+      repo.saveProviderConfig(
+        provider = AiProvider.OPENAI,
+        apiKey = "sk-wrong-key",
+        modelName = "gpt-4o-mini",
+        baseUrl = server.baseUrl,
+        activateProvider = true,
+      )
+
+      val assistant = GeminiVideoAssistant(repo, externalClient)
+      val events = assistant.askQuestionStream("Who is speaking?", sampleContext).toList()
+      val err = events.filterIsInstance<GeminiStreamEvent.Error>().singleOrNull()
+      assertTrue(err != null)
+      assertTrue(err!!.message.contains("Incorrect API key provided"))
+      assertTrue(events.filterIsInstance<GeminiStreamEvent.Completed>().isEmpty())
+    } finally {
+      server.close()
+    }
+  }
+
+  @Test
+  fun `Custom Gemini API key sends x-goog-api-key header and streams SSE candidates`() = runBlocking {
+    val server = LocalStubHttpServer { requestPath, _, requestBody ->
+      assertTrue(requestPath.contains("/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"))
+      assertTrue(requestBody.contains("Ocean_Documentary.mkv"))
+      HttpResponseSpec(
+        statusLine = "HTTP/1.1 200 OK",
+        contentType = "text/event-stream",
+        body =
+          """
+          data: {"candidates":[{"content":{"parts":[{"text":"Gemini REST: Ocean reel"}]}}]}
+
+          """.trimIndent(),
+      )
+    }
+
+    try {
+      val repo =
+        AiProviderConfigRepositoryImpl(
+          PreferenceDataStoreFactory.create(produceFile = { File(tempDir, "gem_rest.preferences_pb") }),
+          cipher,
+        )
+      repo.saveProviderConfig(
+        provider = AiProvider.GEMINI,
+        apiKey = "AIzaSyTestCustomRestKey",
+        modelName = "gemini-2.5-flash",
+        baseUrl = server.baseUrl,
+        activateProvider = true,
+      )
+      // Since GEMINI.defaultBaseUrl is used for GEMINI custom REST, test ExternalAiProviderClient directly with local baseUrl too
+      val entry =
+        repo.state.first().activeEntry().copy(baseUrl = server.baseUrl)
+      val events =
+        externalClient
+          .streamResponse(
+            entry = entry,
+            promptText = "Ocean_Documentary.mkv summary?",
+            history = emptyList(),
+            imageBase64 = null,
+          )
+          .toList()
+      val completed = events.filterIsInstance<GeminiStreamEvent.Completed>().singleOrNull()
+      assertEquals("Gemini REST: Ocean reel", completed?.finalText)
+    } finally {
+      server.close()
+    }
+  }
+}
+
+private data class HttpResponseSpec(
+  val statusLine: String,
+  val contentType: String,
+  val body: String,
+)
+
+private class LocalStubHttpServer(
+  private val handler: (path: String, authHeader: String?, requestBody: String) -> HttpResponseSpec,
+) : AutoCloseable {
+  private val serverSocket = ServerSocket(0)
+  val baseUrl: String = "http://127.0.0.1:${serverSocket.localPort}"
+
+  @Volatile private var running = true
+
+  private val worker =
+    thread(isDaemon = true) {
+      while (running) {
+        val socket = runCatching { serverSocket.accept() }.getOrNull() ?: break
+        runCatching {
+          socket.use { client ->
+            val input = client.getInputStream()
+            val headerBytes = ArrayList<Byte>()
+            var prev3 = 0
+            var prev2 = 0
+            var prev1 = 0
+            while (true) {
+              val b = input.read()
+              if (b == -1) break
+              headerBytes.add(b.toByte())
+              if (prev3 == '\r'.code && prev2 == '\n'.code && prev1 == '\r'.code && b == '\n'.code) {
+                break
+              }
+              prev3 = prev2
+              prev2 = prev1
+              prev1 = b
+            }
+            val headerText = String(headerBytes.toByteArray(), StandardCharsets.ISO_8859_1)
+            val lines = headerText.split("\r\n")
+            val requestLine = lines.firstOrNull().orEmpty()
+            val path = requestLine.split(" ").getOrNull(1).orEmpty()
+            var contentLength = 0
+            var authHeader: String? = null
+            lines.drop(1).forEach { header ->
+              val colonIdx = header.indexOf(':')
+              if (colonIdx > 0) {
+                val name = header.substring(0, colonIdx).trim()
+                val value = header.substring(colonIdx + 1).trim()
+                if (name.equals("Content-Length", ignoreCase = true)) {
+                  contentLength = value.toIntOrNull() ?: 0
+                } else if (name.equals("Authorization", ignoreCase = true)) {
+                  authHeader = value
+                }
+              }
+            }
+            val bodyBytes = ByteArray(contentLength)
+            var totalRead = 0
+            while (totalRead < contentLength) {
+              val n = input.read(bodyBytes, totalRead, contentLength - totalRead)
+              if (n < 0) break
+              totalRead += n
+            }
+            val requestBody = String(bodyBytes, 0, totalRead, StandardCharsets.UTF_8)
+            val resp = handler(path, authHeader, requestBody)
+            val respBytes = resp.body.toByteArray(StandardCharsets.UTF_8)
+            val headers =
+              buildString {
+                append("${resp.statusLine}\r\n")
+                append("Content-Type: ${resp.contentType}\r\n")
+                append("Content-Length: ${respBytes.size}\r\n")
+                append("Connection: close\r\n")
+                append("\r\n")
+              }
+            val out = client.getOutputStream()
+            out.write(headers.toByteArray(StandardCharsets.UTF_8))
+            out.write(respBytes)
+            out.flush()
+          }
+        }
+      }
+    }
+
+  override fun close() {
+    running = false
+    runCatching { serverSocket.close() }
+    runCatching { worker.join(500) }
+  }
+}

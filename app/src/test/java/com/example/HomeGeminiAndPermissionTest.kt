@@ -1,0 +1,520 @@
+package com.example
+
+import android.content.Context
+import android.net.Uri
+import android.os.Looper
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import com.example.ai.GeminiStreamEvent
+import com.example.ai.GeminiVideoContext
+import com.example.ai.VideoAiAssistant
+import com.example.ai.VideoFrameSampler
+import com.example.database.AuraDatabase
+import com.example.domain.model.AiProvider
+import com.example.domain.model.AiProviderSettingsState
+import com.example.domain.model.AspectResizeMode
+import com.example.domain.model.GestureSensitivity
+import com.example.domain.model.LibraryLayoutMode
+import com.example.domain.model.PlaybackSettings
+import com.example.domain.model.ProviderCredentialEntry
+import com.example.domain.model.SubtitleBackgroundStyle
+import com.example.domain.model.SubtitleFontSize
+import com.example.domain.model.SubtitleTextColor
+import com.example.domain.model.ThemeMode
+import com.example.domain.model.VideoItem
+import com.example.domain.model.VideoPlaylist
+import com.example.domain.model.VideoSortOption
+import com.example.domain.model.VideoSourceType
+import com.example.domain.repository.AiProviderConfigRepository
+import com.example.domain.repository.PlaylistRepository
+import com.example.domain.repository.SettingsRepository
+import com.example.domain.repository.VideoRepository
+import com.example.domain.usecase.ImportLocalVideosUseCase
+import com.example.domain.usecase.SavePlaybackProgressUseCase
+import com.example.domain.usecase.ToggleFavoriteUseCase
+import com.example.media.MediaLibrarySyncManager
+import com.example.media.MediaStoreVideoDataSource
+import com.example.player.AuraMediaCodecSelector
+import com.example.player.AuraPlayerManager
+import com.example.player.ExternalSubtitleDiscovery
+import com.example.player.PlayerModule
+import com.example.ui.HomePlaybackRequest
+import com.example.ui.MainViewModel
+import com.example.ui.home.HomeViewModel
+import com.example.utils.AppResult
+import com.example.utils.ErrorHandler
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.runBlocking
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class HomeGeminiAndPermissionTest {
+
+  private lateinit var context: Context
+  private lateinit var database: AuraDatabase
+  private lateinit var playerManager: AuraPlayerManager
+  private lateinit var videoRepository: FakeVideoRepository
+  private lateinit var playlistRepository: FakePlaylistRepository
+  private lateinit var settingsRepository: FakeSettingsRepository
+  private lateinit var syncManager: MediaLibrarySyncManager
+  private lateinit var fakeAiAssistant: FakeVideoAiAssistant
+  private lateinit var homeViewModel: HomeViewModel
+
+  private val sampleVideos =
+    listOf(
+      VideoItem(
+        id = "vid_1",
+        uri = "content://media/external/video/media/1",
+        title = "Sunset_Drone.mp4",
+        folderName = "Downloads",
+        durationMs = 60_000L,
+        width = 1280,
+        height = 720,
+        sizeBytes = 12_000_000L,
+        mimeType = "video/mp4",
+        sourceType = VideoSourceType.MEDIASTORE,
+        dateAddedMs = 1_700_000_000_000L,
+      ),
+      VideoItem(
+        id = "vid_2",
+        uri = "content://media/external/video/media/2",
+        title = "Tutorial_Clip.mkv",
+        folderName = "Downloads",
+        durationMs = 95_000L,
+        width = 1920,
+        height = 1080,
+        sizeBytes = 25_000_000L,
+        mimeType = "video/x-matroska",
+        sourceType = VideoSourceType.MEDIASTORE,
+        dateAddedMs = 1_700_000_100_000L,
+      ),
+      VideoItem(
+        id = "vid_3",
+        uri = "content://media/external/video/media/3",
+        title = "Camera_Walk.mp4",
+        folderName = "Camera",
+        durationMs = 30_000L,
+        width = 1280,
+        height = 720,
+        sizeBytes = 8_000_000L,
+        mimeType = "video/mp4",
+        sourceType = VideoSourceType.MEDIASTORE,
+        dateAddedMs = 1_700_000_200_000L,
+      ),
+    )
+
+  @Before
+  fun setUp() {
+    context = ApplicationProvider.getApplicationContext()
+    database =
+      Room.inMemoryDatabaseBuilder(context, AuraDatabase::class.java)
+        .allowMainThreadQueries()
+        .build()
+    val codecSelector = AuraMediaCodecSelector()
+    val factory = PlayerModule.provideExoPlayerFactory(context, codecSelector)
+    playerManager = AuraPlayerManager(factory, codecSelector, ErrorHandler())
+    videoRepository = FakeVideoRepository(sampleVideos)
+    playlistRepository = FakePlaylistRepository()
+    settingsRepository = FakeSettingsRepository()
+    val mediaStoreDataSource = MediaStoreVideoDataSource(context, Dispatchers.IO)
+    syncManager = MediaLibrarySyncManager(context, videoRepository, mediaStoreDataSource)
+    fakeAiAssistant = FakeVideoAiAssistant()
+
+    homeViewModel =
+      HomeViewModel(
+        playerManager = playerManager,
+        videoRepository = videoRepository,
+        playlistRepository = playlistRepository,
+        settingsRepository = settingsRepository,
+        mediaLibrarySyncManager = syncManager,
+        externalSubtitleDiscovery =
+          ExternalSubtitleDiscovery(context, database.externalSubtitleDao()),
+        savePlaybackProgressUseCase = SavePlaybackProgressUseCase(videoRepository),
+        toggleFavoriteUseCase = ToggleFavoriteUseCase(videoRepository),
+        videoFrameSampler = VideoFrameSampler(context),
+        videoAiAssistant = fakeAiAssistant,
+        aiProviderConfigRepository = FakeAiProviderConfigRepository(),
+      )
+  }
+
+  @After
+  fun tearDown() {
+    playerManager.releasePlayer()
+    database.close()
+    shadowOf(Looper.getMainLooper()).idle()
+  }
+
+  private suspend fun drainCoroutinesAndLooper() {
+    repeat(6) {
+      delay(35L)
+      shadowOf(Looper.getMainLooper()).idle()
+    }
+  }
+
+  @Test
+  fun `HomeViewModel starts completely cleared with no active video or Gemini panel open`() {
+    val state = homeViewModel.uiState.value
+    assertNull(state.activeVideo)
+    assertFalse(state.isGeminiOpen)
+    assertTrue(state.geminiMessages.isEmpty())
+    assertNull(state.geminiError)
+  }
+
+  @Test
+  fun `clicking folder video loads folder queue directly onto Home and close returns to cleared state`() =
+    runBlocking {
+      homeViewModel.loadVideoForHome(
+        HomePlaybackRequest(videoId = "vid_1", folderName = "Downloads")
+      )
+      drainCoroutinesAndLooper()
+
+      val state = homeViewModel.uiState.value
+      assertNotNull(state.activeVideo)
+      assertEquals("vid_1", state.activeVideo?.id)
+      assertEquals("Sunset_Drone.mp4", state.activeVideo?.title)
+      assertEquals(listOf("vid_1", "vid_2"), state.playback.queue.map { it.id })
+
+      homeViewModel.closeActiveVideo()
+      drainCoroutinesAndLooper()
+
+      val cleared = homeViewModel.uiState.value
+      assertNull(cleared.activeVideo)
+      assertFalse(cleared.isGeminiOpen)
+      assertNull(playerManager.currentPlayer)
+    }
+
+  @Test
+  fun `toggling Gemini bar and asking questions streams answer with active video context`() =
+    runBlocking {
+      homeViewModel.loadVideoForHome(
+        HomePlaybackRequest(videoId = "vid_1", folderName = "Downloads")
+      )
+      drainCoroutinesAndLooper()
+
+      assertFalse(homeViewModel.uiState.value.isGeminiOpen)
+      homeViewModel.toggleGeminiBar()
+      drainCoroutinesAndLooper()
+      assertTrue(homeViewModel.uiState.value.isGeminiOpen)
+
+      fakeAiAssistant.eventsToEmit =
+        listOf(
+          GeminiStreamEvent.Streaming("This video "),
+          GeminiStreamEvent.Completed("This video shows an aerial sunset clip."),
+        )
+
+      homeViewModel.sendGeminiQuestion("What is in this video?")
+      drainCoroutinesAndLooper()
+
+      val state = homeViewModel.uiState.value
+      assertFalse(state.isGeminiStreaming)
+      assertNull(state.geminiError)
+      assertEquals(2, state.geminiMessages.size)
+      assertTrue(state.geminiMessages[0].isUser)
+      assertEquals("What is in this video?", state.geminiMessages[0].text)
+      assertFalse(state.geminiMessages[1].isUser)
+      assertEquals("This video shows an aerial sunset clip.", state.geminiMessages[1].text)
+      assertEquals("vid_1", fakeAiAssistant.lastVideoContext?.video?.id)
+      assertEquals("What is in this video?", fakeAiAssistant.lastQuestion)
+    }
+
+  @Test
+  fun `Gemini API failure surfaces real error state without generating fake response`() =
+    runBlocking {
+      homeViewModel.loadVideoForHome(
+        HomePlaybackRequest(videoId = "vid_2", folderName = "Downloads")
+      )
+      drainCoroutinesAndLooper()
+
+      fakeAiAssistant.eventsToEmit =
+        listOf(GeminiStreamEvent.Error("Network unreachable while contacting Gemini"))
+
+      homeViewModel.sendGeminiQuestion("Explain Quantum Computing")
+      drainCoroutinesAndLooper()
+
+      val state = homeViewModel.uiState.value
+      assertFalse(state.isGeminiStreaming)
+      assertEquals("Network unreachable while contacting Gemini", state.geminiError)
+      assertEquals(1, state.geminiMessages.size)
+      assertTrue(state.geminiMessages.single().isUser)
+    }
+
+  @Test
+  fun `switching active folder video resets Gemini session`() = runBlocking {
+    homeViewModel.loadVideoForHome(HomePlaybackRequest(videoId = "vid_1", folderName = "Downloads"))
+    drainCoroutinesAndLooper()
+    homeViewModel.toggleGeminiBar()
+    homeViewModel.sendGeminiQuestion("Hello")
+    drainCoroutinesAndLooper()
+
+    homeViewModel.loadVideoForHome(HomePlaybackRequest(videoId = "vid_3", folderName = "Camera"))
+    drainCoroutinesAndLooper()
+
+    assertTrue(fakeAiAssistant.resetCount >= 1)
+    assertTrue(homeViewModel.uiState.value.geminiMessages.isEmpty())
+    assertEquals("vid_3", homeViewModel.uiState.value.activeVideo?.id)
+  }
+
+  @Test
+  fun `MainViewModel openVideoOnHome updates and clears HomePlaybackRequest`() {
+    val mainViewModel =
+      MainViewModel(
+        settingsRepository = settingsRepository,
+        errorHandler = ErrorHandler(),
+        playerManager = playerManager,
+        importLocalVideosUseCase = ImportLocalVideosUseCase(videoRepository),
+        mediaLibrarySyncManager = syncManager,
+      )
+
+    assertNull(mainViewModel.homePlaybackRequest.value)
+    mainViewModel.openVideoOnHome(videoId = "vid_2", folderName = "Downloads", playlistId = null)
+    val req = mainViewModel.homePlaybackRequest.value
+    assertNotNull(req)
+    assertEquals("vid_2", req?.videoId)
+    assertEquals("Downloads", req?.folderName)
+
+    mainViewModel.clearHomePlaybackRequest()
+    assertNull(mainViewModel.homePlaybackRequest.value)
+  }
+}
+
+private class FakeVideoAiAssistant : VideoAiAssistant {
+  var eventsToEmit: List<GeminiStreamEvent> =
+    listOf(GeminiStreamEvent.Completed("Streamed reply"))
+  var lastQuestion: String? = null
+  var lastVideoContext: GeminiVideoContext? = null
+  var resetCount: Int = 0
+
+  override fun resetSession() {
+    resetCount += 1
+  }
+
+  override fun askQuestionStream(
+    question: String,
+    videoContext: GeminiVideoContext?,
+  ): Flow<GeminiStreamEvent> = flow {
+    lastQuestion = question
+    lastVideoContext = videoContext
+    eventsToEmit.forEach { emit(it) }
+  }
+}
+
+private class FakeAiProviderConfigRepository : AiProviderConfigRepository {
+  private val stateFlow = MutableStateFlow(AiProviderSettingsState())
+  override val state: Flow<AiProviderSettingsState> = stateFlow
+
+  override suspend fun setActiveProvider(provider: AiProvider) {
+    stateFlow.value = stateFlow.value.copy(activeProvider = provider)
+  }
+
+  override suspend fun saveProviderConfig(
+    provider: AiProvider,
+    apiKey: String,
+    modelName: String,
+    baseUrl: String,
+    activateProvider: Boolean,
+  ) {
+    val updated = stateFlow.value.entries.toMutableMap()
+    updated[provider] = ProviderCredentialEntry(provider, apiKey, modelName, baseUrl)
+    stateFlow.value =
+      stateFlow.value.copy(
+        activeProvider = if (activateProvider) provider else stateFlow.value.activeProvider,
+        entries = updated,
+      )
+  }
+
+  override suspend fun clearProviderKey(provider: AiProvider) {
+    val updated = stateFlow.value.entries.toMutableMap()
+    updated[provider] = updated[provider]?.copy(apiKey = "") ?: ProviderCredentialEntry(provider)
+    stateFlow.value = stateFlow.value.copy(entries = updated)
+  }
+
+  override suspend fun resetAllAiConfig() {
+    stateFlow.value = AiProviderSettingsState()
+  }
+}
+
+private class FakeVideoRepository(initial: List<VideoItem>) : VideoRepository {
+  private val items = MutableStateFlow(initial)
+
+  override fun observeAllVideos(): Flow<List<VideoItem>> = items
+
+  override fun observeVideoById(videoId: String): Flow<VideoItem?> =
+    items.map { list -> list.firstOrNull { it.id == videoId } }
+
+  override suspend fun getVideoById(videoId: String): VideoItem? =
+    items.value.firstOrNull { it.id == videoId }
+
+  override suspend fun syncMediaStoreLibrary(): AppResult<Int> = AppResult.Success(items.value.size)
+
+  override suspend fun importLocalVideos(
+    uris: List<Uri>,
+    persistPermission: Boolean,
+  ): AppResult<List<VideoItem>> = AppResult.Success(emptyList())
+
+  override suspend fun addNetworkStream(url: String, title: String?): AppResult<VideoItem> =
+    AppResult.Success(items.value.first())
+
+  override suspend fun toggleFavorite(videoId: String, isFavorite: Boolean): AppResult<Unit> {
+    items.value = items.value.map { if (it.id == videoId) it.copy(isFavorite = isFavorite) else it }
+    return AppResult.Success(Unit)
+  }
+
+  override suspend fun updatePlaybackProgress(
+    videoId: String,
+    positionMs: Long,
+    durationMs: Long,
+  ): AppResult<Unit> = AppResult.Success(Unit)
+
+  override suspend fun renameVideo(videoId: String, newTitle: String): AppResult<Unit> =
+    AppResult.Success(Unit)
+
+  override suspend fun removeVideo(videoId: String): AppResult<Unit> = AppResult.Success(Unit)
+
+  override suspend fun clearVideoHistory(videoId: String): AppResult<Unit> = AppResult.Success(Unit)
+
+  override suspend fun clearWatchHistory(): AppResult<Unit> = AppResult.Success(Unit)
+}
+
+private class FakePlaylistRepository : PlaylistRepository {
+  private val playlists = MutableStateFlow<List<VideoPlaylist>>(emptyList())
+
+  override fun observePlaylists(): Flow<List<VideoPlaylist>> = playlists
+
+  override fun observePlaylistById(playlistId: Long): Flow<VideoPlaylist?> =
+    playlists.map { list -> list.firstOrNull { it.id == playlistId } }
+
+  override suspend fun createPlaylist(name: String, description: String): AppResult<Long> =
+    AppResult.Success(1L)
+
+  override suspend fun renamePlaylist(
+    playlistId: Long,
+    name: String,
+    description: String,
+  ): AppResult<Unit> = AppResult.Success(Unit)
+
+  override suspend fun deletePlaylist(playlistId: Long): AppResult<Unit> = AppResult.Success(Unit)
+
+  override suspend fun addVideoToPlaylist(playlistId: Long, videoId: String): AppResult<Unit> =
+    AppResult.Success(Unit)
+
+  override suspend fun removeVideoFromPlaylist(playlistId: Long, videoId: String): AppResult<Unit> =
+    AppResult.Success(Unit)
+}
+
+private class FakeSettingsRepository : SettingsRepository {
+  private val state = MutableStateFlow(PlaybackSettings())
+  override val settings: Flow<PlaybackSettings> = state
+
+  override suspend fun setThemeMode(mode: ThemeMode) {
+    state.value = state.value.copy(themeMode = mode)
+  }
+
+  override suspend fun setDynamicColor(enabled: Boolean) {
+    state.value = state.value.copy(dynamicColor = enabled)
+  }
+
+  override suspend fun setDefaultPlaybackSpeed(speed: Float) {
+    state.value = state.value.copy(defaultPlaybackSpeed = speed)
+  }
+
+  override suspend fun setResumePlayback(enabled: Boolean) {
+    state.value = state.value.copy(resumePlayback = enabled)
+  }
+
+  override suspend fun setAutoPlayNext(enabled: Boolean) {
+    state.value = state.value.copy(autoPlayNext = enabled)
+  }
+
+  override suspend fun setBackgroundAudioPlayback(enabled: Boolean) {
+    state.value = state.value.copy(backgroundAudioPlayback = enabled)
+  }
+
+  override suspend fun setAutoEnterPipOnHome(enabled: Boolean) {
+    state.value = state.value.copy(autoEnterPipOnHome = enabled)
+  }
+
+  override suspend fun setDefaultAspectMode(mode: AspectResizeMode) {
+    state.value = state.value.copy(defaultAspectMode = mode)
+  }
+
+  override suspend fun setDoubleTapSeekSeconds(seconds: Int) {
+    state.value = state.value.copy(doubleTapSeekSeconds = seconds)
+  }
+
+  override suspend fun setControlsAutoHideSeconds(seconds: Int) {
+    state.value = state.value.copy(controlsAutoHideSeconds = seconds)
+  }
+
+  override suspend fun setLibraryLayoutMode(mode: LibraryLayoutMode) {
+    state.value = state.value.copy(libraryLayoutMode = mode)
+  }
+
+  override suspend fun setDefaultSortOption(option: VideoSortOption) {
+    state.value = state.value.copy(defaultSortOption = option)
+  }
+
+  override suspend fun setGestureControlsEnabled(enabled: Boolean) {
+    state.value = state.value.copy(gestureControlsEnabled = enabled)
+  }
+
+  override suspend fun setGestureSensitivity(sensitivity: GestureSensitivity) {
+    state.value = state.value.copy(gestureSensitivity = sensitivity)
+  }
+
+  override suspend fun setLongPressSpeed(speed: Float) {
+    state.value = state.value.copy(longPressSpeed = speed)
+  }
+
+  override suspend fun setRememberBrightness(enabled: Boolean) {
+    state.value = state.value.copy(rememberBrightness = enabled)
+  }
+
+  override suspend fun setPreferredBrightness(brightness: Float) {
+    state.value = state.value.copy(preferredBrightness = brightness)
+  }
+
+  override suspend fun setSubtitlesEnabled(enabled: Boolean) {
+    state.value = state.value.copy(subtitlesEnabled = enabled)
+  }
+
+  override suspend fun setSubtitleFontSize(fontSize: SubtitleFontSize) {
+    state.value = state.value.copy(subtitleFontSize = fontSize)
+  }
+
+  override suspend fun setSubtitleTextColor(textColor: SubtitleTextColor) {
+    state.value = state.value.copy(subtitleTextColor = textColor)
+  }
+
+  override suspend fun setSubtitleBackgroundStyle(style: SubtitleBackgroundStyle) {
+    state.value = state.value.copy(subtitleBackgroundStyle = style)
+  }
+
+  override suspend fun setPreferredAudioLanguage(languageCode: String?) {
+    state.value = state.value.copy(preferredAudioLanguage = languageCode)
+  }
+
+  override suspend fun setPreferSoftwareDecoder(enabled: Boolean) {
+    state.value = state.value.copy(preferSoftwareDecoder = enabled)
+  }
+
+  override suspend fun resetToDefaults() {
+    state.value = PlaybackSettings()
+  }
+}

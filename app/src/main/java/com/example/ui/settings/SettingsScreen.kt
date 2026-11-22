@@ -103,6 +103,11 @@ fun SettingsScreen(
   viewModel: SettingsViewModel = hiltViewModel(),
 ) {
   val settings by viewModel.settings.collectAsStateWithLifecycle()
+  val aiConfigState by viewModel.aiConfigState.collectAsStateWithLifecycle()
+  val aiFeedbackMessage by viewModel.aiFeedbackMessage.collectAsStateWithLifecycle()
+  val aiFeedbackIsError by viewModel.aiFeedbackIsError.collectAsStateWithLifecycle()
+  val ollamaModels by viewModel.ollamaModels.collectAsStateWithLifecycle()
+  val isFetchingOllamaModels by viewModel.isFetchingOllamaModels.collectAsStateWithLifecycle()
   val historyCleared by viewModel.historyClearedBanner.collectAsStateWithLifecycle()
   val settingsReset by viewModel.settingsResetBanner.collectAsStateWithLifecycle()
   var showClearHistoryConfirm by remember { mutableStateOf(false) }
@@ -141,6 +146,20 @@ fun SettingsScreen(
       horizontalAlignment = Alignment.CenterHorizontally,
       modifier = Modifier.fillMaxSize().testTag("settings_list"),
     ) {
+      item(key = "ai_api_keys_section") {
+        AiApiSettingsSection(
+          aiState = aiConfigState,
+          feedbackMessage = aiFeedbackMessage,
+          feedbackIsError = aiFeedbackIsError,
+          ollamaModels = ollamaModels,
+          isFetchingOllamaModels = isFetchingOllamaModels,
+          onSelectActiveProvider = viewModel::selectActiveAiProvider,
+          onSaveProviderConfig = viewModel::saveAiProviderConfig,
+          onClearProviderKey = viewModel::clearAiProviderKey,
+          onFetchOllamaModels = viewModel::fetchOllamaModels,
+        )
+      }
+
       item(key = "appearance_section") {
         SettingsSectionCard(title = "Appearance & Theme") {
           Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)) {

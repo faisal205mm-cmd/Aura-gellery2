@@ -3,163 +3,678 @@ package com.example.ui.home
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.text.Cue
+import com.example.ai.GeminiStreamEvent
+import com.example.ai.GeminiVideoContext
+import com.example.ai.VideoAiAssistant
+import com.example.ai.VideoFrameSampler
+import com.example.domain.model.AiProvider
+import com.example.domain.model.AiProviderSettingsState
+import com.example.domain.model.AspectResizeMode
+import com.example.domain.model.AudioTrackOption
+import com.example.domain.model.PlaybackSettings
+import com.example.domain.model.SubtitleBackgroundStyle
+import com.example.domain.model.SubtitleFontSize
+import com.example.domain.model.SubtitleTextColor
+import com.example.domain.model.SubtitleTrackOption
 import com.example.domain.model.VideoItem
+import com.example.domain.model.VideoQualityOption
+import com.example.domain.repository.AiProviderConfigRepository
+import com.example.domain.repository.PlaylistRepository
+import com.example.domain.repository.SettingsRepository
 import com.example.domain.repository.VideoRepository
-import com.example.domain.usecase.AddNetworkStreamUseCase
-import com.example.domain.usecase.ImportLocalVideosUseCase
+import com.example.domain.usecase.SavePlaybackProgressUseCase
 import com.example.domain.usecase.ToggleFavoriteUseCase
 import com.example.media.MediaLibrarySyncManager
 import com.example.media.MediaPermissionLevel
-import com.example.utils.AppError
-import com.example.utils.defaultThrowableToAppError
+import com.example.player.AuraPlayerManager
+import com.example.player.ExternalSubtitleDiscovery
+import com.example.player.PlayerPlaybackState
+import com.example.player.SubtitleImportResult
+import com.example.player.TimedTextCue
+import com.example.player.VideoSurfaceMode
+import com.example.ui.HomePlaybackRequest
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
+import kotlin.math.abs
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.flatMapLatest
-import kotlinx.coroutines.flow.flowOn
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
-data class HomeUiState(
-  val isLoading: Boolean = true,
-  val isSyncingMediaStore: Boolean = false,
-  val permissionLevel: MediaPermissionLevel = MediaPermissionLevel.DENIED,
-  val error: AppError? = null,
-  val searchQuery: String = "",
-  val searchResults: List<VideoItem> = emptyList(),
-  val continueWatching: VideoItem? = null,
-  val recentlyPlayed: List<VideoItem> = emptyList(),
-  val recentlyAdded: List<VideoItem> = emptyList(),
-  val favoriteVideos: List<VideoItem> = emptyList(),
-  val totalVideoCount: Int = 0,
-  val isImporting: Boolean = false,
+data class GeminiChatMessage(
+  val id: String,
+  val isUser: Boolean,
+  val text: String,
+  val isStreaming: Boolean = false,
+  val timestampMs: Long = System.currentTimeMillis(),
 )
 
-@OptIn(ExperimentalCoroutinesApi::class)
+private data class HomeChatState(
+  val isOpen: Boolean = false,
+  val messages: List<GeminiChatMessage> = emptyList(),
+  val isStreaming: Boolean = false,
+  val error: String? = null,
+)
+
+private data class HomeAuxState(
+  val hasSession: Boolean = false,
+  val isLoadingSource: Boolean = false,
+  val subtitleFeedbackMessage: String? = null,
+  val chat: HomeChatState = HomeChatState(),
+  val aiConfig: AiProviderSettingsState = AiProviderSettingsState(),
+)
+
+data class HomeUiState(
+  val isSyncingMediaStore: Boolean = false,
+  val permissionLevel: MediaPermissionLevel = MediaPermissionLevel.DENIED,
+  val activeVideo: VideoItem? = null,
+  val playback: PlayerPlaybackState = PlayerPlaybackState(),
+  val settings: PlaybackSettings = PlaybackSettings(),
+  val isLoadingSource: Boolean = false,
+  val subtitleFeedbackMessage: String? = null,
+  val isGeminiOpen: Boolean = false,
+  val geminiMessages: List<GeminiChatMessage> = emptyList(),
+  val isGeminiStreaming: Boolean = false,
+  val geminiError: String? = null,
+  val activeAiProvider: AiProvider = AiProvider.GEMINI,
+  val activeAiLabel: String = "Gemini (Built-in AI)",
+  val configuredAiProviders: List<AiProvider> = listOf(AiProvider.GEMINI),
+)
+
 @HiltViewModel
 class HomeViewModel
 @Inject
 constructor(
+  private val playerManager: AuraPlayerManager,
   private val videoRepository: VideoRepository,
+  private val playlistRepository: PlaylistRepository,
+  private val settingsRepository: SettingsRepository,
   private val mediaLibrarySyncManager: MediaLibrarySyncManager,
-  private val importLocalVideosUseCase: ImportLocalVideosUseCase,
-  private val addNetworkStreamUseCase: AddNetworkStreamUseCase,
+  private val externalSubtitleDiscovery: ExternalSubtitleDiscovery,
+  private val savePlaybackProgressUseCase: SavePlaybackProgressUseCase,
   private val toggleFavoriteUseCase: ToggleFavoriteUseCase,
+  private val videoFrameSampler: VideoFrameSampler,
+  private val videoAiAssistant: VideoAiAssistant,
+  private val aiProviderConfigRepository: AiProviderConfigRepository,
 ) : ViewModel() {
 
-  private val searchQuery = MutableStateFlow("")
-  private val isImporting = MutableStateFlow(false)
-  private val refreshTrigger = MutableStateFlow(0)
+  private val hasHomeSession = MutableStateFlow(false)
+  private val isLoadingSource = MutableStateFlow(false)
+  private val subtitleFeedbackMessage = MutableStateFlow<String?>(null)
+  private val chatState = MutableStateFlow(HomeChatState())
 
-  private val videosStream =
-    refreshTrigger.flatMapLatest {
-      videoRepository
-        .observeAllVideos()
-        .map<List<VideoItem>, Pair<List<VideoItem>, AppError?>> { it to null }
-        .catch { emit(emptyList<VideoItem>() to defaultThrowableToAppError(it)) }
+  private var pollingJob: Job? = null
+  private var geminiJob: Job? = null
+  private var activeGeminiVideoId: String? = null
+  private var lastPersistedAtMs: Long = 0L
+  private var lastPersistedVideoId: String? = null
+  private var lastPersistedPositionMs: Long = -1L
+
+  val subtitleCues: StateFlow<List<Cue>> = playerManager.subtitleCues
+
+  private val coreMediaFlow =
+    combine(
+      playerManager.state,
+      settingsRepository.settings,
+      mediaLibrarySyncManager.permissionLevel,
+      mediaLibrarySyncManager.isSyncing,
+      videoRepository.observeAllVideos(),
+    ) { playback, settings, permissionLevel, isSyncing, allVideos ->
+      CoreMediaSnapshot(
+        playback = playback,
+        settings = settings,
+        permissionLevel = permissionLevel,
+        isSyncing = isSyncing,
+        allVideos = allVideos,
+      )
+    }
+
+  private val auxFlow =
+    combine(
+      hasHomeSession,
+      isLoadingSource,
+      subtitleFeedbackMessage,
+      chatState,
+      aiProviderConfigRepository.state,
+    ) { hasSession, loading, subFeedback, chat, aiConfig ->
+      HomeAuxState(
+        hasSession = hasSession,
+        isLoadingSource = loading,
+        subtitleFeedbackMessage = subFeedback,
+        chat = chat,
+        aiConfig = aiConfig,
+      )
     }
 
   val uiState: StateFlow<HomeUiState> =
-    combine(
-        videosStream,
-        searchQuery,
-        isImporting,
-        mediaLibrarySyncManager.permissionLevel,
-        mediaLibrarySyncManager.isSyncing,
-      ) { (allVideos, error), query, importing, permissionLevel, syncing ->
-        val normalizedQuery = query.trim().lowercase()
-        val searchResults =
-          if (normalizedQuery.isEmpty()) emptyList()
-          else
-            allVideos
-              .filter {
-                it.title.lowercase().contains(normalizedQuery) ||
-                  it.folderName.lowercase().contains(normalizedQuery)
-              }
-              .take(24)
-
-        val recentlyPlayed =
-          allVideos
-            .filter { it.lastPlayedAtMs != null }
-            .sortedByDescending { it.lastPlayedAtMs ?: 0L }
-            .take(12)
-
-        val continueWatching =
-          recentlyPlayed.firstOrNull { video ->
-            video.lastPlayedPositionMs > 1_500L &&
-              (video.durationMs <= 0L || video.lastPlayedPositionMs < video.durationMs - 2_000L)
-          } ?: recentlyPlayed.firstOrNull()
-
-        val recentlyAdded = allVideos.sortedByDescending { it.dateAddedMs }.take(12)
-        val favoriteVideos =
-          allVideos.filter { it.isFavorite }.sortedByDescending { it.dateAddedMs }.take(12)
-
-        HomeUiState(
-          isLoading = false,
-          isSyncingMediaStore = syncing,
-          permissionLevel = permissionLevel,
-          error = error,
-          searchQuery = query,
-          searchResults = searchResults,
-          continueWatching = continueWatching,
-          recentlyPlayed = recentlyPlayed,
-          recentlyAdded = recentlyAdded,
-          favoriteVideos = favoriteVideos,
-          totalVideoCount = allVideos.size,
-          isImporting = importing,
-        )
-      }
-      .flowOn(Dispatchers.Default)
+    combine(coreMediaFlow, auxFlow) { core, aux ->
+      val currentPlaybackVideo = core.playback.currentVideo
+      val resolvedActiveVideo =
+        if (aux.hasSession && currentPlaybackVideo != null) {
+          core.allVideos.firstOrNull { it.id == currentPlaybackVideo.id } ?: currentPlaybackVideo
+        } else {
+          null
+        }
+      HomeUiState(
+        isSyncingMediaStore = core.isSyncing,
+        permissionLevel = core.permissionLevel,
+        activeVideo = resolvedActiveVideo,
+        playback = core.playback,
+        settings = core.settings,
+        isLoadingSource = aux.isLoadingSource,
+        subtitleFeedbackMessage = aux.subtitleFeedbackMessage,
+        isGeminiOpen = aux.chat.isOpen,
+        geminiMessages = aux.chat.messages,
+        isGeminiStreaming = aux.chat.isStreaming,
+        geminiError = aux.chat.error,
+        activeAiProvider = aux.aiConfig.activeProvider,
+        activeAiLabel = aux.aiConfig.activeModeBadge(),
+        configuredAiProviders = aux.aiConfig.configuredProviders(),
+      )
+    }
       .stateIn(
         scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5_000),
+        started = SharingStarted.Eagerly,
         initialValue = HomeUiState(),
       )
 
-  fun onSearchQueryChange(query: String) {
-    searchQuery.value = query
-  }
-
-  fun onPermissionsChanged() {
-    viewModelScope.launch { mediaLibrarySyncManager.syncNowIfPermitted() }
-  }
-
-  fun retry() {
-    refreshTrigger.value += 1
-    onPermissionsChanged()
-  }
-
-  fun importVideos(uris: List<Uri>, persistPermission: Boolean) {
-    if (uris.isEmpty()) return
+  init {
     viewModelScope.launch {
-      isImporting.value = true
-      try {
-        importLocalVideosUseCase(uris, persistPermission)
-      } finally {
-        isImporting.value = false
+      playerManager.progressSnapshots.collect { snapshot ->
+        savePlaybackProgressUseCase(snapshot.videoId, snapshot.positionMs, snapshot.durationMs)
       }
     }
   }
 
-  fun addNetworkStream(url: String, title: String?) {
-    viewModelScope.launch {
-      isImporting.value = true
-      try {
-        addNetworkStreamUseCase(url, title)
-      } finally {
-        isImporting.value = false
-      }
+  fun onPermissionsUpdated() {
+    viewModelScope.launch { mediaLibrarySyncManager.syncNowIfPermitted(force = true) }
+  }
+
+  fun onHomeForegrounded() {
+    mediaLibrarySyncManager.refreshPermissionState()
+    if (playerManager.currentPlayer != null && playerManager.state.value.currentVideo != null) {
+      playerManager.setUiActive(true)
+      hasHomeSession.value = true
+      startPolling()
+    } else if (hasHomeSession.value && playerManager.state.value.currentVideo == null) {
+      hasHomeSession.value = false
     }
   }
 
-  fun toggleFavorite(video: VideoItem) {
+  fun onHomePausedOrHidden() {
+    pollingJob?.cancel()
+    persistCurrentProgress(onlyIfMoved = false)
+  }
+
+  fun loadVideoForHome(request: HomePlaybackRequest) {
+    val activeVideoChanged = activeGeminiVideoId != null && activeGeminiVideoId != request.videoId
+    if (activeVideoChanged) {
+      geminiJob?.cancel()
+      videoAiAssistant.resetSession()
+      chatState.update {
+        it.copy(
+          messages = emptyList(),
+          isStreaming = false,
+          error = null,
+        )
+      }
+    }
+    activeGeminiVideoId = request.videoId
+
+    hasHomeSession.value = true
+
+    viewModelScope.launch(Dispatchers.Main.immediate) {
+      playerManager.setUiActive(true)
+      playerManager.acquirePlayer()
+
+      val currentPlayer = playerManager.currentPlayer
+      val currentVideo = playerManager.state.value.currentVideo
+      if (
+        currentPlayer != null &&
+          currentPlayer.mediaItemCount > 0 &&
+          currentVideo?.id == request.videoId &&
+          currentVideo.folderName == (request.folderName ?: currentVideo.folderName)
+      ) {
+        isLoadingSource.value = false
+        startPolling()
+        return@launch
+      }
+
+      isLoadingSource.value = true
+      val currentSettings = settingsRepository.settings.first()
+      val playlistVideos =
+        if (request.playlistId != null && request.playlistId > 0L) {
+          playlistRepository.observePlaylistById(request.playlistId).first()?.videos.orEmpty()
+        } else {
+          emptyList()
+        }
+      val folderVideos =
+        if (!request.folderName.isNullOrBlank()) {
+          videoRepository.observeAllVideos().first().filter { it.folderName == request.folderName }
+        } else {
+          emptyList()
+        }
+
+      val queue =
+        when {
+          playlistVideos.isNotEmpty() -> playlistVideos
+          folderVideos.isNotEmpty() -> folderVideos
+          currentSettings.autoPlayNext -> videoRepository.observeAllVideos().first()
+          else -> listOfNotNull(videoRepository.getVideoById(request.videoId))
+        }
+
+      val finalQueue = queue.ifEmpty { listOfNotNull(videoRepository.getVideoById(request.videoId)) }
+      val startIndex = finalQueue.indexOfFirst { it.id == request.videoId }.coerceAtLeast(0)
+
+      if (finalQueue.isNotEmpty()) {
+        val startVideo = finalQueue[startIndex]
+        val discoveredSubtitles = externalSubtitleDiscovery.loadSubtitlesForVideo(startVideo)
+        val parsedCuesMap = mutableMapOf<String, List<TimedTextCue>>()
+        discoveredSubtitles.forEach { attachment ->
+          if (
+            attachment.mimeType == MimeTypes.APPLICATION_SUBRIP ||
+              attachment.mimeType == MimeTypes.TEXT_VTT
+          ) {
+            val cues =
+              externalSubtitleDiscovery.readParsedSrtOrVttCues(
+                attachment.subtitleUri,
+                attachment.mimeType,
+              )
+            if (cues.isNotEmpty()) {
+              parsedCuesMap[attachment.subtitleUri] = cues
+            }
+          }
+        }
+        withContext(Dispatchers.Main.immediate) {
+          playerManager.cacheParsedExternalSubtitles(
+            videoId = startVideo.id,
+            attachments = discoveredSubtitles,
+            parsedByUri = parsedCuesMap,
+          )
+
+          playerManager.playQueue(
+            videos = finalQueue,
+            startIndex = startIndex,
+            resumeSavedPosition = currentSettings.resumePlayback,
+            initialSpeed = currentSettings.defaultPlaybackSpeed,
+            aspectMode = currentSettings.defaultAspectMode,
+            subtitlesEnabled = currentSettings.subtitlesEnabled,
+            preferredAudioLanguage = currentSettings.preferredAudioLanguage,
+            initialExternalSubtitles =
+              if (discoveredSubtitles.isNotEmpty()) {
+                mapOf(startVideo.id to discoveredSubtitles)
+              } else {
+                emptyMap()
+              },
+            preferSoftwareDecoder = currentSettings.preferSoftwareDecoder,
+          )
+        }
+      }
+      isLoadingSource.value = false
+      startPolling()
+    }
+  }
+
+  fun closeActiveVideo() {
+    pollingJob?.cancel()
+    geminiJob?.cancel()
+    persistCurrentProgress(onlyIfMoved = false)
+    videoAiAssistant.resetSession()
+    activeGeminiVideoId = null
+    hasHomeSession.value = false
+    chatState.value = HomeChatState()
+    playerManager.setUiActive(false)
+    playerManager.releasePlayer()
+  }
+
+  fun toggleGeminiBar() {
+    chatState.update { it.copy(isOpen = !it.isOpen) }
+  }
+
+  fun closeGeminiBar() {
+    chatState.update { it.copy(isOpen = false) }
+  }
+
+  fun clearGeminiChat() {
+    geminiJob?.cancel()
+    videoAiAssistant.resetSession()
+    chatState.update {
+      it.copy(
+        messages = emptyList(),
+        isStreaming = false,
+        error = null,
+      )
+    }
+  }
+
+  fun selectAiProvider(provider: AiProvider) {
+    viewModelScope.launch {
+      aiProviderConfigRepository.setActiveProvider(provider)
+      videoAiAssistant.resetSession()
+    }
+  }
+
+  fun sendGeminiQuestion(rawQuestion: String) {
+    val cleanQuestion = rawQuestion.trim()
+    if (cleanQuestion.isEmpty() || chatState.value.isStreaming) return
+
+    val userMessage =
+      GeminiChatMessage(
+        id = "user_${System.nanoTime()}",
+        isUser = true,
+        text = cleanQuestion,
+        isStreaming = false,
+      )
+    val assistantId = "ai_${System.nanoTime()}"
+    val streamingPlaceholder =
+      GeminiChatMessage(
+        id = assistantId,
+        isUser = false,
+        text = "",
+        isStreaming = true,
+      )
+
+    chatState.update {
+      it.copy(
+        isOpen = true,
+        isStreaming = true,
+        error = null,
+        messages = it.messages + userMessage + streamingPlaceholder,
+      )
+    }
+
+    geminiJob?.cancel()
+    geminiJob =
+      viewModelScope.launch {
+        try {
+          val playbackSnapshot = playerManager.state.value
+          val currentVideo = uiState.value.activeVideo ?: playbackSnapshot.currentVideo
+          val activeCaptions =
+            subtitleCues.value
+              .mapNotNull { it.text?.toString()?.trim() }
+              .filter { it.isNotEmpty() }
+              .joinToString(" | ")
+              .takeIf { it.isNotBlank() }
+
+          val capturedFrame =
+            videoFrameSampler.captureFrame(
+              video = currentVideo,
+              positionMs = playbackSnapshot.currentPositionMs,
+            )
+
+          val context =
+            currentVideo?.let { video ->
+              GeminiVideoContext(
+                video = video,
+                positionMs = playbackSnapshot.currentPositionMs,
+                durationMs = playbackSnapshot.durationMs,
+                videoWidth = playbackSnapshot.videoWidth,
+                videoHeight = playbackSnapshot.videoHeight,
+                codecMime = playbackSnapshot.videoCodecMime,
+                codecFourCc = playbackSnapshot.videoCodecFourCc,
+                activeSubtitles = activeCaptions,
+                capturedFrame = capturedFrame,
+              )
+            }
+
+          videoAiAssistant.askQuestionStream(cleanQuestion, context).collect { event ->
+            when (event) {
+              is GeminiStreamEvent.Streaming -> {
+                chatState.update { state ->
+                  state.copy(
+                    messages =
+                      state.messages.map { msg ->
+                        if (msg.id == assistantId) {
+                          msg.copy(text = event.accumulatedText, isStreaming = true)
+                        } else {
+                          msg
+                        }
+                      }
+                  )
+                }
+              }
+              is GeminiStreamEvent.Completed -> {
+                chatState.update { state ->
+                  state.copy(
+                    isStreaming = false,
+                    messages =
+                      state.messages.map { msg ->
+                        if (msg.id == assistantId) {
+                          msg.copy(text = event.finalText, isStreaming = false)
+                        } else {
+                          msg
+                        }
+                      },
+                  )
+                }
+              }
+              is GeminiStreamEvent.Error -> {
+                chatState.update { state ->
+                  state.copy(
+                    isStreaming = false,
+                    error = event.message,
+                    messages = state.messages.filterNot { it.id == assistantId && it.text.isBlank() },
+                  )
+                }
+              }
+            }
+          }
+        } catch (e: CancellationException) {
+          throw e
+        } catch (e: Exception) {
+          chatState.update { state ->
+            state.copy(
+              isStreaming = false,
+              error = e.localizedMessage ?: "Failed to get response from Gemini.",
+              messages = state.messages.filterNot { it.id == assistantId && it.text.isBlank() },
+            )
+          }
+        } finally {
+          chatState.update { it.copy(isStreaming = false) }
+        }
+      }
+  }
+
+  private fun startPolling() {
+    pollingJob?.cancel()
+    pollingJob =
+      viewModelScope.launch {
+        while (isActive) {
+          playerManager.pollPosition()
+          val now = System.currentTimeMillis()
+          if (now - lastPersistedAtMs >= 2_500L) {
+            persistCurrentProgress(onlyIfMoved = true)
+            lastPersistedAtMs = now
+          }
+          val activeState = playerManager.state.value
+          val intervalMs =
+            when {
+              activeState.subtitlesEnabled && activeState.subtitleDelayMs != 0L -> 150L
+              activeState.isPlaying || activeState.isBuffering -> 450L
+              else -> 1_000L
+            }
+          delay(intervalMs)
+        }
+      }
+  }
+
+  private fun persistCurrentProgress(onlyIfMoved: Boolean) {
+    val snapshot = playerManager.currentProgressSnapshot() ?: return
+    if (
+      onlyIfMoved &&
+        snapshot.videoId == lastPersistedVideoId &&
+        abs(snapshot.positionMs - lastPersistedPositionMs) < 500L
+    ) {
+      return
+    }
+    lastPersistedVideoId = snapshot.videoId
+    lastPersistedPositionMs = snapshot.positionMs
+    viewModelScope.launch {
+      savePlaybackProgressUseCase(snapshot.videoId, snapshot.positionMs, snapshot.durationMs)
+    }
+  }
+
+  fun togglePlayPause() = playerManager.togglePlayPause()
+
+  fun seekTo(positionMs: Long) = playerManager.seekTo(positionMs)
+
+  fun seekForward() {
+    val seconds = uiState.value.settings.doubleTapSeekSeconds
+    playerManager.seekBy(seconds * 1_000L)
+  }
+
+  fun seekBackward() {
+    val seconds = uiState.value.settings.doubleTapSeekSeconds
+    playerManager.seekBy(-seconds * 1_000L)
+  }
+
+  fun next() = playerManager.next()
+
+  fun previous() = playerManager.previous()
+
+  fun retry() = playerManager.retry()
+
+  fun retryWithSoftwareDecoder() = playerManager.retryWithSoftwareDecoder()
+
+  fun setPreferSoftwareDecoder(enabled: Boolean) {
+    playerManager.setPreferSoftwareDecoder(enabled)
+    viewModelScope.launch { settingsRepository.setPreferSoftwareDecoder(enabled) }
+  }
+
+  fun switchToTextureViewFallback(reason: String) =
+    playerManager.switchToTextureViewFallback(reason)
+
+  fun tryAutoSoftwareFallbackOnBlackFrames(): Boolean =
+    playerManager.tryAutoSoftwareFallbackOnBlackFrames()
+
+  fun setSurfaceMode(mode: VideoSurfaceMode) = playerManager.setSurfaceMode(mode, "home_user_or_sheet")
+
+  fun reportVideoSurfaceState(
+    attached: Boolean,
+    width: Int,
+    height: Int,
+    mode: VideoSurfaceMode,
+    reason: String? = null,
+  ) = playerManager.updateVideoSurfaceState(attached, width, height, mode, reason)
+
+  fun toggleCurrentFavorite() {
+    val video = uiState.value.activeVideo ?: playerManager.state.value.currentVideo ?: return
     viewModelScope.launch { toggleFavoriteUseCase(video.id, !video.isFavorite) }
   }
+
+  fun selectAudioTrack(option: AudioTrackOption) = playerManager.selectAudioTrack(option)
+
+  fun resetAudioTrackToAuto() = playerManager.resetAudioTrackToAuto()
+
+  fun selectVideoQuality(option: VideoQualityOption) = playerManager.selectVideoQuality(option)
+
+  fun resetVideoQualityToAuto() = playerManager.resetVideoQualityToAuto()
+
+  fun selectSubtitleTrack(option: SubtitleTrackOption) {
+    playerManager.selectSubtitleTrack(option)
+    viewModelScope.launch { settingsRepository.setSubtitlesEnabled(true) }
+  }
+
+  fun setSubtitlesEnabled(enabled: Boolean) {
+    playerManager.setSubtitlesEnabled(enabled)
+    viewModelScope.launch { settingsRepository.setSubtitlesEnabled(enabled) }
+  }
+
+  fun importExternalSubtitle(uri: Uri) {
+    val videoId = playerManager.state.value.currentVideo?.id ?: return
+    viewModelScope.launch {
+      when (val result = externalSubtitleDiscovery.registerSafSubtitle(videoId, uri)) {
+        is SubtitleImportResult.Success -> {
+          val attachment = result.attachment
+          val parsed =
+            if (
+              attachment.mimeType == MimeTypes.APPLICATION_SUBRIP ||
+                attachment.mimeType == MimeTypes.TEXT_VTT
+            ) {
+              externalSubtitleDiscovery.readParsedSrtOrVttCues(
+                attachment.subtitleUri,
+                attachment.mimeType,
+              )
+            } else {
+              emptyList()
+            }
+          withContext(Dispatchers.Main.immediate) {
+            playerManager.attachExternalSubtitle(
+              videoId = videoId,
+              attachment = attachment,
+              parsedCues = parsed,
+              autoSelect = true,
+            )
+          }
+          settingsRepository.setSubtitlesEnabled(true)
+          subtitleFeedbackMessage.value = "Loaded subtitle: ${attachment.displayName}"
+        }
+        is SubtitleImportResult.UnsupportedFormat -> {
+          subtitleFeedbackMessage.value = result.message
+        }
+        is SubtitleImportResult.Error -> {
+          subtitleFeedbackMessage.value = result.message
+        }
+      }
+    }
+  }
+
+  fun dismissSubtitleFeedback() {
+    subtitleFeedbackMessage.value = null
+  }
+
+  fun adjustSubtitleDelayMs(deltaMs: Long) {
+    val current = playerManager.state.value.subtitleDelayMs
+    val selected = playerManager.state.value.subtitleTracks.firstOrNull { it.isSelected }
+    val target = current + deltaMs
+    if (selected != null && !selected.supportsNegativeDelay && target < 0L) {
+      playerManager.setSubtitleDelayMs(0L)
+      subtitleFeedbackMessage.value =
+        "Negative subtitle advance is supported for external SRT/WebVTT files; embedded streams support 0.0s to +10.0s delay."
+      return
+    }
+    playerManager.setSubtitleDelayMs(target)
+  }
+
+  fun resetSubtitleDelay() = playerManager.setSubtitleDelayMs(0L)
+
+  fun setSubtitleFontSize(fontSize: SubtitleFontSize) {
+    viewModelScope.launch { settingsRepository.setSubtitleFontSize(fontSize) }
+  }
+
+  fun setSubtitleTextColor(textColor: SubtitleTextColor) {
+    viewModelScope.launch { settingsRepository.setSubtitleTextColor(textColor) }
+  }
+
+  fun setSubtitleBackgroundStyle(style: SubtitleBackgroundStyle) {
+    viewModelScope.launch { settingsRepository.setSubtitleBackgroundStyle(style) }
+  }
+
+  fun setAspectMode(mode: AspectResizeMode) = playerManager.setAspectMode(mode)
+
+  override fun onCleared() {
+    pollingJob?.cancel()
+    geminiJob?.cancel()
+    super.onCleared()
+  }
+
+  private data class CoreMediaSnapshot(
+    val playback: PlayerPlaybackState,
+    val settings: PlaybackSettings,
+    val permissionLevel: MediaPermissionLevel,
+    val isSyncing: Boolean,
+    val allVideos: List<VideoItem>,
+  )
 }

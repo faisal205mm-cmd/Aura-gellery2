@@ -1,6 +1,8 @@
 package com.example.navigation
 
 import android.graphics.Rect
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.tween
@@ -36,12 +38,17 @@ import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavDestination.Companion.hasRoute
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.NavHost
@@ -50,7 +57,10 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import com.example.R
+import com.example.media.MediaPermissionHelper
+import com.example.media.MediaPermissionLevel
 import com.example.player.AuraPlayerManager
+import com.example.ui.MainViewModel
 import com.example.ui.favorites.FavoritesScreen
 import com.example.ui.folders.FolderDetailScreen
 import com.example.ui.folders.FoldersScreen
@@ -108,6 +118,7 @@ private val TOP_LEVEL_ITEMS =
 @Composable
 fun AuraAppScaffold(
   widthSizeClass: WindowWidthSizeClass,
+  mainViewModel: MainViewModel,
   playerManager: AuraPlayerManager,
   errorEvents: SharedFlow<ErrorEvent>,
   externalVideoOpen: SharedFlow<String>,
@@ -121,6 +132,28 @@ fun AuraAppScaffold(
   val backStackEntry by navController.currentBackStackEntryAsState()
   val currentDestination = backStackEntry?.destination
   val isPlayerDestination = currentDestination?.hasRoute<AuraRoute.Player>() == true
+  val context = LocalContext.current
+
+  val homePlaybackRequest by mainViewModel.homePlaybackRequest.collectAsStateWithLifecycle()
+
+  var hasPromptedStartupPermission by rememberSaveable { mutableStateOf(false) }
+  val startupPermissionLauncher =
+    rememberLauncherForActivityResult(
+      contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+      mainViewModel.syncMediaAfterPermissionGrant()
+    }
+
+  LaunchedEffect(Unit) {
+    if (!hasPromptedStartupPermission) {
+      hasPromptedStartupPermission = true
+      if (MediaPermissionHelper.getPermissionLevel(context) == MediaPermissionLevel.DENIED) {
+        startupPermissionLauncher.launch(MediaPermissionHelper.requiredPermissions())
+      } else {
+        mainViewModel.syncMediaAfterPermissionGrant()
+      }
+    }
+  }
 
   LaunchedEffect(isPlayerDestination) { onPlayerScreenActiveChanged(isPlayerDestination) }
 
@@ -239,14 +272,20 @@ fun AuraAppScaffold(
         ) {
           composable<AuraRoute.Home> {
             HomeScreen(
-              onOpenPlayer = { videoId, playlistId ->
-                navController.navigate(AuraRoute.Player(videoId = videoId, playlistId = playlistId))
+              playbackRequest = homePlaybackRequest,
+              playerManager = playerManager,
+              onClearPlaybackRequest = { mainViewModel.clearHomePlaybackRequest() },
+              onOpenFolders = { navigateTopLevel(AuraRoute.Folders) },
+              onOpenFullscreen = { videoId, playlistId ->
+                navController.navigate(
+                  AuraRoute.Player(
+                    videoId = videoId,
+                    playlistId = playlistId,
+                    preservePlayerOnBack = true,
+                  )
+                )
               },
-              onOpenAllVideos = { navigateTopLevel(AuraRoute.Videos) },
-              onOpenFavorites = { navController.navigate(AuraRoute.Favorites) },
-              onOpenHistory = { navController.navigate(AuraRoute.History) },
-              onOpenPlaylists = { navController.navigate(AuraRoute.Playlists) },
-              onOpenNetworkStream = { navController.navigate(AuraRoute.NetworkStream) },
+              onMediaPermissionGranted = { mainViewModel.syncMediaAfterPermissionGrant() },
             )
           }
 
@@ -265,7 +304,12 @@ fun AuraAppScaffold(
               folderName = route.folderName,
               onNavigateBack = { navController.popBackStack() },
               onOpenPlayer = { videoId, playlistId ->
-                navController.navigate(AuraRoute.Player(videoId = videoId, playlistId = playlistId))
+                mainViewModel.openVideoOnHome(
+                  videoId = videoId,
+                  folderName = route.folderName,
+                  playlistId = playlistId,
+                )
+                navigateTopLevel(AuraRoute.Home)
               },
             )
           }
@@ -273,7 +317,12 @@ fun AuraAppScaffold(
           composable<AuraRoute.Videos> {
             LibraryScreen(
               onOpenPlayer = { videoId, playlistId ->
-                navController.navigate(AuraRoute.Player(videoId = videoId, playlistId = playlistId))
+                mainViewModel.openVideoOnHome(
+                  videoId = videoId,
+                  folderName = null,
+                  playlistId = playlistId,
+                )
+                navigateTopLevel(AuraRoute.Home)
               },
               onOpenNetworkStream = { navController.navigate(AuraRoute.NetworkStream) },
             )
@@ -350,6 +399,7 @@ fun AuraAppScaffold(
               videoId = route.videoId,
               playlistId = route.playlistId,
               playerManager = playerManager,
+              preservePlayerOnBack = route.preservePlayerOnBack,
               isInPipMode = isInPipMode,
               onUpdatePipParams = onUpdatePipParams,
               onRequestEnterPip = onRequestEnterPip,

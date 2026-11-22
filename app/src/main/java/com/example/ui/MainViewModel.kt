@@ -14,12 +14,21 @@ import com.example.utils.ErrorHandler
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+
+data class HomePlaybackRequest(
+  val videoId: String,
+  val folderName: String? = null,
+  val playlistId: Long? = null,
+  val requestId: Long = System.nanoTime(),
+)
 
 @HiltViewModel
 class MainViewModel
@@ -44,6 +53,9 @@ constructor(
   private val _externalVideoOpen = MutableSharedFlow<String>(extraBufferCapacity = 4)
   val externalVideoOpen: SharedFlow<String> = _externalVideoOpen.asSharedFlow()
 
+  private val _homePlaybackRequest = MutableStateFlow<HomePlaybackRequest?>(null)
+  val homePlaybackRequest: StateFlow<HomePlaybackRequest?> = _homePlaybackRequest.asStateFlow()
+
   init {
     viewModelScope.launch { mediaLibrarySyncManager.syncNowIfPermitted() }
     viewModelScope.launch { mediaLibrarySyncManager.observeAndSyncChanges() }
@@ -52,6 +64,30 @@ constructor(
   fun onAppResumed() {
     viewModelScope.launch { mediaLibrarySyncManager.syncNowIfPermitted() }
   }
+
+  fun syncMediaAfterPermissionGrant() {
+    viewModelScope.launch { mediaLibrarySyncManager.syncNowIfPermitted(force = true) }
+  }
+
+  fun openVideoOnHome(
+    videoId: String,
+    folderName: String? = null,
+    playlistId: Long? = null,
+  ) {
+    _homePlaybackRequest.value =
+      HomePlaybackRequest(
+        videoId = videoId,
+        folderName = folderName,
+        playlistId = playlistId,
+      )
+  }
+
+  fun clearHomePlaybackRequest() {
+    _homePlaybackRequest.value = null
+  }
+
+  fun isAnyPlaybackActive(): Boolean =
+    playerManager.state.value.isPlaying || playerManager.currentPlayer?.playWhenReady == true
 
   fun handleExternalVideoUri(uri: Uri) {
     viewModelScope.launch {
