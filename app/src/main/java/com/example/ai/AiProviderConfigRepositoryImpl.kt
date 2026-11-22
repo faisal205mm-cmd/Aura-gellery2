@@ -60,7 +60,8 @@ constructor(
             ProviderCredentialEntry(
               provider = provider,
               apiKey = decryptedKey,
-              modelName = storedModel.ifEmpty { provider.defaultModel },
+              modelName =
+                com.example.domain.model.normalizeProviderModelName(provider, storedModel),
               baseUrl = normalizeAiEndpointUrl(storedBaseUrl).ifEmpty { provider.defaultBaseUrl },
             )
           }
@@ -78,8 +79,9 @@ constructor(
     baseUrl: String,
     activateProvider: Boolean,
   ) {
-    val cleanKey = apiKey.trim()
-    val cleanModel = modelName.trim().ifEmpty { provider.defaultModel }
+    val cleanKey = com.example.domain.model.sanitizeApiKeyInput(apiKey)
+    val cleanModel =
+      com.example.domain.model.normalizeProviderModelName(provider, modelName)
     val cleanBaseUrl = normalizeAiEndpointUrl(baseUrl).ifEmpty { provider.defaultBaseUrl }
 
     dataStore.edit { prefs ->

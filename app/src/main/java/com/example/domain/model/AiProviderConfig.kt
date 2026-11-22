@@ -18,9 +18,9 @@ enum class AiProvider(
     id = "gemini",
     displayName = "Gemini",
     defaultModel = "gemini-3.8-flash",
-    defaultRestModel = "gemini-2.5-flash",
+    defaultRestModel = "gemini-3.8-flash",
     defaultBaseUrl = "https://generativelanguage.googleapis.com",
-    suggestedModels = listOf("gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"),
+    suggestedModels = listOf("gemini-3.8-flash", "gemini-3.5-flash-lite"),
     requiresApiKey = false,
     supportsCustomBaseUrl = false,
     supportsVision = true,
@@ -29,10 +29,10 @@ enum class AiProvider(
   OPENAI(
     id = "openai",
     displayName = "ChatGPT",
-    defaultModel = "gpt-4o-mini",
-    defaultRestModel = "gpt-4o-mini",
+    defaultModel = "gpt-6-luna",
+    defaultRestModel = "gpt-6-luna",
     defaultBaseUrl = "https://api.openai.com/v1",
-    suggestedModels = listOf("gpt-4o-mini", "gpt-4o", "gpt-4.1-mini", "o4-mini"),
+    suggestedModels = listOf("gpt-6-luna", "gpt-6.2-sol", "gpt-5.4", "gpt-5-mini"),
     requiresApiKey = true,
     supportsCustomBaseUrl = true,
     supportsVision = true,
@@ -53,10 +53,10 @@ enum class AiProvider(
   OLLAMA(
     id = "ollama",
     displayName = "Ollama",
-    defaultModel = "llama3.2-vision",
-    defaultRestModel = "llama3.2-vision",
+    defaultModel = "gemma3",
+    defaultRestModel = "gemma3",
     defaultBaseUrl = "http://127.0.0.1:11434",
-    suggestedModels = listOf("llama3.2-vision", "llama3.2", "qwen2.5", "gemma3", "llava"),
+    suggestedModels = listOf("gemma3", "gemma4", "qwen3-vl", "qwen3.5", "llama3.2"),
     requiresApiKey = false,
     supportsCustomBaseUrl = true,
     supportsVision = true,
@@ -68,11 +68,17 @@ enum class AiProvider(
     defaultModel = "llama-3.3-70b-versatile",
     defaultRestModel = "llama-3.3-70b-versatile",
     defaultBaseUrl = "https://api.groq.com/openai/v1",
-    suggestedModels = listOf("llama-3.3-70b-versatile", "grok-2-latest", "openai/gpt-4o-mini"),
+    suggestedModels =
+      listOf(
+        "llama-3.3-70b-versatile",
+        "llama-3.1-8b-instant",
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
+      ),
     requiresApiKey = true,
     supportsCustomBaseUrl = true,
     supportsVision = false,
-    keyHint = "API key (Groq, OpenRouter, xAI, Together, LM Studio...)",
+    keyHint = "API key (Groq, OpenRouter, Together, LM Studio...)",
   );
 
   companion object {
@@ -108,15 +114,7 @@ data class ProviderCredentialEntry(
         else -> hasApiKey
       }
 
-  fun effectiveModelName(): String {
-    val clean = modelName.trim()
-    return when {
-      provider == AiProvider.GEMINI && hasApiKey ->
-        clean.takeIf { it.isNotEmpty() && it != provider.defaultModel } ?: provider.defaultRestModel
-      clean.isNotEmpty() -> clean
-      else -> provider.defaultModel
-    }
-  }
+  fun effectiveModelName(): String = normalizeProviderModelName(provider, modelName)
 
   fun effectiveBaseUrl(): String =
     normalizeAiEndpointUrl(baseUrl).ifEmpty { provider.defaultBaseUrl }
@@ -144,22 +142,78 @@ data class AiProviderSettingsState(
 
   fun activeModeBadge(): String {
     val entry = activeEntry()
+    val model = entry.effectiveModelName()
     return when (activeProvider) {
       AiProvider.GEMINI ->
-        if (entry.hasApiKey) "Gemini (${entry.effectiveModelName()})"
-        else "Gemini (Built-in AI)"
-      AiProvider.OPENAI -> "ChatGPT (${entry.effectiveModelName()})"
-      AiProvider.DEEPSEEK -> "DeepSeek (${entry.effectiveModelName()})"
-      AiProvider.OLLAMA -> "Ollama (${entry.effectiveModelName()})"
-      AiProvider.CUSTOM_OPENAI -> "${entry.effectiveModelName()} (Custom)"
+        if (entry.hasApiKey) "Gemini ($model)" else "Gemini ($model • Built-in)"
+      AiProvider.OPENAI -> "ChatGPT ($model)"
+      AiProvider.DEEPSEEK -> "DeepSeek ($model)"
+      AiProvider.OLLAMA -> "Ollama ($model)"
+      AiProvider.CUSTOM_OPENAI -> "$model (Custom)"
     }
   }
+}
+
+fun sanitizeApiKeyInput(raw: String): String =
+  raw.replace("\r", "").replace("\n", "").trim()
+
+fun isValidHttpHeaderSecret(key: String): Boolean {
+  val sanitized = sanitizeApiKeyInput(key)
+  if (sanitized.isEmpty()) return true
+  return sanitized.all { ch -> !ch.isISOControl() && ch.code in 0x20..0x7E }
 }
 
 fun normalizeAiEndpointUrl(raw: String): String {
   val trimmed = raw.trim()
   if (trimmed.isEmpty()) return ""
   return trimmed.trimEnd('/')
+}
+
+fun normalizeProviderModelName(provider: AiProvider, rawModel: String): String {
+  val clean = rawModel.trim()
+  if (clean.isEmpty()) return provider.defaultModel
+  val lower = clean.lowercase()
+  return when (provider) {
+    AiProvider.GEMINI -> {
+      if (
+        lower == "gemini-pro" ||
+          lower.startsWith("gemini-1.") ||
+          lower.startsWith("gemini-2.")
+      ) {
+        provider.defaultModel
+      } else {
+        clean
+      }
+    }
+    AiProvider.OPENAI -> {
+      if (
+        lower == "gpt-4o" ||
+          lower == "gpt-4o-mini" ||
+          lower == "gpt-4.1" ||
+          lower == "gpt-4.1-mini" ||
+          lower == "o4-mini"
+      ) {
+        provider.defaultModel
+      } else {
+        clean
+      }
+    }
+    AiProvider.OLLAMA -> {
+      if (lower == "llama3.2-vision" || lower == "llava") {
+        provider.defaultModel
+      } else {
+        clean
+      }
+    }
+    AiProvider.CUSTOM_OPENAI -> {
+      if (lower == "grok-2-latest" || lower == "openai/gpt-4o-mini") {
+        provider.defaultModel
+      } else {
+        clean
+      }
+    }
+    AiProvider.DEEPSEEK -> clean
+  }
 }
 
 fun isValidAiEndpointUrl(raw: String): Boolean {

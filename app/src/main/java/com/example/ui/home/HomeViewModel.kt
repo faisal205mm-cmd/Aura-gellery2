@@ -66,6 +66,7 @@ private data class HomeChatState(
   val messages: List<GeminiChatMessage> = emptyList(),
   val isStreaming: Boolean = false,
   val error: String? = null,
+  val lastFailedQuestion: String? = null,
 )
 
 private data class HomeAuxState(
@@ -88,6 +89,7 @@ data class HomeUiState(
   val geminiMessages: List<GeminiChatMessage> = emptyList(),
   val isGeminiStreaming: Boolean = false,
   val geminiError: String? = null,
+  val canRetryGemini: Boolean = false,
   val activeAiProvider: AiProvider = AiProvider.GEMINI,
   val activeAiLabel: String = "Gemini (Built-in AI)",
   val configuredAiProviders: List<AiProvider> = listOf(AiProvider.GEMINI),
@@ -179,6 +181,7 @@ constructor(
         geminiMessages = aux.chat.messages,
         isGeminiStreaming = aux.chat.isStreaming,
         geminiError = aux.chat.error,
+        canRetryGemini = aux.chat.lastFailedQuestion != null && !aux.chat.isStreaming,
         activeAiProvider = aux.aiConfig.activeProvider,
         activeAiLabel = aux.aiConfig.activeModeBadge(),
         configuredAiProviders = aux.aiConfig.configuredProviders(),
@@ -253,77 +256,89 @@ constructor(
       }
 
       isLoadingSource.value = true
-      val currentSettings = settingsRepository.settings.first()
-      val playlistVideos =
-        if (request.playlistId != null && request.playlistId > 0L) {
-          playlistRepository.observePlaylistById(request.playlistId).first()?.videos.orEmpty()
-        } else {
-          emptyList()
-        }
-      val folderVideos =
-        if (!request.folderName.isNullOrBlank()) {
-          videoRepository.observeAllVideos().first().filter { it.folderName == request.folderName }
-        } else {
-          emptyList()
-        }
+      try {
+        val currentSettings = settingsRepository.settings.first()
+        val playlistVideos =
+          if (request.playlistId != null && request.playlistId > 0L) {
+            playlistRepository.observePlaylistById(request.playlistId).first()?.videos.orEmpty()
+          } else {
+            emptyList()
+          }
+        val folderVideos =
+          if (!request.folderName.isNullOrBlank()) {
+            videoRepository.observeAllVideos().first().filter { it.folderName == request.folderName }
+          } else {
+            emptyList()
+          }
 
-      val queue =
-        when {
-          playlistVideos.isNotEmpty() -> playlistVideos
-          folderVideos.isNotEmpty() -> folderVideos
-          currentSettings.autoPlayNext -> videoRepository.observeAllVideos().first()
-          else -> listOfNotNull(videoRepository.getVideoById(request.videoId))
-        }
+        val queue =
+          when {
+            playlistVideos.isNotEmpty() -> playlistVideos
+            folderVideos.isNotEmpty() -> folderVideos
+            currentSettings.autoPlayNext -> videoRepository.observeAllVideos().first()
+            else -> listOfNotNull(videoRepository.getVideoById(request.videoId))
+          }
 
-      val finalQueue = queue.ifEmpty { listOfNotNull(videoRepository.getVideoById(request.videoId)) }
-      val startIndex = finalQueue.indexOfFirst { it.id == request.videoId }.coerceAtLeast(0)
+        val finalQueue = queue.ifEmpty { listOfNotNull(videoRepository.getVideoById(request.videoId)) }
+        val startIndex = finalQueue.indexOfFirst { it.id == request.videoId }.coerceAtLeast(0)
 
-      if (finalQueue.isNotEmpty()) {
-        val startVideo = finalQueue[startIndex]
-        val discoveredSubtitles = externalSubtitleDiscovery.loadSubtitlesForVideo(startVideo)
-        val parsedCuesMap = mutableMapOf<String, List<TimedTextCue>>()
-        discoveredSubtitles.forEach { attachment ->
-          if (
-            attachment.mimeType == MimeTypes.APPLICATION_SUBRIP ||
-              attachment.mimeType == MimeTypes.TEXT_VTT
-          ) {
-            val cues =
-              externalSubtitleDiscovery.readParsedSrtOrVttCues(
-                attachment.subtitleUri,
-                attachment.mimeType,
-              )
-            if (cues.isNotEmpty()) {
-              parsedCuesMap[attachment.subtitleUri] = cues
+        if (finalQueue.isNotEmpty()) {
+          val startVideo = finalQueue[startIndex]
+          val discoveredSubtitles = externalSubtitleDiscovery.loadSubtitlesForVideo(startVideo)
+          val parsedCuesMap = mutableMapOf<String, List<TimedTextCue>>()
+          discoveredSubtitles.forEach { attachment ->
+            if (
+              attachment.mimeType == MimeTypes.APPLICATION_SUBRIP ||
+                attachment.mimeType == MimeTypes.TEXT_VTT
+            ) {
+              val cues =
+                externalSubtitleDiscovery.readParsedSrtOrVttCues(
+                  attachment.subtitleUri,
+                  attachment.mimeType,
+                )
+              if (cues.isNotEmpty()) {
+                parsedCuesMap[attachment.subtitleUri] = cues
+              }
             }
           }
-        }
-        withContext(Dispatchers.Main.immediate) {
-          playerManager.cacheParsedExternalSubtitles(
-            videoId = startVideo.id,
-            attachments = discoveredSubtitles,
-            parsedByUri = parsedCuesMap,
-          )
+          withContext(Dispatchers.Main.immediate) {
+            playerManager.cacheParsedExternalSubtitles(
+              videoId = startVideo.id,
+              attachments = discoveredSubtitles,
+              parsedByUri = parsedCuesMap,
+            )
 
-          playerManager.playQueue(
-            videos = finalQueue,
-            startIndex = startIndex,
-            resumeSavedPosition = currentSettings.resumePlayback,
-            initialSpeed = currentSettings.defaultPlaybackSpeed,
-            aspectMode = currentSettings.defaultAspectMode,
-            subtitlesEnabled = currentSettings.subtitlesEnabled,
-            preferredAudioLanguage = currentSettings.preferredAudioLanguage,
-            initialExternalSubtitles =
-              if (discoveredSubtitles.isNotEmpty()) {
-                mapOf(startVideo.id to discoveredSubtitles)
-              } else {
-                emptyMap()
-              },
-            preferSoftwareDecoder = currentSettings.preferSoftwareDecoder,
-          )
+            playerManager.playQueue(
+              videos = finalQueue,
+              startIndex = startIndex,
+              resumeSavedPosition = currentSettings.resumePlayback,
+              initialSpeed = currentSettings.defaultPlaybackSpeed,
+              aspectMode = currentSettings.defaultAspectMode,
+              subtitlesEnabled = currentSettings.subtitlesEnabled,
+              preferredAudioLanguage = currentSettings.preferredAudioLanguage,
+              initialExternalSubtitles =
+                if (discoveredSubtitles.isNotEmpty()) {
+                  mapOf(startVideo.id to discoveredSubtitles)
+                } else {
+                  emptyMap()
+                },
+              preferSoftwareDecoder = currentSettings.preferSoftwareDecoder,
+            )
+          }
+          startPolling()
+        } else {
+          hasHomeSession.value = false
+          subtitleFeedbackMessage.value = "Video could not be found in your library."
         }
+      } catch (ce: CancellationException) {
+        throw ce
+      } catch (e: Exception) {
+        hasHomeSession.value = false
+        subtitleFeedbackMessage.value =
+          e.localizedMessage ?: "Failed to load video for playback."
+      } finally {
+        isLoadingSource.value = false
       }
-      isLoadingSource.value = false
-      startPolling()
     }
   }
 
@@ -355,14 +370,26 @@ constructor(
         messages = emptyList(),
         isStreaming = false,
         error = null,
+        lastFailedQuestion = null,
       )
     }
+  }
+
+  fun dismissGeminiError() {
+    chatState.update { it.copy(error = null) }
+  }
+
+  fun retryLastGeminiQuestion() {
+    val failed = chatState.value.lastFailedQuestion ?: return
+    if (chatState.value.isStreaming) return
+    sendGeminiQuestion(failed)
   }
 
   fun selectAiProvider(provider: AiProvider) {
     viewModelScope.launch {
       aiProviderConfigRepository.setActiveProvider(provider)
       videoAiAssistant.resetSession()
+      chatState.update { it.copy(error = null) }
     }
   }
 
@@ -391,6 +418,7 @@ constructor(
         isOpen = true,
         isStreaming = true,
         error = null,
+        lastFailedQuestion = null,
         messages = it.messages + userMessage + streamingPlaceholder,
       )
     }
@@ -449,6 +477,8 @@ constructor(
                 chatState.update { state ->
                   state.copy(
                     isStreaming = false,
+                    error = null,
+                    lastFailedQuestion = null,
                     messages =
                       state.messages.map { msg ->
                         if (msg.id == assistantId) {
@@ -465,6 +495,7 @@ constructor(
                   state.copy(
                     isStreaming = false,
                     error = event.message,
+                    lastFailedQuestion = cleanQuestion,
                     messages = state.messages.filterNot { it.id == assistantId && it.text.isBlank() },
                   )
                 }
@@ -477,7 +508,8 @@ constructor(
           chatState.update { state ->
             state.copy(
               isStreaming = false,
-              error = e.localizedMessage ?: "Failed to get response from Gemini.",
+              error = e.localizedMessage ?: "Failed to get response from AI assistant.",
+              lastFailedQuestion = cleanQuestion,
               messages = state.messages.filterNot { it.id == assistantId && it.text.isBlank() },
             )
           }
@@ -595,38 +627,44 @@ constructor(
   fun importExternalSubtitle(uri: Uri) {
     val videoId = playerManager.state.value.currentVideo?.id ?: return
     viewModelScope.launch {
-      when (val result = externalSubtitleDiscovery.registerSafSubtitle(videoId, uri)) {
-        is SubtitleImportResult.Success -> {
-          val attachment = result.attachment
-          val parsed =
-            if (
-              attachment.mimeType == MimeTypes.APPLICATION_SUBRIP ||
-                attachment.mimeType == MimeTypes.TEXT_VTT
-            ) {
-              externalSubtitleDiscovery.readParsedSrtOrVttCues(
-                attachment.subtitleUri,
-                attachment.mimeType,
+      try {
+        when (val result = externalSubtitleDiscovery.registerSafSubtitle(videoId, uri)) {
+          is SubtitleImportResult.Success -> {
+            val attachment = result.attachment
+            val parsed =
+              if (
+                attachment.mimeType == MimeTypes.APPLICATION_SUBRIP ||
+                  attachment.mimeType == MimeTypes.TEXT_VTT
+              ) {
+                externalSubtitleDiscovery.readParsedSrtOrVttCues(
+                  attachment.subtitleUri,
+                  attachment.mimeType,
+                )
+              } else {
+                emptyList()
+              }
+            withContext(Dispatchers.Main.immediate) {
+              playerManager.attachExternalSubtitle(
+                videoId = videoId,
+                attachment = attachment,
+                parsedCues = parsed,
+                autoSelect = true,
               )
-            } else {
-              emptyList()
             }
-          withContext(Dispatchers.Main.immediate) {
-            playerManager.attachExternalSubtitle(
-              videoId = videoId,
-              attachment = attachment,
-              parsedCues = parsed,
-              autoSelect = true,
-            )
+            settingsRepository.setSubtitlesEnabled(true)
+            subtitleFeedbackMessage.value = "Loaded subtitle: ${attachment.displayName}"
           }
-          settingsRepository.setSubtitlesEnabled(true)
-          subtitleFeedbackMessage.value = "Loaded subtitle: ${attachment.displayName}"
+          is SubtitleImportResult.UnsupportedFormat -> {
+            subtitleFeedbackMessage.value = result.message
+          }
+          is SubtitleImportResult.Error -> {
+            subtitleFeedbackMessage.value = result.message
+          }
         }
-        is SubtitleImportResult.UnsupportedFormat -> {
-          subtitleFeedbackMessage.value = result.message
-        }
-        is SubtitleImportResult.Error -> {
-          subtitleFeedbackMessage.value = result.message
-        }
+      } catch (ce: CancellationException) {
+        throw ce
+      } catch (e: Exception) {
+        subtitleFeedbackMessage.value = e.localizedMessage ?: "Failed to load subtitle file."
       }
     }
   }

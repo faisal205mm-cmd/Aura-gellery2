@@ -7,6 +7,7 @@ import com.example.domain.model.VideoItem
 import com.example.domain.repository.AiProviderConfigRepository
 import com.google.firebase.Firebase
 import com.google.firebase.ai.Chat
+import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.Content
 import com.google.firebase.ai.type.content
@@ -58,16 +59,20 @@ constructor(
 
   companion object {
     private const val TAG = "GeminiVideoAssistant"
-    private const val MODEL_NAME = "gemini-3.8-flash"
     private const val TIMEOUT_MS = 60_000L
   }
 
-  private val firebaseModel by lazy {
-    Firebase.ai.generativeModel(
-      modelName = MODEL_NAME,
-      systemInstruction = content { text(AiPromptBuilder.SYSTEM_INSTRUCTION) },
-    )
-  }
+  private val firebaseModels = mutableMapOf<String, GenerativeModel>()
+
+  private fun getOrCreateFirebaseModel(modelName: String): GenerativeModel =
+    synchronized(firebaseModels) {
+      firebaseModels.getOrPut(modelName) {
+        Firebase.ai.generativeModel(
+          modelName = modelName,
+          systemInstruction = content { text(AiPromptBuilder.SYSTEM_INSTRUCTION) },
+        )
+      }
+    }
 
   private var activeChat: Chat? = null
   private var activeVideoId: String? = null
@@ -94,14 +99,15 @@ constructor(
     val configState = aiProviderConfigRepository.state.first()
     val provider = configState.activeProvider
     val entry = configState.activeEntry()
+    val selectedModel = entry.effectiveModelName()
     val useFirebaseGemini = provider == AiProvider.GEMINI && !entry.hasApiKey
 
     val targetVideoId = videoContext?.video?.id
     val newSignature =
       if (useFirebaseGemini) {
-        "firebase_gemini"
+        "firebase_gemini|$selectedModel"
       } else {
-        "${provider.id}|${entry.effectiveModelName()}|${entry.effectiveBaseUrl()}|${entry.apiKey.hashCode()}"
+        "${provider.id}|$selectedModel|${entry.effectiveBaseUrl()}|${entry.apiKey.hashCode()}"
       }
 
     if (
@@ -119,7 +125,7 @@ constructor(
     val promptText = AiPromptBuilder.buildContextPromptText(cleanQuestion, videoContext)
 
     if (useFirebaseGemini) {
-      streamViaFirebaseGemini(promptText, videoContext).collect { emit(it) }
+      streamViaFirebaseGemini(selectedModel, promptText, videoContext).collect { emit(it) }
     } else {
       val frameBase64 =
         if (provider.supportsVision) {
@@ -144,10 +150,12 @@ constructor(
   }
 
   private fun streamViaFirebaseGemini(
+    modelName: String,
     promptText: String,
     videoContext: GeminiVideoContext?,
   ): Flow<GeminiStreamEvent> = flow {
-    val chat = activeChat ?: firebaseModel.startChat().also { activeChat = it }
+    val model = getOrCreateFirebaseModel(modelName)
+    val chat = activeChat ?: model.startChat().also { activeChat = it }
     val promptContent = buildFirebaseContent(promptText, videoContext?.capturedFrame)
     val accumulated = StringBuilder()
 
@@ -171,19 +179,14 @@ constructor(
       Log.e(TAG, "Gemini request timed out after ${TIMEOUT_MS}ms", e)
       emit(
         GeminiStreamEvent.Error(
-          "Gemini timed out after 60 seconds. Check your connection and try again."
+          "Gemini timed out after 60 seconds. Check your connection and retry."
         )
       )
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
       Log.e(TAG, "Firebase AI Gemini request failed", e)
-      emit(
-        GeminiStreamEvent.Error(
-          e.localizedMessage?.takeIf { it.isNotBlank() }
-            ?: "Unable to reach Gemini right now. Please verify internet and Firebase App Check."
-        )
-      )
+      emit(GeminiStreamEvent.Error(AiErrorMapper.mapFirebaseAiThrowable(e)))
     }
   }
 

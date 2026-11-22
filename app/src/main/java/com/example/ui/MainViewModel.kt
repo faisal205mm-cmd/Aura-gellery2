@@ -66,7 +66,19 @@ constructor(
   }
 
   fun syncMediaAfterPermissionGrant() {
-    viewModelScope.launch { mediaLibrarySyncManager.syncNowIfPermitted(force = true) }
+    viewModelScope.launch {
+      try {
+        mediaLibrarySyncManager.syncNowIfPermitted(force = true)
+      } catch (ce: kotlinx.coroutines.CancellationException) {
+        throw ce
+      } catch (e: Exception) {
+        errorHandler.reportThrowable(
+          throwable = e,
+          fallbackMessage = "Failed to scan videos from device storage.",
+          onRetry = { syncMediaAfterPermissionGrant() },
+        )
+      }
+    }
   }
 
   fun openVideoOnHome(
@@ -91,9 +103,16 @@ constructor(
 
   fun handleExternalVideoUri(uri: Uri) {
     viewModelScope.launch {
-      val result = importLocalVideosUseCase(listOf(uri), persistPermission = false)
-      if (result is AppResult.Success) {
-        result.data.firstOrNull()?.let { imported -> _externalVideoOpen.tryEmit(imported.id) }
+      when (val result = importLocalVideosUseCase(listOf(uri), persistPermission = false)) {
+        is AppResult.Success -> {
+          result.data.firstOrNull()?.let { imported -> _externalVideoOpen.tryEmit(imported.id) }
+            ?: errorHandler.report(
+              com.example.utils.AppError.MediaAccess("Could not open the selected video file.")
+            )
+        }
+        is AppResult.Error -> {
+          errorHandler.report(result.error)
+        }
       }
     }
   }

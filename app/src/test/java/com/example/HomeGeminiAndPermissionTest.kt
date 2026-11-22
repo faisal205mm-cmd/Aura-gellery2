@@ -251,8 +251,20 @@ class HomeGeminiAndPermissionTest {
       val state = homeViewModel.uiState.value
       assertFalse(state.isGeminiStreaming)
       assertEquals("Network unreachable while contacting Gemini", state.geminiError)
+      assertTrue(state.canRetryGemini)
       assertEquals(1, state.geminiMessages.size)
       assertTrue(state.geminiMessages.single().isUser)
+
+      // Retry succeeds and clears error state
+      fakeAiAssistant.eventsToEmit =
+        listOf(GeminiStreamEvent.Completed("Quantum computing uses qubits."))
+      homeViewModel.retryLastGeminiQuestion()
+      drainCoroutinesAndLooper()
+
+      val retried = homeViewModel.uiState.value
+      assertNull(retried.geminiError)
+      assertFalse(retried.canRetryGemini)
+      assertEquals("Quantum computing uses qubits.", retried.geminiMessages.last().text)
     }
 
   @Test

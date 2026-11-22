@@ -107,6 +107,7 @@ fun HomeScreen(
   onOpenFolders: () -> Unit,
   onOpenFullscreen: (videoId: String, playlistId: Long?) -> Unit,
   onMediaPermissionGranted: () -> Unit,
+  onOpenSettings: () -> Unit = {},
   modifier: Modifier = Modifier,
   viewModel: HomeViewModel = hiltViewModel(),
 ) {
@@ -342,6 +343,12 @@ fun HomeScreen(
                   modifier = Modifier.heightIn(min = 48.dp),
                 ) {
                   Text("Retry")
+                }
+                FilledTonalButton(
+                  onClick = viewModel::closeActiveVideo,
+                  modifier = Modifier.heightIn(min = 48.dp).testTag("home_player_error_close_button"),
+                ) {
+                  Text("Close")
                 }
               }
             }
@@ -592,7 +599,11 @@ fun HomeScreen(
             activeProvider = uiState.activeAiProvider,
             activeProviderLabel = uiState.activeAiLabel,
             configuredProviders = uiState.configuredAiProviders,
+            canRetry = uiState.canRetryGemini,
             onSelectProvider = viewModel::selectAiProvider,
+            onRetryLastQuestion = viewModel::retryLastGeminiQuestion,
+            onDismissError = viewModel::dismissGeminiError,
+            onOpenApiSettings = onOpenSettings,
             onSendQuestion = viewModel::sendGeminiQuestion,
             onClearChat = viewModel::clearGeminiChat,
             onClose = viewModel::closeGeminiBar,

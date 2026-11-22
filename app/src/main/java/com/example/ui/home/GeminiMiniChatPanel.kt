@@ -47,6 +47,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -82,7 +83,11 @@ fun GeminiMiniChatPanel(
   activeProvider: AiProvider = AiProvider.GEMINI,
   activeProviderLabel: String = "Gemini (Built-in AI)",
   configuredProviders: List<AiProvider> = listOf(AiProvider.GEMINI),
+  canRetry: Boolean = false,
   onSelectProvider: (AiProvider) -> Unit = {},
+  onRetryLastQuestion: () -> Unit = {},
+  onDismissError: () -> Unit = {},
+  onOpenApiSettings: () -> Unit = {},
   onSendQuestion: (String) -> Unit,
   onClearChat: () -> Unit,
   onClose: () -> Unit,
@@ -253,27 +258,61 @@ fun GeminiMiniChatPanel(
 
       if (!errorMessage.isNullOrBlank()) {
         Surface(
-          modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+          modifier =
+            Modifier.fillMaxWidth()
+              .padding(horizontal = 12.dp, vertical = 4.dp)
+              .testTag("gemini_error_banner"),
           shape = RoundedCornerShape(12.dp),
-          color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.85f),
+          color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.88f),
         ) {
-          Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-          ) {
-            Icon(
-              imageVector = Icons.Rounded.ErrorOutline,
-              contentDescription = null,
-              tint = MaterialTheme.colorScheme.onErrorContainer,
-              modifier = Modifier.size(18.dp),
-            )
-            Text(
-              text = errorMessage,
-              style = MaterialTheme.typography.bodySmall,
-              color = MaterialTheme.colorScheme.onErrorContainer,
-              modifier = Modifier.weight(1f),
-            )
+          Column(modifier = Modifier.padding(start = 12.dp, top = 8.dp, bottom = 4.dp, end = 4.dp)) {
+            Row(
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.ErrorOutline,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onErrorContainer,
+                modifier = Modifier.size(18.dp),
+              )
+              Text(
+                text = errorMessage,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+                modifier = Modifier.weight(1f),
+              )
+              IconButton(
+                onClick = onDismissError,
+                modifier = Modifier.minimumInteractiveComponentSize().testTag("gemini_error_dismiss_button"),
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.Close,
+                  contentDescription = "Dismiss error",
+                  tint = MaterialTheme.colorScheme.onErrorContainer,
+                  modifier = Modifier.size(16.dp),
+                )
+              }
+            }
+            Row(
+              modifier = Modifier.fillMaxWidth().padding(end = 8.dp),
+              horizontalArrangement = Arrangement.End,
+            ) {
+              TextButton(
+                onClick = onOpenApiSettings,
+                modifier = Modifier.heightIn(min = 40.dp).testTag("gemini_error_settings_button"),
+              ) {
+                Text("API Keys", color = MaterialTheme.colorScheme.onErrorContainer)
+              }
+              if (canRetry) {
+                TextButton(
+                  onClick = onRetryLastQuestion,
+                  modifier = Modifier.heightIn(min = 40.dp).testTag("gemini_error_retry_button"),
+                ) {
+                  Text("Retry", color = MaterialTheme.colorScheme.onErrorContainer)
+                }
+              }
+            }
           }
         }
       }

@@ -20,6 +20,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Clear
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Key
@@ -68,10 +69,13 @@ fun AiApiSettingsSection(
   feedbackIsError: Boolean,
   ollamaModels: List<String>,
   isFetchingOllamaModels: Boolean,
+  isTestingConnection: Boolean = false,
   onSelectActiveProvider: (AiProvider) -> Unit,
   onSaveProviderConfig: (AiProvider, String, String, String) -> Unit,
   onClearProviderKey: (AiProvider) -> Unit,
   onFetchOllamaModels: (String, String) -> Unit,
+  onTestConnection: (AiProvider, String, String, String) -> Unit = { _, _, _, _ -> },
+  onDismissFeedback: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   var editingProvider by rememberSaveable { mutableStateOf(aiState.activeProvider) }
@@ -81,13 +85,7 @@ fun AiApiSettingsSection(
     mutableStateOf(storedEntry.apiKey)
   }
   var modelInput by remember(editingProvider, storedEntry.modelName) {
-    mutableStateOf(
-      if (editingProvider == AiProvider.GEMINI && storedEntry.hasApiKey) {
-        storedEntry.effectiveModelName()
-      } else {
-        storedEntry.modelName
-      }
-    )
+    mutableStateOf(storedEntry.effectiveModelName())
   }
   var baseUrlInput by remember(editingProvider, storedEntry.baseUrl) {
     mutableStateOf(storedEntry.baseUrl)
@@ -282,12 +280,7 @@ fun AiApiSettingsSection(
           value = modelInput,
           onValueChange = { modelInput = it },
           label = { Text("Model Name") },
-          placeholder = {
-            Text(
-              if (editingProvider == AiProvider.GEMINI) editingProvider.defaultRestModel
-              else editingProvider.defaultModel
-            )
-          },
+          placeholder = { Text(editingProvider.defaultModel) },
           leadingIcon = { Icon(imageVector = Icons.Rounded.SmartToy, contentDescription = null) },
           singleLine = true,
           modifier = Modifier.fillMaxWidth().testTag("ai_model_input"),
@@ -296,7 +289,7 @@ fun AiApiSettingsSection(
         val suggestedList =
           remember(editingProvider, ollamaModels) {
             if (editingProvider == AiProvider.OLLAMA && ollamaModels.isNotEmpty()) {
-              (ollamaModels + editingProvider.suggestedModels).distinct()
+              ollamaModels.distinct()
             } else {
               editingProvider.suggestedModels
             }
@@ -311,7 +304,7 @@ fun AiApiSettingsSection(
               selected = modelInput.trim() == preset,
               onClick = { modelInput = preset },
               label = { Text(preset, style = MaterialTheme.typography.labelMedium) },
-              modifier = Modifier.heightIn(min = 40.dp),
+              modifier = Modifier.heightIn(min = 40.dp).testTag("ai_model_chip_$preset"),
             )
           }
         }
@@ -361,6 +354,20 @@ fun AiApiSettingsSection(
               Spacer(modifier = Modifier.width(6.dp))
               Text("Models")
             }
+          } else {
+            FilledTonalButton(
+              onClick = {
+                onTestConnection(editingProvider, apiKeyInput, modelInput, baseUrlInput)
+              },
+              enabled = !isTestingConnection,
+              modifier = Modifier.heightIn(min = 48.dp).testTag("ai_test_connection_button"),
+            ) {
+              if (isTestingConnection) {
+                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+              } else {
+                Text("Test")
+              }
+            }
           }
 
           if (storedEntry.hasApiKey) {
@@ -396,7 +403,7 @@ fun AiApiSettingsSection(
             modifier = Modifier.fillMaxWidth().testTag("ai_settings_feedback_banner"),
           ) {
             Row(
-              modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+              modifier = Modifier.padding(start = 12.dp, top = 6.dp, bottom = 6.dp, end = 4.dp),
               verticalAlignment = Alignment.CenterVertically,
               horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -417,6 +424,19 @@ fun AiApiSettingsSection(
                   else MaterialTheme.colorScheme.onPrimaryContainer,
                 modifier = Modifier.weight(1f),
               )
+              IconButton(
+                onClick = onDismissFeedback,
+                modifier = Modifier.minimumInteractiveComponentSize().testTag("ai_settings_feedback_dismiss"),
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.Close,
+                  contentDescription = "Dismiss feedback",
+                  tint =
+                    if (feedbackIsError) MaterialTheme.colorScheme.onErrorContainer
+                    else MaterialTheme.colorScheme.onPrimaryContainer,
+                  modifier = Modifier.size(18.dp),
+                )
+              }
             }
           }
         }

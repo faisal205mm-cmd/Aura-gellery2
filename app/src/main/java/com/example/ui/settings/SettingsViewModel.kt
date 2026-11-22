@@ -15,7 +15,9 @@ import com.example.domain.model.SubtitleTextColor
 import com.example.domain.model.ThemeMode
 import com.example.domain.model.VideoSortOption
 import com.example.domain.model.isValidAiEndpointUrl
+import com.example.domain.model.isValidHttpHeaderSecret
 import com.example.domain.model.normalizeAiEndpointUrl
+import com.example.domain.model.sanitizeApiKeyInput
 import com.example.domain.repository.AiProviderConfigRepository
 import com.example.domain.repository.FolderPreferenceRepository
 import com.example.domain.repository.SettingsRepository
@@ -69,6 +71,9 @@ constructor(
   private val _isFetchingOllamaModels = MutableStateFlow(false)
   val isFetchingOllamaModels: StateFlow<Boolean> = _isFetchingOllamaModels.asStateFlow()
 
+  private val _isTestingAiConnection = MutableStateFlow(false)
+  val isTestingAiConnection: StateFlow<Boolean> = _isTestingAiConnection.asStateFlow()
+
   private val _historyClearedBanner = MutableStateFlow(false)
   val historyClearedBanner: StateFlow<Boolean> = _historyClearedBanner.asStateFlow()
 
@@ -83,7 +88,7 @@ constructor(
       _aiFeedbackMessage.value =
         when {
           provider == AiProvider.GEMINI && !entry.hasApiKey ->
-            "Active AI: Gemini (Built-in AI ready)"
+            "Active AI: Gemini (${entry.effectiveModelName()} • Built-in AI ready)"
           entry.isConfigured ->
             "Active AI: ${provider.displayName} (${entry.effectiveModelName()})"
           else ->
@@ -98,13 +103,20 @@ constructor(
     modelName: String,
     baseUrl: String,
   ) {
-    val cleanKey = apiKey.trim()
+    val cleanKey = sanitizeApiKeyInput(apiKey)
     val cleanBaseUrl = normalizeAiEndpointUrl(baseUrl).ifEmpty { provider.defaultBaseUrl }
-    val cleanModel = modelName.trim().ifEmpty { provider.defaultModel }
+    val cleanModel =
+      com.example.domain.model.normalizeProviderModelName(provider, modelName)
 
     if (provider.requiresApiKey && cleanKey.isEmpty()) {
       _aiFeedbackIsError.value = true
       _aiFeedbackMessage.value = "Please enter an API key for ${provider.displayName}."
+      return
+    }
+    if (!isValidHttpHeaderSecret(cleanKey)) {
+      _aiFeedbackIsError.value = true
+      _aiFeedbackMessage.value =
+        "The ${provider.displayName} API key contains invalid spaces or control characters."
       return
     }
     if (provider.supportsCustomBaseUrl && !isValidAiEndpointUrl(cleanBaseUrl)) {
@@ -126,10 +138,71 @@ constructor(
       _aiFeedbackMessage.value =
         when {
           provider == AiProvider.GEMINI && cleanKey.isEmpty() ->
-            "Gemini active using built-in AI (no API key needed)."
+            "Gemini ($cleanModel) active using built-in AI (no API key needed)."
           else ->
-            "${provider.displayName} saved & activated — ready in the video Gemini chat bar."
+            "${provider.displayName} ($cleanModel) saved & activated — ready in the video Gemini chat bar."
         }
+    }
+  }
+
+  fun testAiConnection(
+    provider: AiProvider,
+    apiKey: String,
+    modelName: String,
+    baseUrl: String,
+  ) {
+    val cleanKey = sanitizeApiKeyInput(apiKey)
+    val cleanBaseUrl = normalizeAiEndpointUrl(baseUrl).ifEmpty { provider.defaultBaseUrl }
+    val cleanModel =
+      com.example.domain.model.normalizeProviderModelName(provider, modelName)
+
+    if (provider == AiProvider.GEMINI && cleanKey.isEmpty()) {
+      _aiFeedbackIsError.value = false
+      _aiFeedbackMessage.value =
+        "Built-in Gemini AI ($cleanModel) is active. Enter an AIza key above if you want to test a custom key."
+      return
+    }
+    if (provider.requiresApiKey && cleanKey.isEmpty()) {
+      _aiFeedbackIsError.value = true
+      _aiFeedbackMessage.value = "Enter your ${provider.displayName} API key first to test it."
+      return
+    }
+    if (!isValidHttpHeaderSecret(cleanKey)) {
+      _aiFeedbackIsError.value = true
+      _aiFeedbackMessage.value =
+        "The ${provider.displayName} API key contains invalid characters."
+      return
+    }
+    if (provider.supportsCustomBaseUrl && !isValidAiEndpointUrl(cleanBaseUrl)) {
+      _aiFeedbackIsError.value = true
+      _aiFeedbackMessage.value =
+        "Please enter a valid http:// or https:// URL for ${provider.displayName}."
+      return
+    }
+
+    viewModelScope.launch {
+      _isTestingAiConnection.value = true
+      val result =
+        externalAiProviderClient.testConnection(
+          com.example.domain.model.ProviderCredentialEntry(
+            provider = provider,
+            apiKey = cleanKey,
+            modelName = cleanModel,
+            baseUrl = cleanBaseUrl,
+          )
+        )
+      _isTestingAiConnection.value = false
+      result.fold(
+        onSuccess = { message ->
+          _aiFeedbackIsError.value = false
+          _aiFeedbackMessage.value = message
+        },
+        onFailure = { err ->
+          _aiFeedbackIsError.value = true
+          _aiFeedbackMessage.value =
+            err.localizedMessage ?: "Failed to verify ${provider.displayName} connection."
+        },
+      )
     }
   }
 

@@ -108,6 +108,7 @@ fun SettingsScreen(
   val aiFeedbackIsError by viewModel.aiFeedbackIsError.collectAsStateWithLifecycle()
   val ollamaModels by viewModel.ollamaModels.collectAsStateWithLifecycle()
   val isFetchingOllamaModels by viewModel.isFetchingOllamaModels.collectAsStateWithLifecycle()
+  val isTestingAiConnection by viewModel.isTestingAiConnection.collectAsStateWithLifecycle()
   val historyCleared by viewModel.historyClearedBanner.collectAsStateWithLifecycle()
   val settingsReset by viewModel.settingsResetBanner.collectAsStateWithLifecycle()
   var showClearHistoryConfirm by remember { mutableStateOf(false) }
@@ -153,10 +154,13 @@ fun SettingsScreen(
           feedbackIsError = aiFeedbackIsError,
           ollamaModels = ollamaModels,
           isFetchingOllamaModels = isFetchingOllamaModels,
+          isTestingConnection = isTestingAiConnection,
           onSelectActiveProvider = viewModel::selectActiveAiProvider,
           onSaveProviderConfig = viewModel::saveAiProviderConfig,
           onClearProviderKey = viewModel::clearAiProviderKey,
           onFetchOllamaModels = viewModel::fetchOllamaModels,
+          onTestConnection = viewModel::testAiConnection,
+          onDismissFeedback = viewModel::dismissAiFeedback,
         )
       }
 

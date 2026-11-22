@@ -3,7 +3,9 @@ package com.example.ai
 import com.example.domain.model.AiProvider
 import com.example.domain.model.ProviderCredentialEntry
 import com.example.domain.model.isValidAiEndpointUrl
+import com.example.domain.model.isValidHttpHeaderSecret
 import com.example.domain.model.normalizeAiEndpointUrl
+import com.example.domain.model.sanitizeApiKeyInput
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
@@ -19,7 +21,6 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.booleanOrNull
-import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -55,13 +56,14 @@ constructor(
       if (!isValidAiEndpointUrl(baseUrl)) {
         emit(
           GeminiStreamEvent.Error(
-            "Invalid ${entry.provider.displayName} server URL. Check API settings."
+            "Invalid ${entry.provider.displayName} server URL. Check your API Base URL in Settings."
           )
         )
         return@flow
       }
 
-      if (entry.provider.requiresApiKey && entry.apiKey.isBlank()) {
+      val cleanKey = sanitizeApiKeyInput(entry.apiKey)
+      if (entry.provider.requiresApiKey && cleanKey.isEmpty()) {
         emit(
           GeminiStreamEvent.Error(
             "${entry.provider.displayName} API key is empty. Add your API key in Settings."
@@ -69,47 +71,154 @@ constructor(
         )
         return@flow
       }
+      if (!isValidHttpHeaderSecret(cleanKey)) {
+        emit(
+          GeminiStreamEvent.Error(
+            "${entry.provider.displayName} API key contains invalid characters or spaces. Re-paste your key cleanly in Settings."
+          )
+        )
+        return@flow
+      }
 
-      when (entry.provider) {
+      val sanitizedEntry = entry.copy(apiKey = cleanKey, baseUrl = baseUrl)
+      when (sanitizedEntry.provider) {
         AiProvider.GEMINI ->
-          streamGeminiRest(entry, promptText, history, imageBase64).collect { emit(it) }
+          streamGeminiRest(sanitizedEntry, promptText, history, imageBase64).collect { emit(it) }
         AiProvider.OPENAI,
         AiProvider.DEEPSEEK,
         AiProvider.CUSTOM_OPENAI ->
-          streamOpenAiCompatible(entry, promptText, history, imageBase64).collect { emit(it) }
+          streamOpenAiCompatible(sanitizedEntry, promptText, history, imageBase64).collect {
+            emit(it)
+          }
         AiProvider.OLLAMA ->
-          streamOllama(entry, promptText, history, imageBase64).collect { emit(it) }
+          streamOllama(sanitizedEntry, promptText, history, imageBase64).collect { emit(it) }
       }
     }
       .flowOn(Dispatchers.IO)
+
+  suspend fun testConnection(entry: ProviderCredentialEntry): Result<String> =
+    withContext(Dispatchers.IO) {
+      val cleanBase = entry.effectiveBaseUrl()
+      val cleanKey = sanitizeApiKeyInput(entry.apiKey)
+      if (!isValidAiEndpointUrl(cleanBase)) {
+        return@withContext Result.failure(
+          IllegalArgumentException("Invalid http:// or https:// URL for ${entry.provider.displayName}.")
+        )
+      }
+      if (entry.provider.requiresApiKey && cleanKey.isEmpty()) {
+        return@withContext Result.failure(
+          IllegalArgumentException("Enter your ${entry.provider.displayName} API key before testing.")
+        )
+      }
+      if (!isValidHttpHeaderSecret(cleanKey)) {
+        return@withContext Result.failure(
+          IllegalArgumentException("API key contains invalid control or non-ASCII characters.")
+        )
+      }
+
+      if (entry.provider == AiProvider.OLLAMA) {
+        return@withContext fetchOllamaModels(cleanBase, cleanKey).map { models ->
+          if (models.isEmpty()) {
+            "Connected to Ollama at $cleanBase (no models pulled yet)."
+          } else {
+            "Connected to Ollama (${models.size} model${if (models.size == 1) "" else "s"} ready)."
+          }
+        }
+      }
+
+      val requestBuilder = Request.Builder().get()
+      when (entry.provider) {
+        AiProvider.GEMINI -> {
+          requestBuilder
+            .url("$cleanBase/v1beta/models")
+            .addHeader("x-goog-api-key", cleanKey)
+        }
+        AiProvider.OPENAI,
+        AiProvider.DEEPSEEK,
+        AiProvider.CUSTOM_OPENAI -> {
+          val modelsUrl =
+            if (cleanBase.endsWith("/chat/completions")) {
+              cleanBase.removeSuffix("/chat/completions") + "/models"
+            } else {
+              "$cleanBase/models"
+            }
+          requestBuilder
+            .url(modelsUrl)
+            .addHeader("Authorization", "Bearer $cleanKey")
+        }
+        AiProvider.OLLAMA -> Unit
+      }
+
+      try {
+        okHttpClient.newCall(requestBuilder.build()).execute().use { response ->
+          val bodyText = response.body?.string().orEmpty()
+          if (!response.isSuccessful) {
+            return@withContext Result.failure(
+              IllegalStateException(
+                parseHttpErrorMessage(entry.provider, response.code, bodyText)
+              )
+            )
+          }
+          Result.success("${entry.provider.displayName} API key verified (${entry.effectiveModelName()} ready).")
+        }
+      } catch (ce: CancellationException) {
+        throw ce
+      } catch (e: Exception) {
+        Result.failure(
+          IllegalStateException(
+            AiErrorMapper.mapThrowable(entry.provider, e, cleanBase),
+            e,
+          )
+        )
+      }
+    }
 
   suspend fun fetchOllamaModels(baseUrl: String, apiKey: String): Result<List<String>> =
     withContext(Dispatchers.IO) {
       val cleanBase = normalizeAiEndpointUrl(baseUrl)
       if (!isValidAiEndpointUrl(cleanBase)) {
-        return@withContext Result.failure(IllegalArgumentException("Invalid Ollama server URL"))
+        return@withContext Result.failure(
+          IllegalArgumentException("Enter a valid Ollama URL (e.g. http://192.168.1.10:11434).")
+        )
       }
-      val tagsUrl =
-        if (cleanBase.endsWith("/api/tags")) cleanBase
-        else "$cleanBase/api/tags"
+      val cleanKey = sanitizeApiKeyInput(apiKey)
+      if (!isValidHttpHeaderSecret(cleanKey)) {
+        return@withContext Result.failure(
+          IllegalArgumentException("Ollama API key contains invalid characters.")
+        )
+      }
+      val tagsUrl = if (cleanBase.endsWith("/api/tags")) cleanBase else "$cleanBase/api/tags"
       val requestBuilder = Request.Builder().url(tagsUrl).get()
-      if (apiKey.isNotBlank()) {
-        requestBuilder.addHeader("Authorization", "Bearer ${apiKey.trim()}")
+      if (cleanKey.isNotEmpty()) {
+        requestBuilder.addHeader("Authorization", "Bearer $cleanKey")
       }
-      runCatching {
+      try {
         okHttpClient.newCall(requestBuilder.build()).execute().use { response ->
           val bodyText = response.body?.string().orEmpty()
           if (!response.isSuccessful) {
-            throw IllegalStateException(
-              parseHttpErrorMessage(AiProvider.OLLAMA, response.code, bodyText)
+            return@withContext Result.failure(
+              IllegalStateException(
+                parseHttpErrorMessage(AiProvider.OLLAMA, response.code, bodyText)
+              )
             )
           }
           val root = jsonParser.parseToJsonElement(bodyText).jsonObject
-          val modelsArray = root["models"] as? JsonArray ?: return@use emptyList()
-          modelsArray.mapNotNull { item ->
-            (item as? JsonObject)?.get("name")?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
-          }
+          val modelsArray = root["models"] as? JsonArray ?: return@withContext Result.success(emptyList())
+          val names =
+            modelsArray.mapNotNull { item ->
+              (item as? JsonObject)?.get("name")?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+            }
+          Result.success(names)
         }
+      } catch (ce: CancellationException) {
+        throw ce
+      } catch (e: Exception) {
+        Result.failure(
+          IllegalStateException(
+            AiErrorMapper.mapThrowable(AiProvider.OLLAMA, e, cleanBase),
+            e,
+          )
+        )
       }
     }
 
@@ -158,12 +267,12 @@ constructor(
       Request.Builder()
         .url(url)
         .addHeader("Content-Type", "application/json")
-        .addHeader("x-goog-api-key", entry.apiKey.trim())
+        .addHeader("x-goog-api-key", entry.apiKey)
         .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
         .build()
 
     val accumulated = StringBuilder()
-    executeStreamingRequest(entry.provider, request) { line ->
+    executeStreamingRequest(entry.provider, entry.effectiveBaseUrl(), request) { line ->
       if (!line.startsWith("data:")) return@executeStreamingRequest
       val jsonLine = line.removePrefix("data:").trim()
       if (jsonLine.isEmpty() || jsonLine == "[DONE]") return@executeStreamingRequest
@@ -178,7 +287,7 @@ constructor(
     if (finalText.isNotEmpty()) {
       emit(GeminiStreamEvent.Completed(finalText))
     } else {
-      emit(GeminiStreamEvent.Error("Gemini returned an empty response."))
+      emit(GeminiStreamEvent.Error("Gemini returned an empty response. Check your model name or retry."))
     }
   }
 
@@ -233,7 +342,7 @@ constructor(
       Request.Builder()
         .url(url)
         .addHeader("Content-Type", "application/json")
-        .addHeader("Authorization", "Bearer ${entry.apiKey.trim()}")
+        .addHeader("Authorization", "Bearer ${entry.apiKey}")
         .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
         .build()
 
@@ -241,7 +350,7 @@ constructor(
     var needsTextOnlyRetry = false
 
     try {
-      executeStreamingRequest(entry.provider, request) { line ->
+      executeStreamingRequest(entry.provider, base, request) { line ->
         if (!line.startsWith("data:")) return@executeStreamingRequest
         val data = line.removePrefix("data:").trim()
         if (data.isEmpty() || data == "[DONE]") return@executeStreamingRequest
@@ -275,7 +384,11 @@ constructor(
     if (finalText.isNotEmpty()) {
       emit(GeminiStreamEvent.Completed(finalText))
     } else {
-      emit(GeminiStreamEvent.Error("${entry.provider.displayName} returned an empty response."))
+      emit(
+        GeminiStreamEvent.Error(
+          "${entry.provider.displayName} returned an empty response. Verify the model name and retry."
+        )
+      )
     }
   }
 
@@ -319,19 +432,20 @@ constructor(
         .url(url)
         .addHeader("Content-Type", "application/json")
         .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
-    if (entry.apiKey.isNotBlank()) {
-      requestBuilder.addHeader("Authorization", "Bearer ${entry.apiKey.trim()}")
+    if (entry.apiKey.isNotEmpty()) {
+      requestBuilder.addHeader("Authorization", "Bearer ${entry.apiKey}")
     }
 
     val accumulated = StringBuilder()
     var needsTextOnlyRetry = false
 
     try {
-      executeStreamingRequest(AiProvider.OLLAMA, requestBuilder.build()) { line ->
+      executeStreamingRequest(AiProvider.OLLAMA, base, requestBuilder.build()) { line ->
         val trimmed = line.trim()
         if (trimmed.isEmpty()) return@executeStreamingRequest
-        val root = runCatching { jsonParser.parseToJsonElement(trimmed).jsonObject }.getOrNull()
-          ?: return@executeStreamingRequest
+        val root =
+          runCatching { jsonParser.parseToJsonElement(trimmed).jsonObject }.getOrNull()
+            ?: return@executeStreamingRequest
         val err = (root["error"] as? JsonPrimitive)?.content
         if (!err.isNullOrBlank()) {
           throw HttpProviderException(AiProvider.OLLAMA, 400, err)
@@ -344,8 +458,7 @@ constructor(
         }
         val done = (root["done"] as? JsonPrimitive)?.booleanOrNull == true
         if (done && accumulated.isEmpty()) {
-          val fallbackText =
-            (root["response"] as? JsonPrimitive)?.content.orEmpty()
+          val fallbackText = (root["response"] as? JsonPrimitive)?.content.orEmpty()
           if (fallbackText.isNotEmpty()) {
             accumulated.append(fallbackText)
             emit(GeminiStreamEvent.Streaming(accumulated.toString()))
@@ -376,12 +489,13 @@ constructor(
     if (finalText.isNotEmpty()) {
       emit(GeminiStreamEvent.Completed(finalText))
     } else {
-      emit(GeminiStreamEvent.Error("Ollama returned an empty response."))
+      emit(GeminiStreamEvent.Error("Ollama returned an empty response. Ensure the selected model is pulled."))
     }
   }
 
   private suspend fun executeStreamingRequest(
     provider: AiProvider,
+    baseUrl: String,
     request: Request,
     onLine: suspend (String) -> Unit,
   ) {
@@ -396,8 +510,9 @@ constructor(
             message = parseHttpErrorMessage(provider, response.code, errorBody),
           )
         }
-        val source = response.body?.source()
-          ?: throw HttpProviderException(provider, 500, "${provider.displayName} returned no body.")
+        val source =
+          response.body?.source()
+            ?: throw HttpProviderException(provider, 500, "${provider.displayName} returned no body.")
         while (!source.exhausted()) {
           val line = source.readUtf8Line() ?: break
           onLine(line)
@@ -406,6 +521,15 @@ constructor(
     } catch (e: CancellationException) {
       call.cancel()
       throw e
+    } catch (e: HttpProviderException) {
+      throw e
+    } catch (e: Exception) {
+      throw HttpProviderException(
+        provider = provider,
+        httpCode = -1,
+        message = AiErrorMapper.mapThrowable(provider, e, baseUrl),
+        cause = e,
+      )
     }
   }
 
@@ -456,28 +580,15 @@ constructor(
         .getOrNull()
         ?.takeIf { it.isNotBlank() }
 
-    if (apiMessage != null) {
-      return when (code) {
-        401,
-        403 -> "${provider.displayName} authentication failed (HTTP $code): $apiMessage"
-        else -> "${provider.displayName} error (HTTP $code): $apiMessage"
-      }
-    }
-
-    return when (code) {
-      401,
-      403 -> "Invalid or unauthorized ${provider.displayName} API key (HTTP $code)."
-      404 -> "${provider.displayName} endpoint or model not found (HTTP 404)."
-      429 -> "${provider.displayName} rate limit or quota exceeded (HTTP 429)."
-      else -> "${provider.displayName} request failed with HTTP $code."
-    }
+    return AiErrorMapper.mapHttpError(provider, code, apiMessage)
   }
 
   private class HttpProviderException(
     val provider: AiProvider,
     val httpCode: Int,
     override val message: String,
-  ) : Exception(message) {
+    cause: Throwable? = null,
+  ) : Exception(message, cause) {
     fun isVisionUnsupportedError(): Boolean {
       if (httpCode != 400 && httpCode != 422) return false
       val lower = message.lowercase()

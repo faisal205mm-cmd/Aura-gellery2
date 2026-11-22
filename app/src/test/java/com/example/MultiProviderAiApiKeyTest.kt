@@ -96,7 +96,7 @@ class MultiProviderAiApiKeyTest {
       repo1.saveProviderConfig(
         provider = AiProvider.OPENAI,
         apiKey = "sk-openai-secret-9876",
-        modelName = "gpt-4o",
+        modelName = "gpt-6-luna",
         baseUrl = "https://api.openai.com/v1/",
         activateProvider = true,
       )
@@ -110,14 +110,14 @@ class MultiProviderAiApiKeyTest {
       repo1.saveProviderConfig(
         provider = AiProvider.OLLAMA,
         apiKey = "",
-        modelName = "llama3.2-vision",
+        modelName = "gemma3",
         baseUrl = "http://192.168.1.20:11434/",
         activateProvider = false,
       )
       repo1.saveProviderConfig(
         provider = AiProvider.GEMINI,
         apiKey = "AIzaSyCustomUserKey123",
-        modelName = "gemini-2.5-flash",
+        modelName = "gemini-3.5-flash-lite",
         baseUrl = AiProvider.GEMINI.defaultBaseUrl,
         activateProvider = false,
       )
@@ -134,7 +134,8 @@ class MultiProviderAiApiKeyTest {
       assertEquals("https://api.openai.com/v1", state1.entryFor(AiProvider.OPENAI).effectiveBaseUrl())
       assertEquals("http://192.168.1.20:11434", state1.entryFor(AiProvider.OLLAMA).effectiveBaseUrl())
       assertEquals("AIzaSyCustomUserKey123", state1.entryFor(AiProvider.GEMINI).apiKey)
-      assertEquals("gpt-4o", state1.entryFor(AiProvider.OPENAI).effectiveModelName())
+      assertEquals("gemini-3.5-flash-lite", state1.entryFor(AiProvider.GEMINI).effectiveModelName())
+      assertEquals("gpt-6-luna", state1.entryFor(AiProvider.OPENAI).effectiveModelName())
 
       // Clear ChatGPT key -> reverts active provider back to Gemini safely
       repo1.clearProviderKey(AiProvider.OPENAI)
@@ -142,6 +143,32 @@ class MultiProviderAiApiKeyTest {
       assertEquals("", afterClear.entryFor(AiProvider.OPENAI).apiKey)
       assertEquals(AiProvider.GEMINI, afterClear.activeProvider)
     }
+
+  @Test
+  fun `Gemini presets only allow 3_8 flash and 3_5 flash lite and migrate legacy models`() {
+    assertEquals(
+      listOf("gemini-3.8-flash", "gemini-3.5-flash-lite"),
+      AiProvider.GEMINI.suggestedModels,
+    )
+    assertEquals(
+      "gemini-3.8-flash",
+      com.example.domain.model.normalizeProviderModelName(AiProvider.GEMINI, "gemini-2.5-flash"),
+    )
+    assertEquals(
+      "gemini-3.8-flash",
+      com.example.domain.model.normalizeProviderModelName(AiProvider.GEMINI, "gemini-2.0-flash"),
+    )
+    assertEquals(
+      "gemini-3.5-flash-lite",
+      com.example.domain.model.normalizeProviderModelName(AiProvider.GEMINI, "gemini-3.5-flash-lite"),
+    )
+    assertEquals(
+      "gpt-6-luna",
+      com.example.domain.model.normalizeProviderModelName(AiProvider.OPENAI, "gpt-4o-mini"),
+    )
+    assertFalse(AiProvider.CUSTOM_OPENAI.suggestedModels.contains("grok-2-latest"))
+    assertFalse(AiProvider.OPENAI.suggestedModels.contains("gpt-4o-mini"))
+  }
 
   @Test
   fun `GeminiVideoAssistant answers video question via ChatGPT API key SSE stream`() = runBlocking {
@@ -174,7 +201,7 @@ class MultiProviderAiApiKeyTest {
       repo.saveProviderConfig(
         provider = AiProvider.OPENAI,
         apiKey = "sk-test-openai-key",
-        modelName = "gpt-4o-mini",
+        modelName = "gpt-6-luna",
         baseUrl = "${server.baseUrl}/v1",
         activateProvider = true,
       )
@@ -243,11 +270,11 @@ class MultiProviderAiApiKeyTest {
           HttpResponseSpec(
             statusLine = "HTTP/1.1 200 OK",
             contentType = "application/json",
-            body = """{"models":[{"name":"llama3.2-vision"},{"name":"qwen2.5"}]}""",
+            body = """{"models":[{"name":"gemma3"},{"name":"qwen3-vl"}]}""",
           )
         } else {
           assertEquals("/api/chat", requestPath)
-          assertTrue(requestBody.contains("llama3.2-vision"))
+          assertTrue(requestBody.contains("gemma3"))
           assertTrue(requestBody.contains("Ocean_Documentary.mkv"))
           HttpResponseSpec(
             statusLine = "HTTP/1.1 200 OK",
@@ -263,7 +290,7 @@ class MultiProviderAiApiKeyTest {
 
       try {
         val fetched = externalClient.fetchOllamaModels(server.baseUrl, "").getOrThrow()
-        assertEquals(listOf("llama3.2-vision", "qwen2.5"), fetched)
+        assertEquals(listOf("gemma3", "qwen3-vl"), fetched)
 
         val repo =
           AiProviderConfigRepositoryImpl(
@@ -273,7 +300,7 @@ class MultiProviderAiApiKeyTest {
         repo.saveProviderConfig(
           provider = AiProvider.OLLAMA,
           apiKey = "",
-          modelName = "llama3.2-vision",
+          modelName = "gemma3",
           baseUrl = server.baseUrl,
           activateProvider = true,
         )
@@ -306,7 +333,7 @@ class MultiProviderAiApiKeyTest {
       repo.saveProviderConfig(
         provider = AiProvider.OPENAI,
         apiKey = "sk-wrong-key",
-        modelName = "gpt-4o-mini",
+        modelName = "gpt-6-luna",
         baseUrl = server.baseUrl,
         activateProvider = true,
       )
@@ -325,7 +352,7 @@ class MultiProviderAiApiKeyTest {
   @Test
   fun `Custom Gemini API key sends x-goog-api-key header and streams SSE candidates`() = runBlocking {
     val server = LocalStubHttpServer { requestPath, _, requestBody ->
-      assertTrue(requestPath.contains("/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"))
+      assertTrue(requestPath.contains("/v1beta/models/gemini-3.5-flash-lite:streamGenerateContent?alt=sse"))
       assertTrue(requestBody.contains("Ocean_Documentary.mkv"))
       HttpResponseSpec(
         statusLine = "HTTP/1.1 200 OK",
@@ -347,7 +374,7 @@ class MultiProviderAiApiKeyTest {
       repo.saveProviderConfig(
         provider = AiProvider.GEMINI,
         apiKey = "AIzaSyTestCustomRestKey",
-        modelName = "gemini-2.5-flash",
+        modelName = "gemini-3.5-flash-lite",
         baseUrl = server.baseUrl,
         activateProvider = true,
       )
@@ -369,6 +396,67 @@ class MultiProviderAiApiKeyTest {
       server.close()
     }
   }
+
+  @Test
+  fun `API key sanitization strips pasted newlines and rejects non-ASCII control characters`() {
+    val sanitized = com.example.domain.model.sanitizeApiKeyInput("  sk-test-1234\r\n  ")
+    assertEquals("sk-test-1234", sanitized)
+    assertTrue(com.example.domain.model.isValidHttpHeaderSecret(sanitized))
+    assertFalse(com.example.domain.model.isValidHttpHeaderSecret("sk-invalid-\u0007-key"))
+    assertFalse(com.example.domain.model.isValidHttpHeaderSecret("sk-unicode-✓"))
+  }
+
+  @Test
+  fun `testConnection reports clear success and actionable HTTP 402 or connection refused errors`() =
+    runBlocking {
+      val okServer = LocalStubHttpServer { requestPath, authHeader, _ ->
+        assertEquals("/v1/models", requestPath)
+        assertEquals("Bearer sk-valid-key", authHeader)
+        HttpResponseSpec(
+          statusLine = "HTTP/1.1 200 OK",
+          contentType = "application/json",
+          body = """{"data":[{"id":"gpt-6-luna"}]}""",
+        )
+      }
+      val billingErrServer = LocalStubHttpServer { _, _, _ ->
+        HttpResponseSpec(
+          statusLine = "HTTP/1.1 402 Payment Required",
+          contentType = "application/json",
+          body = """{"error":{"message":"Insufficient Balance"}}""",
+        )
+      }
+
+      try {
+        val okResult =
+          externalClient.testConnection(
+            com.example.domain.model.ProviderCredentialEntry(
+              provider = AiProvider.OPENAI,
+              apiKey = "sk-valid-key\n",
+              modelName = "gpt-6-luna",
+              baseUrl = "${okServer.baseUrl}/v1",
+            )
+          )
+        assertTrue(okResult.isSuccess)
+        assertTrue(okResult.getOrNull().orEmpty().contains("verified"))
+
+        val errResult =
+          externalClient.testConnection(
+            com.example.domain.model.ProviderCredentialEntry(
+              provider = AiProvider.DEEPSEEK,
+              apiKey = "sk-ds-key",
+              modelName = "deepseek-chat",
+              baseUrl = billingErrServer.baseUrl,
+            )
+          )
+        assertTrue(errResult.isFailure)
+        val msg = errResult.exceptionOrNull()?.message.orEmpty()
+        assertTrue(msg.contains("402"))
+        assertTrue(msg.contains("Insufficient Balance"))
+      } finally {
+        okServer.close()
+        billingErrServer.close()
+      }
+    }
 }
 
 private data class HttpResponseSpec(

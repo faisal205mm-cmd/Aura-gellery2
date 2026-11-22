@@ -286,6 +286,7 @@ fun AuraAppScaffold(
                 )
               },
               onMediaPermissionGranted = { mainViewModel.syncMediaAfterPermissionGrant() },
+              onOpenSettings = { navigateTopLevel(AuraRoute.Settings) },
             )
           }
 
