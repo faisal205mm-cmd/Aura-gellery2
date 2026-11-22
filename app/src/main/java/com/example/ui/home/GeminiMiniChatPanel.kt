@@ -9,24 +9,21 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AutoAwesome
@@ -67,9 +64,9 @@ import com.example.utils.Formatters
 
 private val QUICK_PROMPTS =
   listOf(
-    "What is in this video?",
+    "Summarize this video",
     "এই ভিডিওতে কী দেখানো হচ্ছে?",
-    "Summarize the scene",
+    "What is shown on screen?",
     "Explain the topic",
   )
 
@@ -95,11 +92,11 @@ fun GeminiMiniChatPanel(
 ) {
   val context = LocalContext.current
   var inputText by rememberSaveable { mutableStateOf("") }
-  val listState = rememberLazyListState()
+  val messageScrollState = rememberScrollState()
 
-  LaunchedEffect(messages.size, messages.lastOrNull()?.text?.length) {
+  LaunchedEffect(messages.size, messages.lastOrNull()?.text?.length, isStreaming) {
     if (messages.isNotEmpty()) {
-      listState.animateScrollToItem(messages.lastIndex)
+      messageScrollState.animateScrollTo(messageScrollState.maxValue)
     }
   }
 
@@ -112,7 +109,7 @@ fun GeminiMiniChatPanel(
   }
 
   Surface(
-    modifier = modifier.fillMaxWidth().imePadding().testTag("gemini_mini_chat_panel"),
+    modifier = modifier.fillMaxWidth().testTag("gemini_mini_chat_panel"),
     shape = RoundedCornerShape(20.dp),
     color = MaterialTheme.colorScheme.surfaceContainerLow,
     tonalElevation = 2.dp,
@@ -236,17 +233,17 @@ fun GeminiMiniChatPanel(
           }
         }
       } else {
-        LazyColumn(
-          state = listState,
-          contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+        // Non-weighted bounded scrollable Column so messages never collapse inside HomeScreen's verticalScroll
+        Column(
           verticalArrangement = Arrangement.spacedBy(8.dp),
           modifier =
             Modifier.fillMaxWidth()
-              .weight(1f, fill = false)
-              .heightIn(min = 96.dp, max = 260.dp)
+              .heightIn(min = 64.dp, max = 380.dp)
+              .verticalScroll(messageScrollState)
+              .padding(horizontal = 12.dp, vertical = 10.dp)
               .testTag("gemini_messages_list"),
         ) {
-          items(items = messages, key = { it.id }) { msg ->
+          messages.forEach { msg ->
             GeminiMessageBubble(
               message = msg,
               assistantLabel = activeProvider.displayName,
@@ -387,7 +384,7 @@ private fun GeminiMessageBubble(
       color =
         if (message.isUser) MaterialTheme.colorScheme.primaryContainer
         else MaterialTheme.colorScheme.surfaceContainerHigh,
-      modifier = Modifier.widthIn(max = 460.dp),
+      modifier = Modifier.widthIn(max = 520.dp),
     ) {
       Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
         if (message.isUser) {
@@ -398,6 +395,7 @@ private fun GeminiMessageBubble(
           )
         } else {
           Row(
+            modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
           ) {
@@ -411,8 +409,8 @@ private fun GeminiMessageBubble(
               text = assistantLabel,
               style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
               color = MaterialTheme.colorScheme.primary,
+              modifier = Modifier.weight(1f),
             )
-            Spacer(modifier = Modifier.weight(1f, fill = false))
             if (!message.isStreaming && message.text.isNotBlank()) {
               IconButton(
                 onClick = onCopy,
@@ -427,7 +425,7 @@ private fun GeminiMessageBubble(
               }
             }
           }
-          Spacer(modifier = Modifier.padding(top = 2.dp))
+          Spacer(modifier = Modifier.padding(top = 4.dp))
           if (message.text.isBlank() && message.isStreaming) {
             Row(
               verticalAlignment = Alignment.CenterVertically,
@@ -435,17 +433,19 @@ private fun GeminiMessageBubble(
             ) {
               CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
               Text(
-                text = "Thinking…",
+                text = "Analyzing video & generating answer…",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
               )
             }
           } else {
-            Text(
-              text = message.text,
-              style = MaterialTheme.typography.bodyMedium,
-              color = MaterialTheme.colorScheme.onSurface,
-            )
+            SelectionContainer {
+              Text(
+                text = message.text,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+              )
+            }
           }
         }
       }

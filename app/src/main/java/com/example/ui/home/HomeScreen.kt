@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -509,11 +510,19 @@ fun HomeScreen(
       }
 
       // Details + YouTube-style Gemini AI icon + expandable Mini Gemini Chat Bar
+      val detailsScrollState = rememberScrollState()
+      LaunchedEffect(uiState.isGeminiOpen, uiState.geminiMessages.size, uiState.geminiError) {
+        if (uiState.isGeminiOpen) {
+          detailsScrollState.animateScrollTo(detailsScrollState.maxValue)
+        }
+      }
+
       Column(
         modifier =
           Modifier.fillMaxWidth()
             .weight(1f)
-            .verticalScroll(rememberScrollState())
+            .imePadding()
+            .verticalScroll(detailsScrollState)
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
       ) {

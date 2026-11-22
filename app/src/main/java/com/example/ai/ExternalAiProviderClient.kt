@@ -49,7 +49,8 @@ constructor(
     entry: ProviderCredentialEntry,
     promptText: String,
     history: List<AiChatTurn>,
-    imageBase64: String?,
+    imageBase64: String? = null,
+    imageBase64List: List<String> = listOfNotNull(imageBase64),
   ): Flow<GeminiStreamEvent> =
     flow {
       val baseUrl = entry.effectiveBaseUrl()
@@ -81,17 +82,18 @@ constructor(
       }
 
       val sanitizedEntry = entry.copy(apiKey = cleanKey, baseUrl = baseUrl)
+      val cleanImages = imageBase64List.filter { it.isNotBlank() }
       when (sanitizedEntry.provider) {
         AiProvider.GEMINI ->
-          streamGeminiRest(sanitizedEntry, promptText, history, imageBase64).collect { emit(it) }
+          streamGeminiRest(sanitizedEntry, promptText, history, cleanImages).collect { emit(it) }
         AiProvider.OPENAI,
         AiProvider.DEEPSEEK,
         AiProvider.CUSTOM_OPENAI ->
-          streamOpenAiCompatible(sanitizedEntry, promptText, history, imageBase64).collect {
+          streamOpenAiCompatible(sanitizedEntry, promptText, history, cleanImages).collect {
             emit(it)
           }
         AiProvider.OLLAMA ->
-          streamOllama(sanitizedEntry, promptText, history, imageBase64).collect { emit(it) }
+          streamOllama(sanitizedEntry, promptText, history, cleanImages).collect { emit(it) }
       }
     }
       .flowOn(Dispatchers.IO)
@@ -226,7 +228,7 @@ constructor(
     entry: ProviderCredentialEntry,
     promptText: String,
     history: List<AiChatTurn>,
-    imageBase64: String?,
+    imagesBase64: List<String>,
   ): Flow<GeminiStreamEvent> = flow {
     val modelName = entry.effectiveModelName()
     val url =
@@ -249,11 +251,11 @@ constructor(
         addJsonObject {
           put("role", "user")
           putJsonArray("parts") {
-            if (!imageBase64.isNullOrBlank()) {
+            imagesBase64.forEach { img ->
               addJsonObject {
                 putJsonObject("inline_data") {
                   put("mime_type", "image/jpeg")
-                  put("data", imageBase64)
+                  put("data", img)
                 }
               }
             }
@@ -295,12 +297,12 @@ constructor(
     entry: ProviderCredentialEntry,
     promptText: String,
     history: List<AiChatTurn>,
-    imageBase64: String?,
+    imagesBase64: List<String>,
     allowImageFallbackRetry: Boolean = true,
   ): Flow<GeminiStreamEvent> = flow {
     val base = entry.effectiveBaseUrl()
     val url = if (base.endsWith("/chat/completions")) base else "$base/chat/completions"
-    val attachImage = entry.provider.supportsVision && !imageBase64.isNullOrBlank()
+    val attachImages = entry.provider.supportsVision && imagesBase64.isNotEmpty()
 
     val payload = buildJsonObject {
       put("model", entry.effectiveModelName())
@@ -318,16 +320,18 @@ constructor(
         }
         addJsonObject {
           put("role", "user")
-          if (attachImage) {
+          if (attachImages) {
             putJsonArray("content") {
               addJsonObject {
                 put("type", "text")
                 put("text", promptText)
               }
-              addJsonObject {
-                put("type", "image_url")
-                putJsonObject("image_url") {
-                  put("url", "data:image/jpeg;base64,$imageBase64")
+              imagesBase64.forEach { img ->
+                addJsonObject {
+                  put("type", "image_url")
+                  putJsonObject("image_url") {
+                    put("url", "data:image/jpeg;base64,$img")
+                  }
                 }
               }
             }
@@ -361,7 +365,7 @@ constructor(
         }
       }
     } catch (e: HttpProviderException) {
-      if (allowImageFallbackRetry && attachImage && e.isVisionUnsupportedError()) {
+      if (allowImageFallbackRetry && attachImages && e.isVisionUnsupportedError()) {
         needsTextOnlyRetry = true
       } else {
         throw e
@@ -373,7 +377,7 @@ constructor(
         entry = entry,
         promptText = promptText,
         history = history,
-        imageBase64 = null,
+        imagesBase64 = emptyList(),
         allowImageFallbackRetry = false,
       )
         .collect { emit(it) }
@@ -396,12 +400,12 @@ constructor(
     entry: ProviderCredentialEntry,
     promptText: String,
     history: List<AiChatTurn>,
-    imageBase64: String?,
+    imagesBase64: List<String>,
     allowImageFallbackRetry: Boolean = true,
   ): Flow<GeminiStreamEvent> = flow {
     val base = entry.effectiveBaseUrl()
     val url = if (base.endsWith("/api/chat")) base else "$base/api/chat"
-    val attachImage = !imageBase64.isNullOrBlank()
+    val attachImages = imagesBase64.isNotEmpty()
 
     val payload = buildJsonObject {
       put("model", entry.effectiveModelName())
@@ -420,8 +424,10 @@ constructor(
         addJsonObject {
           put("role", "user")
           put("content", promptText)
-          if (attachImage) {
-            putJsonArray("images") { add(imageBase64) }
+          if (attachImages) {
+            putJsonArray("images") {
+              imagesBase64.forEach { img -> add(img) }
+            }
           }
         }
       }
@@ -466,7 +472,7 @@ constructor(
         }
       }
     } catch (e: HttpProviderException) {
-      if (allowImageFallbackRetry && attachImage && e.isVisionUnsupportedError()) {
+      if (allowImageFallbackRetry && attachImages && e.isVisionUnsupportedError()) {
         needsTextOnlyRetry = true
       } else {
         throw e
@@ -478,7 +484,7 @@ constructor(
         entry = entry,
         promptText = promptText,
         history = history,
-        imageBase64 = null,
+        imagesBase64 = emptyList(),
         allowImageFallbackRetry = false,
       )
         .collect { emit(it) }

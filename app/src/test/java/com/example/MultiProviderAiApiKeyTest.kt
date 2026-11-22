@@ -457,6 +457,26 @@ class MultiProviderAiApiKeyTest {
         billingErrServer.close()
       }
     }
+
+  @Test
+  fun `AiPromptBuilder includes multi-frame storyboard timestamps when capturedFrames are provided`() {
+    val bmp1 = android.graphics.Bitmap.createBitmap(16, 16, android.graphics.Bitmap.Config.ARGB_8888)
+    val bmp2 = android.graphics.Bitmap.createBitmap(16, 16, android.graphics.Bitmap.Config.ARGB_8888)
+    val ctx =
+      sampleContext.copy(
+        capturedFrame = bmp1,
+        capturedFrames =
+          listOf(
+            com.example.ai.SampledVideoFrame(timestampMs = 5_000L, bitmap = bmp1),
+            com.example.ai.SampledVideoFrame(timestampMs = 60_000L, bitmap = bmp2),
+          ),
+      )
+
+    val prompt = com.example.ai.AiPromptBuilder.buildContextPromptText("Summarize this video", ctx)
+    assertTrue(prompt.contains("Attached Video Keyframes (2): 0:05, 1:00"))
+    val encoded = com.example.ai.AiPromptBuilder.encodeFramesJpegBase64(ctx.allFrames())
+    assertEquals(2, encoded.size)
+  }
 }
 
 private data class HttpResponseSpec(

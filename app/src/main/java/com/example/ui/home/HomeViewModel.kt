@@ -231,6 +231,7 @@ constructor(
           messages = emptyList(),
           isStreaming = false,
           error = null,
+          lastFailedQuestion = null,
         )
       }
     }
@@ -436,10 +437,14 @@ constructor(
               .joinToString(" | ")
               .takeIf { it.isNotBlank() }
 
-          val capturedFrame =
-            videoFrameSampler.captureFrame(
+          val effectiveDurationMs =
+            playbackSnapshot.durationMs.takeIf { it > 0L } ?: currentVideo?.durationMs ?: 0L
+          val capturedFrames =
+            videoFrameSampler.captureKeyFrames(
               video = currentVideo,
               positionMs = playbackSnapshot.currentPositionMs,
+              durationMs = effectiveDurationMs,
+              maxFrames = 4,
             )
 
           val context =
@@ -447,13 +452,14 @@ constructor(
               GeminiVideoContext(
                 video = video,
                 positionMs = playbackSnapshot.currentPositionMs,
-                durationMs = playbackSnapshot.durationMs,
+                durationMs = effectiveDurationMs,
                 videoWidth = playbackSnapshot.videoWidth,
                 videoHeight = playbackSnapshot.videoHeight,
                 codecMime = playbackSnapshot.videoCodecMime,
                 codecFourCc = playbackSnapshot.videoCodecFourCc,
                 activeSubtitles = activeCaptions,
-                capturedFrame = capturedFrame,
+                capturedFrame = capturedFrames.firstOrNull()?.bitmap,
+                capturedFrames = capturedFrames,
               )
             }
 

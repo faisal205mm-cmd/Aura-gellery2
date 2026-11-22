@@ -5,6 +5,7 @@ import android.util.Log
 import com.example.domain.model.AiProvider
 import com.example.domain.model.VideoItem
 import com.example.domain.repository.AiProviderConfigRepository
+import com.example.utils.Formatters
 import com.google.firebase.Firebase
 import com.google.firebase.ai.Chat
 import com.google.firebase.ai.GenerativeModel
@@ -30,7 +31,15 @@ data class GeminiVideoContext(
   val codecFourCc: String?,
   val activeSubtitles: String?,
   val capturedFrame: Bitmap? = null,
-)
+  val capturedFrames: List<SampledVideoFrame> = emptyList(),
+) {
+  fun allFrames(): List<SampledVideoFrame> =
+    if (capturedFrames.isNotEmpty()) {
+      capturedFrames
+    } else {
+      capturedFrame?.let { listOf(SampledVideoFrame(positionMs, it)) } ?: emptyList()
+    }
+}
 
 sealed interface GeminiStreamEvent {
   data class Streaming(val accumulatedText: String) : GeminiStreamEvent
@@ -127,11 +136,11 @@ constructor(
     if (useFirebaseGemini) {
       streamViaFirebaseGemini(selectedModel, promptText, videoContext).collect { emit(it) }
     } else {
-      val frameBase64 =
+      val frameBase64List =
         if (provider.supportsVision) {
-          AiPromptBuilder.encodeBitmapJpegBase64(videoContext?.capturedFrame)
+          AiPromptBuilder.encodeFramesJpegBase64(videoContext?.allFrames().orEmpty())
         } else {
-          null
+          emptyList()
         }
       streamViaExternalProvider(
         providerLabel = provider.displayName,
@@ -142,7 +151,7 @@ constructor(
           entry = entry,
           promptText = promptText,
           history = externalHistory.toList(),
-          imageBase64 = frameBase64,
+          imageBase64List = frameBase64List,
         )
       }
         .collect { emit(it) }
@@ -156,7 +165,8 @@ constructor(
   ): Flow<GeminiStreamEvent> = flow {
     val model = getOrCreateFirebaseModel(modelName)
     val chat = activeChat ?: model.startChat().also { activeChat = it }
-    val promptContent = buildFirebaseContent(promptText, videoContext?.capturedFrame)
+    val frames = videoContext?.allFrames().orEmpty()
+    val promptContent = buildFirebaseContent(promptText, frames)
     val accumulated = StringBuilder()
 
     try {
@@ -173,9 +183,11 @@ constructor(
       if (finalText.isNotEmpty()) {
         emit(GeminiStreamEvent.Completed(finalText))
       } else {
+        activeChat = null
         emit(GeminiStreamEvent.Error("Gemini returned an empty response. Please try asking again."))
       }
     } catch (e: TimeoutCancellationException) {
+      activeChat = null
       Log.e(TAG, "Gemini request timed out after ${TIMEOUT_MS}ms", e)
       emit(
         GeminiStreamEvent.Error(
@@ -185,6 +197,7 @@ constructor(
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
+      activeChat = null
       Log.e(TAG, "Firebase AI Gemini request failed", e)
       emit(GeminiStreamEvent.Error(AiErrorMapper.mapFirebaseAiThrowable(e)))
     }
@@ -233,10 +246,13 @@ constructor(
 
   private fun buildFirebaseContent(
     promptText: String,
-    capturedFrame: Bitmap?,
+    frames: List<SampledVideoFrame>,
   ): Content =
     content("user") {
-      capturedFrame?.let { bitmap -> image(bitmap) }
+      frames.forEach { frame ->
+        image(frame.bitmap)
+        text("[Video frame @ ${Formatters.formatDuration(frame.timestampMs)}]")
+      }
       text(promptText)
     }
 }

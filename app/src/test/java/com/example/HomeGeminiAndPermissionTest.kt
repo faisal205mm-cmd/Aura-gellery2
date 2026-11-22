@@ -3,6 +3,16 @@ package com.example
 import android.content.Context
 import android.net.Uri
 import android.os.Looper
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.ai.GeminiStreamEvent
@@ -57,6 +67,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -66,6 +77,8 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36])
 class HomeGeminiAndPermissionTest {
+
+  @get:Rule val composeTestRule = createComposeRule()
 
   private lateinit var context: Context
   private lateinit var database: AuraDatabase
@@ -303,6 +316,46 @@ class HomeGeminiAndPermissionTest {
 
     mainViewModel.clearHomePlaybackRequest()
     assertNull(mainViewModel.homePlaybackRequest.value)
+  }
+
+  @Test
+  fun `GeminiMiniChatPanel inside verticalScroll renders AI answer visibly with non-zero height`() {
+    composeTestRule.setContent {
+      MaterialTheme {
+        Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+          com.example.ui.home.GeminiMiniChatPanel(
+            messages =
+              listOf(
+                com.example.ui.home.GeminiChatMessage(
+                  id = "u1",
+                  isUser = true,
+                  text = "Summarize this video",
+                ),
+                com.example.ui.home.GeminiChatMessage(
+                  id = "a1",
+                  isUser = false,
+                  text = "This clip introduces Money Plant care with Ai Health Boss.",
+                ),
+              ),
+            isStreaming = false,
+            errorMessage = null,
+            currentPositionMs = 5_000L,
+            hasVideoContext = true,
+            onSendQuestion = {},
+            onClearChat = {},
+            onClose = {},
+          )
+        }
+      }
+    }
+
+    composeTestRule.onNodeWithTag("gemini_messages_list").assertIsDisplayed()
+    val bounds = composeTestRule.onNodeWithTag("gemini_messages_list").fetchSemanticsNode().boundsInRoot
+    assertTrue("Messages container collapsed to zero height!", bounds.height > 40f)
+    composeTestRule.onNodeWithText("Summarize this video").assertIsDisplayed()
+    composeTestRule
+      .onNodeWithText("This clip introduces Money Plant care with Ai Health Boss.")
+      .assertIsDisplayed()
   }
 }
 
