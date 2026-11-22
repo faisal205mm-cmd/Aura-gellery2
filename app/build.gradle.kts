@@ -66,7 +66,20 @@ android {
     compose = true
     buildConfig = true
   }
-  testOptions { unitTests { isIncludeAndroidResources = true } }
+  testOptions {
+    unitTests {
+      isIncludeAndroidResources = true
+      all { testTask ->
+        testTask.dependsOn("syncRobolectricSdks")
+        testTask.systemProperty("robolectric.offline", "true")
+        testTask.systemProperty(
+          "robolectric.dependency.dir",
+          layout.buildDirectory.dir("robolectric-sdks").get().asFile.absolutePath,
+        )
+        testTask.systemProperty("java.awt.headless", "true")
+      }
+    }
+  }
   dependenciesInfo {
     includeInApk = false
     includeInBundle = true
@@ -83,7 +96,45 @@ secrets {
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
 
-hilt { enableAggregatingTask = false }
+hilt { enableAggregatingTask = true }
+
+abstract class SyncRobolectricSdksTask : DefaultTask() {
+  @get:InputFiles
+  @get:PathSensitive(PathSensitivity.NAME_ONLY)
+  abstract val sdkJars: ConfigurableFileCollection
+
+  @get:OutputDirectory
+  abstract val outputDir: DirectoryProperty
+
+  @TaskAction
+  fun sync() {
+    val dest = outputDir.get().asFile
+    dest.mkdirs()
+    val files = sdkJars.files
+    val expectedNames = files.map { it.name }.toSet()
+    dest.listFiles()?.forEach { existing ->
+      if (existing.name !in expectedNames) existing.deleteRecursively()
+    }
+    files.forEach { jar ->
+      val target = File(dest, jar.name)
+      if (!target.exists() || target.length() != jar.length()) {
+        jar.copyTo(target, overwrite = true)
+      }
+    }
+  }
+}
+
+val robolectricSdkDir = layout.buildDirectory.dir("robolectric-sdks")
+val robolectricSdks by configurations.creating {
+  isCanBeConsumed = false
+  isCanBeResolved = true
+  isTransitive = false
+}
+
+tasks.register<SyncRobolectricSdksTask>("syncRobolectricSdks") {
+  sdkJars.from(robolectricSdks)
+  outputDir.set(robolectricSdkDir)
+}
 
 // Some unused dependencies are commented out below instead of being removed.
 // This makes it easy to add them back in the future if needed.
@@ -150,6 +201,10 @@ dependencies {
   testImplementation(libs.junit)
   testImplementation(libs.kotlinx.coroutines.test)
   testImplementation(libs.robolectric)
+  robolectricSdks(libs.robolectric.sdk.api29)
+  robolectricSdks(libs.robolectric.sdk.api32)
+  robolectricSdks(libs.robolectric.sdk.api33)
+  robolectricSdks(libs.robolectric.sdk.api36)
   androidTestImplementation(platform(libs.androidx.compose.bom))
   androidTestImplementation(libs.androidx.compose.ui.test.junit4)
   androidTestImplementation(libs.androidx.espresso.core)

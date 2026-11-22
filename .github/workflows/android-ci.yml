@@ -61,14 +61,27 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
+      - name: Pre-fetch and verify Robolectric SDK dependencies
+        run: |
+          for attempt in 1 2 3; do
+            if gradle :app:syncRobolectricSdks --no-daemon --stacktrace; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::Failed to resolve Robolectric SDK artifacts after 3 attempts."
+              exit 1
+            fi
+            sleep $((attempt * 5))
+          done
+
       - name: Run unit & Robolectric tests
-        run: gradle :app:testDebugUnitTest --no-daemon
+        run: gradle :app:testDebugUnitTest --no-daemon --stacktrace
 
       - name: Run Android Lint
-        run: gradle :app:lintDebug --no-daemon
+        run: gradle :app:lintDebug --no-daemon --stacktrace
 
       - name: Build Debug APK
-        run: gradle :app:assembleDebug --no-daemon
+        run: gradle :app:assembleDebug --no-daemon --stacktrace
 
       - name: Upload test reports
         if: always()
