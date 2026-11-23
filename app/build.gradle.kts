@@ -96,7 +96,7 @@ secrets {
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
 
-hilt { enableAggregatingTask = true }
+hilt { enableAggregatingTask = false }
 
 abstract class SyncRobolectricSdksTask : DefaultTask() {
   @get:InputFiles
@@ -125,14 +125,25 @@ abstract class SyncRobolectricSdksTask : DefaultTask() {
 }
 
 val robolectricSdkDir = layout.buildDirectory.dir("robolectric-sdks")
-val robolectricSdks by configurations.creating {
-  isCanBeConsumed = false
-  isCanBeResolved = true
-  isTransitive = false
-}
+val robolectricSdkConfigurations =
+  listOf(
+      "robolectricSdkApi29" to libs.robolectric.sdk.api29,
+      "robolectricSdkApi32" to libs.robolectric.sdk.api32,
+      "robolectricSdkApi33" to libs.robolectric.sdk.api33,
+      "robolectricSdkApi36" to libs.robolectric.sdk.api36,
+    )
+    .map { (configName, sdkDependency) ->
+      configurations
+        .create(configName) {
+          isCanBeConsumed = false
+          isCanBeResolved = true
+          isTransitive = false
+        }
+        .also { cfg -> dependencies.add(cfg.name, sdkDependency) }
+    }
 
 tasks.register<SyncRobolectricSdksTask>("syncRobolectricSdks") {
-  sdkJars.from(robolectricSdks)
+  robolectricSdkConfigurations.forEach { sdkJars.from(it) }
   outputDir.set(robolectricSdkDir)
 }
 
@@ -201,10 +212,6 @@ dependencies {
   testImplementation(libs.junit)
   testImplementation(libs.kotlinx.coroutines.test)
   testImplementation(libs.robolectric)
-  robolectricSdks(libs.robolectric.sdk.api29)
-  robolectricSdks(libs.robolectric.sdk.api32)
-  robolectricSdks(libs.robolectric.sdk.api33)
-  robolectricSdks(libs.robolectric.sdk.api36)
   androidTestImplementation(platform(libs.androidx.compose.bom))
   androidTestImplementation(libs.androidx.compose.ui.test.junit4)
   androidTestImplementation(libs.androidx.espresso.core)
