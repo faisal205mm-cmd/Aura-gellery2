@@ -13,16 +13,29 @@ import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.HttpDataSource
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import com.example.data.repository.PlaylistRepositoryImpl
 import com.example.data.repository.VideoRepositoryImpl
 import com.example.database.AuraDatabase
 import com.example.domain.model.AspectResizeMode
+import com.example.domain.model.GestureSensitivity
+import com.example.domain.model.LibraryLayoutMode
+import com.example.domain.model.PlaybackSettings
+import com.example.domain.model.SubtitleBackgroundStyle
+import com.example.domain.model.SubtitleFontSize
+import com.example.domain.model.SubtitleTextColor
+import com.example.domain.model.ThemeMode
 import com.example.domain.model.VideoItem
+import com.example.domain.model.VideoSortOption
 import com.example.domain.model.VideoSourceType
+import com.example.domain.repository.SettingsRepository
+import com.example.domain.usecase.SavePlaybackProgressUseCase
+import com.example.domain.usecase.ToggleFavoriteUseCase
 import com.example.media.MediaMetadataExtractor
 import com.example.media.MediaStoreVideoDataSource
 import com.example.player.AuraMediaCodecSelector
 import com.example.player.AuraPlayerManager
 import com.example.player.DecoderMode
+import com.example.player.ExternalSubtitleDiscovery
 import com.example.player.NetworkStreamResolver
 import com.example.player.NetworkStreamUrlValidator
 import com.example.player.PlaybackErrorClassifier
@@ -31,6 +44,8 @@ import com.example.player.ResolvedNetworkStream
 import com.example.player.StreamProtocol
 import com.example.player.StreamUrlValidationResult
 import com.example.player.TrackInspector
+import com.example.player.YouTubeUrlParser
+import com.example.ui.player.PlayerViewModel
 import com.example.ui.stream.NetworkStreamViewModel
 import com.example.utils.AppResult
 import com.example.utils.ErrorHandler
@@ -41,6 +56,8 @@ import java.net.ServerSocket
 import kotlin.concurrent.thread
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -51,6 +68,7 @@ import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -475,5 +493,188 @@ class NetworkStreamingEngineTest {
     val mediaItem = playerManager.buildMediaItems(listOf(dynamicItem)).single()
     assertEquals("https://edge.example.com/live/playlist", mediaItem.localConfiguration?.uri.toString())
     assertEquals(MimeTypes.APPLICATION_M3U8, mediaItem.localConfiguration?.mimeType)
+  }
+
+  @Test
+  fun `YouTubeUrlParser parses all YouTube URL formats timestamps and playlists`() {
+    val watch = YouTubeUrlParser.parse("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=1m30s")
+    assertNotNull(watch)
+    assertEquals("dQw4w9WgXcQ", watch?.videoId)
+    assertEquals(90L, watch?.startSeconds)
+    assertTrue(watch?.embedUrl?.contains("origin=https%3A%2F%2Fwww.youtube.com") == true)
+
+    val shortLink = YouTubeUrlParser.parse("https://youtu.be/M7lc1UVf-VE?t=45")
+    assertEquals("M7lc1UVf-VE", shortLink?.videoId)
+    assertEquals(45L, shortLink?.startSeconds)
+
+    val shorts = YouTubeUrlParser.parse("https://www.youtube.com/shorts/abcDEF12345")
+    assertEquals("abcDEF12345", shorts?.videoId)
+
+    val live = YouTubeUrlParser.parse("https://m.youtube.com/live/LiveId_9988")
+    assertEquals("LiveId_9988", live?.videoId)
+
+    val music = YouTubeUrlParser.parse("https://music.youtube.com/watch?v=Music123456&list=PLxyz99")
+    assertEquals("Music123456", music?.videoId)
+    assertEquals("PLxyz99", music?.playlistId)
+
+    val nocookie = YouTubeUrlParser.parse("https://www.youtube-nocookie.com/embed/EmbedId_123?start=15")
+    assertEquals("EmbedId_123", nocookie?.videoId)
+    assertEquals(15L, nocookie?.startSeconds)
+
+    val schemeLess = YouTubeUrlParser.parse("youtube.com/watch?v=SchemeLess1")
+    assertEquals("SchemeLess1", schemeLess?.videoId)
+
+    val attribution =
+      YouTubeUrlParser.parse("https://www.youtube.com/attribution_link?u=%2Fwatch%3Fv%3DAttribId999")
+    assertEquals("AttribId999", attribution?.videoId)
+
+    assertNull(YouTubeUrlParser.parse("https://www.youtube.com/@SomeChannel"))
+    assertNull(YouTubeUrlParser.parse("https://vimeo.com/12345678"))
+    assertNull(YouTubeUrlParser.parse(""))
+
+    val html = YouTubeUrlParser.buildIFramePlayerHtml(watch!!)
+    assertTrue(html.contains("https://www.youtube.com/iframe_api"))
+    assertTrue(html.contains("AuraYouTubeBridge"))
+    assertTrue(html.contains("enablejsapi=1"))
+
+    val resumed = YouTubeUrlParser.withStartSeconds(watch, 125L)
+    assertEquals(125L, resumed.startSeconds)
+    assertTrue(resumed.embedUrl.contains("start=125"))
+    assertTrue(resumed.mobileWatchUrl.contains("t=125s"))
+  }
+
+  @Test
+  fun `NetworkStreamUrlValidator and MediaMetadataExtractor classify YouTube links cleanly`() {
+    val validation = NetworkStreamUrlValidator.validate("youtu.be/dQw4w9WgXcQ?t=12")
+    assertTrue(validation is StreamUrlValidationResult.Valid)
+    validation as StreamUrlValidationResult.Valid
+    assertEquals(StreamProtocol.YOUTUBE, validation.protocol)
+    assertEquals("video/youtube", validation.inferredContainerMime)
+    assertEquals("YouTube (dQw4w9WgXcQ)", validation.suggestedTitle)
+    assertEquals("YouTube", NetworkStreamUrlValidator.detectProtocolBadge(validation.normalizedUrl))
+
+    val extractor = MediaMetadataExtractor(context, Dispatchers.Unconfined)
+    val item = extractor.createNetworkStreamItem("https://www.youtube.com/shorts/ShortVid123", null)
+    assertEquals("video/youtube", item.mimeType)
+    assertEquals("YouTube", item.folderName)
+    assertEquals("YouTube (ShortVid123)", item.title)
+  }
+
+  @OptIn(ExperimentalCoroutinesApi::class)
+  @Test
+  fun `PlayerViewModel loads YouTube stream into YouTubePlaybackState handles embed fallback and persists progress`() =
+    runBlocking {
+      Dispatchers.setMain(Dispatchers.Unconfined)
+      try {
+        val youtubeVideo =
+          VideoItem(
+            id = "yt_vid_1",
+            uri = "https://www.youtube.com/watch?v=M7lc1UVf-VE&t=20s",
+            title = "YouTube (M7lc1UVf-VE)",
+            folderName = "YouTube",
+            durationMs = 0L,
+            width = 0,
+            height = 0,
+            sizeBytes = 0L,
+            mimeType = "video/youtube",
+            sourceType = VideoSourceType.NETWORK_STREAM,
+            dateAddedMs = 999L,
+          )
+        database.videoDao().upsertVideo(
+          com.example.database.entity.VideoEntity(
+            id = youtubeVideo.id,
+            uri = youtubeVideo.uri,
+            title = youtubeVideo.title,
+            folderName = youtubeVideo.folderName,
+            durationMs = youtubeVideo.durationMs,
+            width = youtubeVideo.width,
+            height = youtubeVideo.height,
+            sizeBytes = youtubeVideo.sizeBytes,
+            mimeType = youtubeVideo.mimeType,
+            sourceType = youtubeVideo.sourceType.name,
+            dateAddedMs = youtubeVideo.dateAddedMs,
+          )
+        )
+
+        val playlistRepo =
+          PlaylistRepositoryImpl(
+            playlistDao = database.playlistDao(),
+            errorHandler = ErrorHandler(),
+            ioDispatcher = Dispatchers.Unconfined,
+          )
+        val settingsRepo = FakeStreamSettingsRepository()
+        val vm =
+          PlayerViewModel(
+            playerManager = playerManager,
+            videoRepository = repository,
+            playlistRepository = playlistRepo,
+            settingsRepository = settingsRepo,
+            externalSubtitleDiscovery =
+              ExternalSubtitleDiscovery(context, database.externalSubtitleDao()),
+            savePlaybackProgressUseCase = SavePlaybackProgressUseCase(repository),
+            toggleFavoriteUseCase = ToggleFavoriteUseCase(repository),
+          )
+        val collectJob = launch(Dispatchers.Unconfined) { vm.uiState.collect() }
+
+        vm.loadAndPlay(youtubeVideo.id, playlistId = null)
+        val loaded = withTimeout(3_000L) { vm.uiState.first { it.youTubePlayback != null } }
+        assertEquals("M7lc1UVf-VE", loaded.youTubePlayback?.videoRef?.videoId)
+        assertEquals(20_000L, loaded.youTubePlayback?.currentPositionMs)
+        assertFalse(loaded.isLoadingSource)
+
+        vm.onYouTubeReady()
+        vm.onYouTubeProgress(positionMs = 42_000L, durationMs = 240_000L, title = "YouTube API Demo")
+        val updated =
+          withTimeout(3_000L) {
+            vm.uiState.first { it.youTubePlayback?.resolvedTitle == "YouTube API Demo" }
+          }
+        assertEquals(42_000L, updated.youTubePlayback?.currentPositionMs)
+        assertEquals(240_000L, updated.youTubePlayback?.durationMs)
+
+        // Restricted embed error 150 automatically switches to Mobile Web fallback
+        vm.onYouTubeEmbedError(150)
+        val fallbackState =
+          withTimeout(3_000L) {
+            vm.uiState.first { it.youTubePlayback?.fallbackToMobileWeb == true }
+          }
+        assertNull(fallbackState.youTubePlayback?.errorMessage)
+
+        vm.onLeavePlayer(preservePlayer = false)
+        val cleared = withTimeout(3_000L) { vm.uiState.first { it.youTubePlayback == null } }
+        assertNull(cleared.youTubePlayback)
+
+        collectJob.cancel()
+      } finally {
+        Dispatchers.resetMain()
+      }
+    }
+
+  private class FakeStreamSettingsRepository : SettingsRepository {
+    private val flow = MutableStateFlow(PlaybackSettings())
+    override val settings: Flow<PlaybackSettings> = flow
+    override suspend fun setThemeMode(mode: ThemeMode) { flow.value = flow.value.copy(themeMode = mode) }
+    override suspend fun setDynamicColor(enabled: Boolean) { flow.value = flow.value.copy(dynamicColor = enabled) }
+    override suspend fun setDefaultPlaybackSpeed(speed: Float) { flow.value = flow.value.copy(defaultPlaybackSpeed = speed) }
+    override suspend fun setResumePlayback(enabled: Boolean) { flow.value = flow.value.copy(resumePlayback = enabled) }
+    override suspend fun setAutoPlayNext(enabled: Boolean) { flow.value = flow.value.copy(autoPlayNext = enabled) }
+    override suspend fun setBackgroundAudioPlayback(enabled: Boolean) { flow.value = flow.value.copy(backgroundAudioPlayback = enabled) }
+    override suspend fun setAutoEnterPipOnHome(enabled: Boolean) { flow.value = flow.value.copy(autoEnterPipOnHome = enabled) }
+    override suspend fun setDefaultAspectMode(mode: AspectResizeMode) { flow.value = flow.value.copy(defaultAspectMode = mode) }
+    override suspend fun setDoubleTapSeekSeconds(seconds: Int) { flow.value = flow.value.copy(doubleTapSeekSeconds = seconds) }
+    override suspend fun setControlsAutoHideSeconds(seconds: Int) { flow.value = flow.value.copy(controlsAutoHideSeconds = seconds) }
+    override suspend fun setLibraryLayoutMode(mode: LibraryLayoutMode) { flow.value = flow.value.copy(libraryLayoutMode = mode) }
+    override suspend fun setDefaultSortOption(option: VideoSortOption) { flow.value = flow.value.copy(defaultSortOption = option) }
+    override suspend fun setGestureControlsEnabled(enabled: Boolean) { flow.value = flow.value.copy(gestureControlsEnabled = enabled) }
+    override suspend fun setGestureSensitivity(sensitivity: GestureSensitivity) { flow.value = flow.value.copy(gestureSensitivity = sensitivity) }
+    override suspend fun setLongPressSpeed(speed: Float) { flow.value = flow.value.copy(longPressSpeed = speed) }
+    override suspend fun setRememberBrightness(enabled: Boolean) { flow.value = flow.value.copy(rememberBrightness = enabled) }
+    override suspend fun setPreferredBrightness(brightness: Float) { flow.value = flow.value.copy(preferredBrightness = brightness) }
+    override suspend fun setSubtitlesEnabled(enabled: Boolean) { flow.value = flow.value.copy(subtitlesEnabled = enabled) }
+    override suspend fun setSubtitleFontSize(fontSize: SubtitleFontSize) { flow.value = flow.value.copy(subtitleFontSize = fontSize) }
+    override suspend fun setSubtitleTextColor(textColor: SubtitleTextColor) { flow.value = flow.value.copy(subtitleTextColor = textColor) }
+    override suspend fun setSubtitleBackgroundStyle(style: SubtitleBackgroundStyle) { flow.value = flow.value.copy(subtitleBackgroundStyle = style) }
+    override suspend fun setPreferredAudioLanguage(languageCode: String?) { flow.value = flow.value.copy(preferredAudioLanguage = languageCode) }
+    override suspend fun setPreferSoftwareDecoder(enabled: Boolean) { flow.value = flow.value.copy(preferSoftwareDecoder = enabled) }
+    override suspend fun resetToDefaults() { flow.value = PlaybackSettings() }
   }
 }

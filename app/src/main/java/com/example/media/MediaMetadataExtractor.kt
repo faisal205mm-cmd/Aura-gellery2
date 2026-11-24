@@ -122,9 +122,12 @@ constructor(
     val validated =
       com.example.player.NetworkStreamUrlValidator.validate(trimmed)
         as? com.example.player.StreamUrlValidationResult.Valid
-    val parsed = Uri.parse(trimmed)
+    val effectiveUrl = validated?.normalizedUrl ?: trimmed
+    val ytRef = com.example.player.YouTubeUrlParser.parse(effectiveUrl)
+    val parsed = Uri.parse(effectiveUrl)
     val fallbackTitle =
       validated?.suggestedTitle
+        ?: ytRef?.let { "YouTube (${it.videoId})" }
         ?: parsed.lastPathSegment?.substringBeforeLast('.')?.takeIf { it.isNotBlank() }
         ?: parsed.host
         ?: "Network Stream"
@@ -132,15 +135,18 @@ constructor(
     val mime =
       validated?.inferredContainerMime
         ?: when {
+          ytRef != null -> "video/youtube"
           trimmed.contains(".m3u8", ignoreCase = true) -> "application/x-mpegURL"
           trimmed.contains(".mpd", ignoreCase = true) -> "application/dash+xml"
           else -> "video/mp4"
         }
     return VideoItem(
-      id = UUID.nameUUIDFromBytes(trimmed.toByteArray()).toString(),
-      uri = trimmed,
+      id = UUID.nameUUIDFromBytes(effectiveUrl.toByteArray()).toString(),
+      uri = effectiveUrl,
       title = finalTitle,
-      folderName = validated?.host ?: parsed.host ?: "Network Stream",
+      folderName =
+        if (ytRef != null) "YouTube"
+        else validated?.host ?: parsed.host ?: "Network Stream",
       durationMs = 0L,
       width = 0,
       height = 0,

@@ -270,14 +270,28 @@ private constructor(
       return AppResult.Error(validationError)
     }
     val trimmed = (validation as com.example.player.StreamUrlValidationResult.Valid).normalizedUrl
+    val ytRef = com.example.player.YouTubeUrlParser.parse(trimmed)
 
     val result =
       withContext(ioDispatcher) {
+        val ytMeta =
+          if (ytRef != null && title.isNullOrBlank()) {
+            com.example.player.YouTubeUrlParser.fetchOEmbedMetadata(ytRef)
+          } else {
+            null
+          }
         syncMutex.withLock {
           safeCall {
             val existing = videoDao.getVideoByUri(trimmed)
+            val resolvedTitle = title?.trim()?.takeIf { it.isNotBlank() } ?: ytMeta?.title
             val item =
-              metadataExtractor.createNetworkStreamItem(trimmed, title).let { fresh ->
+              metadataExtractor.createNetworkStreamItem(trimmed, resolvedTitle).let { base ->
+                val withAuthor =
+                  if (ytMeta?.authorName != null) {
+                    base.copy(folderName = "YouTube • ${ytMeta.authorName}")
+                  } else {
+                    base
+                  }
                 if (existing != null) {
                   val isFav =
                     existing.isFavorite || favoriteDao.getByVideoId(existing.id) != null
@@ -287,15 +301,19 @@ private constructor(
                   val historyAt =
                     playbackHistoryDao.getByVideoId(existing.id)?.playedAtMs
                       ?: existing.lastPlayedAtMs
-                  fresh.copy(
+                  withAuthor.copy(
                     id = existing.id,
+                    title =
+                      resolvedTitle
+                        ?: existing.title.takeUnless { it.startsWith("YouTube (") }
+                        ?: withAuthor.title,
                     dateAddedMs = existing.dateAddedMs,
                     lastPlayedPositionMs = resumePos,
                     lastPlayedAtMs = historyAt,
                     isFavorite = isFav,
                   )
                 } else {
-                  fresh
+                  withAuthor
                 }
               }
             videoDao.upsertVideo(item.toEntity())

@@ -35,6 +35,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ErrorOutline
@@ -42,6 +43,7 @@ import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -67,6 +69,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -94,6 +97,8 @@ import com.example.player.PlaybackErrorClassifier
 import com.example.player.VideoSurfaceMode
 import com.example.ui.HomePlaybackRequest
 import com.example.ui.player.AuraVideoPlayerSurface
+import com.example.ui.player.AuraYouTubePlayerView
+import com.example.ui.player.openExternalYouTubeUrl
 import com.example.ui.theme.CinemaHudScrim
 import com.example.ui.theme.CinemaPlayerBackdrop
 import com.example.utils.Formatters
@@ -116,6 +121,9 @@ fun HomeScreen(
   val activePlayer by playerManager.playerFlow.collectAsStateWithLifecycle()
   val subtitleCues by viewModel.subtitleCues.collectAsStateWithLifecycle()
   val playback = uiState.playback
+  val ytState = uiState.youTubePlayback
+  val isYouTubeMode = ytState != null
+  val context = LocalContext.current
 
   var controlsVisible by remember { mutableStateOf(true) }
 
@@ -240,32 +248,52 @@ fun HomeScreen(
             .heightIn(min = 180.dp, max = maxPlayerHeight)
             .aspectRatio(16f / 9f, matchHeightConstraintsFirst = false)
             .background(CinemaPlayerBackdrop)
-            .clickable(
-              interactionSource = remember { MutableInteractionSource() },
-              indication = null,
-            ) {
-              controlsVisible = !controlsVisible
-            }
+            .then(
+              if (!isYouTubeMode) {
+                Modifier.clickable(
+                  interactionSource = remember { MutableInteractionSource() },
+                  indication = null,
+                ) {
+                  controlsVisible = !controlsVisible
+                }
+              } else {
+                Modifier
+              }
+            )
             .testTag("home_video_container"),
         contentAlignment = Alignment.Center,
       ) {
-        AuraVideoPlayerSurface(
-          player = activePlayer,
-          surfaceMode = playback.surfaceMode,
-          resizeMode = resizeMode,
-          modifier = Modifier.fillMaxSize(),
-          onSurfaceStateChanged = { attached, width, height, mode, reason ->
-            viewModel.reportVideoSurfaceState(
-              attached = attached,
-              width = width,
-              height = height,
-              mode = mode,
-              reason = reason,
-            )
-          },
-        )
+        if (ytState != null) {
+          AuraYouTubePlayerView(
+            videoRef = ytState.videoRef,
+            fallbackToMobileWeb = ytState.fallbackToMobileWeb,
+            reloadToken = ytState.reloadToken,
+            modifier = Modifier.fillMaxSize(),
+            onReady = viewModel::onYouTubeReady,
+            onStateChanged = viewModel::onYouTubeStateChanged,
+            onProgress = viewModel::onYouTubeProgress,
+            onEmbedError = viewModel::onYouTubeEmbedError,
+            onWebError = viewModel::onYouTubeWebError,
+          )
+        } else {
+          AuraVideoPlayerSurface(
+            player = activePlayer,
+            surfaceMode = playback.surfaceMode,
+            resizeMode = resizeMode,
+            modifier = Modifier.fillMaxSize(),
+            onSurfaceStateChanged = { attached, width, height, mode, reason ->
+              viewModel.reportVideoSurfaceState(
+                attached = attached,
+                width = width,
+                height = height,
+                mode = mode,
+                reason = reason,
+              )
+            },
+          )
+        }
 
-        if (playback.subtitlesEnabled) {
+        if (!isYouTubeMode && playback.subtitlesEnabled) {
           val captionStyle = remember(uiState.settings) { toHomeCaptionStyleCompat(uiState.settings) }
           val fontSizeSp = (uiState.settings.subtitleFontSize.sp * 0.85f).coerceAtLeast(12f)
           AndroidView(
@@ -287,15 +315,123 @@ fun HomeScreen(
           )
         }
 
-        if ((playback.isBuffering || uiState.isLoadingSource) && playback.playerError == null) {
+        val isBufferingNow =
+          if (ytState != null) ytState.isBuffering && !ytState.isReady && ytState.errorMessage == null
+          else (playback.isBuffering || uiState.isLoadingSource) && playback.playerError == null
+        if (isBufferingNow) {
           CircularProgressIndicator(
             color = MaterialTheme.colorScheme.primary,
             modifier = Modifier.size(32.dp),
           )
         }
 
+        if (ytState != null && ytState.errorMessage != null) {
+          Surface(
+            modifier = Modifier.padding(12.dp).testTag("home_player_error_card"),
+            shape = MaterialTheme.shapes.medium,
+            color = Color(0xEC151520),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.65f)),
+          ) {
+            Column(
+              modifier = Modifier.padding(14.dp),
+              horizontalAlignment = Alignment.CenterHorizontally,
+              verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              Text(
+                text = "YouTube Playback Notice",
+                style = MaterialTheme.typography.titleSmall,
+                color = Color.White,
+              )
+              Text(
+                text = ytState.errorMessage,
+                style = MaterialTheme.typography.bodySmall,
+                color = Color.White.copy(alpha = 0.85f),
+                textAlign = TextAlign.Center,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+              )
+              Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilledTonalButton(
+                  onClick = viewModel::switchYouTubeToMobileWeb,
+                  modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                  Text(if (ytState.fallbackToMobileWeb) "IFrame" else "Web Mode")
+                }
+                Button(
+                  onClick = viewModel::retryYouTubePlayback,
+                  modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                  Text("Retry")
+                }
+                FilledTonalButton(
+                  onClick = { openExternalYouTubeUrl(context, ytState.videoRef.canonicalWatchUrl) },
+                  modifier = Modifier.heightIn(min = 48.dp),
+                ) {
+                  Text("YouTube")
+                }
+              }
+            }
+          }
+        }
+
+        if (ytState != null) {
+          Row(
+            modifier =
+              Modifier.align(Alignment.TopEnd)
+                .padding(6.dp)
+                .background(Color.Black.copy(alpha = 0.56f), shape = CircleShape)
+                .padding(horizontal = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+          ) {
+            IconButton(
+              onClick = viewModel::switchYouTubeToMobileWeb,
+              modifier = Modifier.minimumInteractiveComponentSize().testTag("home_youtube_web_mode_button"),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.Public,
+                contentDescription = "Toggle Web Mode",
+                tint = if (ytState.fallbackToMobileWeb) MaterialTheme.colorScheme.secondary else Color.White,
+              )
+            }
+            IconButton(
+              onClick = { openExternalYouTubeUrl(context, ytState.videoRef.canonicalWatchUrl) },
+              modifier = Modifier.minimumInteractiveComponentSize().testTag("home_youtube_external_button"),
+            ) {
+              Icon(
+                imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                contentDescription = "Open in YouTube",
+                tint = Color.White,
+              )
+            }
+            IconButton(
+              onClick = {
+                val targetId = activeVideo.id
+                viewModel.closeActiveVideo()
+                onOpenFullscreen(targetId, null)
+              },
+              modifier = Modifier.minimumInteractiveComponentSize().testTag("home_player_fullscreen_button"),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.Fullscreen,
+                contentDescription = stringResource(R.string.action_fullscreen),
+                tint = Color.White,
+              )
+            }
+            IconButton(
+              onClick = viewModel::closeActiveVideo,
+              modifier = Modifier.minimumInteractiveComponentSize().testTag("home_player_close_button"),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.Close,
+                contentDescription = stringResource(R.string.action_close_player),
+                tint = Color.White,
+              )
+            }
+          }
+        }
+
         val playerError = playback.playerError
-        if (playerError != null) {
+        if (!isYouTubeMode && playerError != null) {
           Surface(
             modifier = Modifier.padding(12.dp).testTag("home_player_error_card"),
             shape = MaterialTheme.shapes.medium,
@@ -358,7 +494,7 @@ fun HomeScreen(
 
         // Compact inline player HUD
         androidx.compose.animation.AnimatedVisibility(
-          visible = controlsVisible && playback.playerError == null,
+          visible = !isYouTubeMode && controlsVisible && playback.playerError == null,
           enter = fadeIn(),
           exit = fadeOut(),
           modifier = Modifier.fillMaxSize(),
@@ -528,7 +664,7 @@ fun HomeScreen(
       ) {
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
           Text(
-            text = activeVideo.title,
+            text = ytState?.resolvedTitle ?: activeVideo.title,
             style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
             color = MaterialTheme.colorScheme.onBackground,
             maxLines = 2,
@@ -536,13 +672,18 @@ fun HomeScreen(
             modifier = Modifier.testTag("home_active_video_title"),
           )
 
-          val resBadge = Formatters.formatResolutionBadge(playback.videoWidth, playback.videoHeight)
+          val resBadge =
+            if (isYouTubeMode) null
+            else Formatters.formatResolutionBadge(playback.videoWidth, playback.videoHeight)
           val codecBadge =
-            playback.videoCodecMime?.let {
+            if (isYouTubeMode) null
+            else playback.videoCodecMime?.let {
               PlaybackErrorClassifier.formatCodecLabel(it, playback.videoCodecFourCc)
             }
           val decoderBadge =
-            if (playback.activeDecoderName != null) {
+            if (isYouTubeMode) {
+              if (ytState?.fallbackToMobileWeb == true) "YouTube Web" else "YouTube IFrame"
+            } else if (playback.activeDecoderName != null) {
               if (playback.decoderMode == DecoderMode.SOFTWARE_FALLBACK) "SW Decoder" else "HW Decoder"
             } else null
           val metaLine =
@@ -603,7 +744,7 @@ fun HomeScreen(
             messages = uiState.geminiMessages,
             isStreaming = uiState.isGeminiStreaming,
             errorMessage = uiState.geminiError,
-            currentPositionMs = playback.currentPositionMs,
+            currentPositionMs = ytState?.currentPositionMs ?: playback.currentPositionMs,
             hasVideoContext = true,
             activeProvider = uiState.activeAiProvider,
             activeProviderLabel = uiState.activeAiLabel,

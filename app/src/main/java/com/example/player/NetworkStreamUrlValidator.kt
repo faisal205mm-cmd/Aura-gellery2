@@ -8,6 +8,7 @@ enum class StreamProtocol(
   val media3MimeType: String?,
   val supportsAdaptiveBitrate: Boolean,
 ) {
+  YOUTUBE("YouTube", null, supportsAdaptiveBitrate = true),
   HLS("HLS", MimeTypes.APPLICATION_M3U8, supportsAdaptiveBitrate = true),
   DASH("DASH", MimeTypes.APPLICATION_MPD, supportsAdaptiveBitrate = true),
   HTTPS_PROGRESSIVE("HTTPS", null, supportsAdaptiveBitrate = false),
@@ -95,8 +96,11 @@ object NetworkStreamUrlValidator {
       )
     }
 
+    val ytRef = YouTubeUrlParser.parse(trimmed)
+
     val protocol =
       when {
+        ytRef != null -> StreamProtocol.YOUTUBE
         pathLower.endsWith(".m3u8") ||
           fullLower.contains(".m3u8?") ||
           fullLower.contains(".m3u8#") ||
@@ -117,6 +121,7 @@ object NetworkStreamUrlValidator {
 
     val containerMime =
       when {
+        protocol == StreamProtocol.YOUTUBE -> "video/youtube"
         protocol == StreamProtocol.HLS -> MimeTypes.APPLICATION_M3U8
         protocol == StreamProtocol.DASH -> MimeTypes.APPLICATION_MPD
         pathLower.endsWith(".mkv") -> "video/x-matroska"
@@ -136,6 +141,7 @@ object NetworkStreamUrlValidator {
     val rawSegment = uri.path?.substringAfterLast('/')?.substringBeforeLast('.')?.takeIf { it.isNotBlank() }
     val suggestedTitle =
       when {
+        ytRef != null -> "YouTube (${ytRef.videoId})"
         rawSegment != null &&
           !rawSegment.equals("master", true) &&
           !rawSegment.equals("playlist", true) &&
@@ -164,6 +170,7 @@ object NetworkStreamUrlValidator {
   fun detectProtocolBadge(url: String, mimeType: String? = null): String {
     val lower = url.lowercase()
     return when {
+      mimeType == "video/youtube" || YouTubeUrlParser.isYouTubeUrl(url) -> "YouTube"
       mimeType == MimeTypes.APPLICATION_M3U8 ||
         mimeType.equals("application/x-mpegURL", ignoreCase = true) ||
         lower.contains(".m3u8") -> "HLS"

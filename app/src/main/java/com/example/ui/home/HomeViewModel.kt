@@ -37,6 +37,8 @@ import com.example.player.PlayerPlaybackState
 import com.example.player.SubtitleImportResult
 import com.example.player.TimedTextCue
 import com.example.player.VideoSurfaceMode
+import com.example.player.YouTubePlaybackState
+import com.example.player.YouTubeUrlParser
 import com.example.ui.HomePlaybackRequest
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
@@ -96,6 +98,7 @@ data class HomeUiState(
   val activeAiProvider: AiProvider = AiProvider.GEMINI,
   val activeAiLabel: String = "Gemini (Built-in AI)",
   val configuredAiProviders: List<AiProvider> = listOf(AiProvider.GEMINI),
+  val youTubePlayback: YouTubePlaybackState? = null,
 )
 
 @HiltViewModel
@@ -119,6 +122,7 @@ constructor(
   private val isLoadingSource = MutableStateFlow(false)
   private val subtitleFeedbackMessage = MutableStateFlow<String?>(null)
   private val chatState = MutableStateFlow(HomeChatState())
+  private val youTubePlayback = MutableStateFlow<YouTubePlaybackState?>(null)
 
   private var pollingJob: Job? = null
   private var geminiJob: Job? = null
@@ -164,13 +168,15 @@ constructor(
     }
 
   val uiState: StateFlow<HomeUiState> =
-    combine(coreMediaFlow, auxFlow) { core, aux ->
+    combine(coreMediaFlow, auxFlow, youTubePlayback) { core, aux, yt ->
       val currentPlaybackVideo = core.playback.currentVideo
       val resolvedActiveVideo =
-        if (aux.hasSession && currentPlaybackVideo != null) {
-          core.allVideos.firstOrNull { it.id == currentPlaybackVideo.id } ?: currentPlaybackVideo
-        } else {
-          null
+        when {
+          !aux.hasSession -> null
+          yt != null -> core.allVideos.firstOrNull { it.id == yt.videoItem.id } ?: yt.videoItem
+          currentPlaybackVideo != null ->
+            core.allVideos.firstOrNull { it.id == currentPlaybackVideo.id } ?: currentPlaybackVideo
+          else -> null
         }
       HomeUiState(
         isSyncingMediaStore = core.isSyncing,
@@ -188,6 +194,7 @@ constructor(
         activeAiProvider = aux.aiConfig.activeProvider,
         activeAiLabel = aux.aiConfig.activeModeBadge(),
         configuredAiProviders = aux.aiConfig.configuredProviders(),
+        youTubePlayback = yt,
       )
     }
       .stateIn(
@@ -210,7 +217,9 @@ constructor(
 
   fun onHomeForegrounded() {
     mediaLibrarySyncManager.refreshPermissionState()
-    if (playerManager.currentPlayer != null && playerManager.state.value.currentVideo != null) {
+    if (youTubePlayback.value != null) {
+      hasHomeSession.value = true
+    } else if (playerManager.currentPlayer != null && playerManager.state.value.currentVideo != null) {
       playerManager.setUiActive(true)
       hasHomeSession.value = true
       startPolling()
@@ -288,6 +297,57 @@ constructor(
 
         if (finalQueue.isNotEmpty()) {
           val startVideo = finalQueue[startIndex]
+          val parsedYouTube = YouTubeUrlParser.parse(startVideo.uri)
+          if (parsedYouTube != null) {
+            pollingJob?.cancel()
+            withContext(Dispatchers.Main.immediate) {
+              playerManager.setUiActive(false)
+              playerManager.releasePlayer()
+            }
+            val resumeSec =
+              when {
+                parsedYouTube.startSeconds > 0L -> parsedYouTube.startSeconds
+                currentSettings.resumePlayback && startVideo.lastPlayedPositionMs > 1_000L ->
+                  startVideo.lastPlayedPositionMs / 1_000L
+                else -> 0L
+              }
+            val effectiveRef = YouTubeUrlParser.withStartSeconds(parsedYouTube, resumeSec)
+            val initialPositionMs = resumeSec * 1_000L
+            youTubePlayback.value =
+              YouTubePlaybackState(
+                videoItem = startVideo,
+                videoRef = effectiveRef,
+                isPlaying = true,
+                isBuffering = true,
+                isReady = false,
+                currentPositionMs = initialPositionMs,
+                durationMs = startVideo.durationMs,
+              )
+            savePlaybackProgressUseCase(startVideo.id, initialPositionMs, startVideo.durationMs)
+            launch {
+              val ytMeta = YouTubeUrlParser.fetchOEmbedMetadata(effectiveRef) ?: return@launch
+              val shouldUpdateTitle = startVideo.title.startsWith("YouTube (")
+              if (shouldUpdateTitle) {
+                videoRepository.renameVideo(startVideo.id, ytMeta.title)
+              }
+              youTubePlayback.update { current ->
+                if (current?.videoItem?.id != startVideo.id) return@update current
+                val updatedItem =
+                  current.videoItem.copy(
+                    title = if (shouldUpdateTitle) ytMeta.title else current.videoItem.title,
+                    folderName =
+                      ytMeta.authorName?.let { "YouTube • $it" } ?: current.videoItem.folderName,
+                  )
+                current.copy(
+                  videoItem = updatedItem,
+                  resolvedTitle = current.resolvedTitle ?: ytMeta.title,
+                )
+              }
+            }
+            return@launch
+          }
+
+          youTubePlayback.value = null
           val resolvedStreamOverrides =
             if (startVideo.sourceType == VideoSourceType.NETWORK_STREAM) {
               mapOf(startVideo.id to NetworkStreamResolver.resolve(startVideo.uri))
@@ -365,6 +425,7 @@ constructor(
     videoAiAssistant.resetSession()
     activeGeminiVideoId = null
     hasHomeSession.value = false
+    youTubePlayback.value = null
     chatState.value = HomeChatState()
     playerManager.setUiActive(false)
     playerManager.releasePlayer()
@@ -464,13 +525,18 @@ constructor(
               .joinToString(" | ")
               .takeIf { it.isNotBlank() }
 
+          val activeYt = youTubePlayback.value
+          val effectivePositionMs = activeYt?.currentPositionMs ?: playbackSnapshot.currentPositionMs
           val effectiveDurationMs =
-            playbackSnapshot.durationMs.takeIf { it > 0L } ?: currentVideo?.durationMs ?: 0L
+            activeYt?.durationMs?.takeIf { it > 0L }
+              ?: playbackSnapshot.durationMs.takeIf { it > 0L }
+              ?: currentVideo?.durationMs
+              ?: 0L
           val isDetailedSummary = AiPromptBuilder.isSummaryOrDetailQuery(cleanQuestion)
           val visualSample =
             videoFrameSampler.captureVisualSample(
               video = currentVideo,
-              positionMs = playbackSnapshot.currentPositionMs,
+              positionMs = effectivePositionMs,
               durationMs = effectiveDurationMs,
               maxFrames = if (isDetailedSummary) 6 else 4,
               includeStoryboard = true,
@@ -614,6 +680,23 @@ constructor(
   }
 
   private fun persistCurrentProgress(onlyIfMoved: Boolean) {
+    val activeYt = youTubePlayback.value
+    if (activeYt != null) {
+      val videoId = activeYt.videoItem.id
+      val posMs = activeYt.currentPositionMs
+      val durMs = activeYt.durationMs
+      if (
+        onlyIfMoved &&
+          videoId == lastPersistedVideoId &&
+          abs(posMs - lastPersistedPositionMs) < 500L
+      ) {
+        return
+      }
+      lastPersistedVideoId = videoId
+      lastPersistedPositionMs = posMs
+      viewModelScope.launch { savePlaybackProgressUseCase(videoId, posMs, durMs) }
+      return
+    }
     val snapshot = playerManager.currentProgressSnapshot() ?: return
     if (
       onlyIfMoved &&
@@ -673,8 +756,146 @@ constructor(
   ) = playerManager.updateVideoSurfaceState(attached, width, height, mode, reason)
 
   fun toggleCurrentFavorite() {
+    val activeYt = youTubePlayback.value
+    if (activeYt != null) {
+      val nextFav = !activeYt.videoItem.isFavorite
+      youTubePlayback.update { current ->
+        current?.copy(videoItem = current.videoItem.copy(isFavorite = nextFav))
+      }
+      viewModelScope.launch { toggleFavoriteUseCase(activeYt.videoItem.id, nextFav) }
+      return
+    }
     val video = uiState.value.activeVideo ?: playerManager.state.value.currentVideo ?: return
     viewModelScope.launch { toggleFavoriteUseCase(video.id, !video.isFavorite) }
+  }
+
+  fun onYouTubeReady() {
+    youTubePlayback.update { current ->
+      current?.copy(
+        isReady = true,
+        isBuffering = false,
+        errorCode = null,
+        errorMessage = null,
+      )
+    }
+  }
+
+  fun onYouTubeStateChanged(isPlaying: Boolean, isBuffering: Boolean) {
+    youTubePlayback.update { current ->
+      current?.copy(
+        isPlaying = isPlaying,
+        isBuffering = isBuffering,
+        isReady = true,
+      )
+    }
+  }
+
+  fun onYouTubeProgress(positionMs: Long, durationMs: Long, title: String?) {
+    val cleanTitle = title?.trim()?.takeIf { it.isNotBlank() }
+    val currentBefore = youTubePlayback.value ?: return
+    val shouldRenameRepo = cleanTitle != null && currentBefore.videoItem.title.startsWith("YouTube (")
+
+    youTubePlayback.update { current ->
+      if (current == null) return@update null
+      val updatedTitle =
+        if (cleanTitle != null && current.videoItem.title.startsWith("YouTube (")) cleanTitle
+        else current.videoItem.title
+      current.copy(
+        currentPositionMs = positionMs.coerceAtLeast(0L),
+        durationMs = if (durationMs > 0L) durationMs else current.durationMs,
+        resolvedTitle = current.resolvedTitle ?: cleanTitle,
+        videoItem =
+          if (updatedTitle != current.videoItem.title || (durationMs > 0L && current.videoItem.durationMs <= 0L)) {
+            current.videoItem.copy(
+              title = updatedTitle,
+              durationMs = if (durationMs > 0L) durationMs else current.videoItem.durationMs,
+            )
+          } else {
+            current.videoItem
+          },
+      )
+    }
+
+    if (shouldRenameRepo && cleanTitle != null) {
+      viewModelScope.launch { videoRepository.renameVideo(currentBefore.videoItem.id, cleanTitle) }
+    }
+
+    val now = System.currentTimeMillis()
+    if (now - lastPersistedAtMs >= 2_500L) {
+      persistCurrentProgress(onlyIfMoved = true)
+      lastPersistedAtMs = now
+    }
+  }
+
+  fun onYouTubeEmbedError(errorCode: Int) {
+    val current = youTubePlayback.value ?: return
+    val autoFallbackCodes = setOf(5, 101, 150, 152, 153, -1)
+    if (!current.fallbackToMobileWeb && errorCode in autoFallbackCodes) {
+      youTubePlayback.update { state ->
+        state?.copy(
+          fallbackToMobileWeb = true,
+          isBuffering = true,
+          isReady = false,
+          errorCode = null,
+          errorMessage = null,
+          reloadToken = state.reloadToken + 1,
+        )
+      }
+      return
+    }
+    val reason =
+      when (errorCode) {
+        2 -> "Invalid YouTube video ID. Check the link and try again."
+        100 -> "This YouTube video was removed or marked private."
+        101,
+        150,
+        152,
+        153 -> "This video restricts embedded playback. Try Web Mode or open it in YouTube."
+        else -> "YouTube playback could not start (error $errorCode)."
+      }
+    youTubePlayback.update { state ->
+      state?.copy(
+        isPlaying = false,
+        isBuffering = false,
+        errorCode = errorCode,
+        errorMessage = reason,
+      )
+    }
+  }
+
+  fun onYouTubeWebError(message: String) {
+    youTubePlayback.update { state ->
+      state?.copy(
+        isPlaying = false,
+        isBuffering = false,
+        errorMessage = message,
+      )
+    }
+  }
+
+  fun retryYouTubePlayback() {
+    youTubePlayback.update { state ->
+      state?.copy(
+        isBuffering = true,
+        isReady = false,
+        errorCode = null,
+        errorMessage = null,
+        reloadToken = state.reloadToken + 1,
+      )
+    }
+  }
+
+  fun switchYouTubeToMobileWeb() {
+    youTubePlayback.update { state ->
+      state?.copy(
+        fallbackToMobileWeb = !state.fallbackToMobileWeb,
+        isBuffering = true,
+        isReady = false,
+        errorCode = null,
+        errorMessage = null,
+        reloadToken = state.reloadToken + 1,
+      )
+    }
   }
 
   fun selectAudioTrack(option: AudioTrackOption) = playerManager.selectAudioTrack(option)

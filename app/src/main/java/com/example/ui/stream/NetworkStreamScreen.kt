@@ -158,7 +158,7 @@ fun NetworkStreamScreen(
                 value = uiState.urlInput,
                 onValueChange = viewModel::onUrlChanged,
                 label = { Text("Stream URL") },
-                placeholder = { Text("https://example.com/playlist.m3u8") },
+                placeholder = { Text("https://youtube.com/watch?v=... or stream.m3u8") },
                 leadingIcon = { Icon(Icons.Rounded.Link, contentDescription = null) },
                 trailingIcon = {
                   if (uiState.urlInput.isNotEmpty()) {
@@ -177,7 +177,7 @@ fun NetworkStreamScreen(
                       modifier = Modifier.testTag("network_url_error"),
                     )
                   } else {
-                    Text("Supports MP4, MKV, AVI, FLV, HLS (.m3u8), DASH (.mpd) & direct video URLs")
+                    Text("Supports YouTube, MP4, MKV, AVI, FLV, HLS (.m3u8) & DASH (.mpd) URLs")
                   }
                 },
                 singleLine = true,
@@ -309,7 +309,16 @@ fun NetworkStreamScreen(
                     modifier = Modifier.size(20.dp),
                   )
                   Spacer(modifier = Modifier.width(8.dp))
-                  Text(if (uiState.useSoftwareDecoder) "Play Stream (SW Decoder)" else "Play Stream")
+                  val isYtUrl =
+                    (uiState.validation as? StreamUrlValidationResult.Valid)?.protocol ==
+                      com.example.player.StreamProtocol.YOUTUBE
+                  Text(
+                    when {
+                      isYtUrl -> "Play YouTube Video"
+                      uiState.useSoftwareDecoder -> "Play Stream (SW Decoder)"
+                      else -> "Play Stream"
+                    }
+                  )
                 }
               }
             }
@@ -335,6 +344,7 @@ fun NetworkStreamScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
               ) {
+                ProtocolCapabilityBadge("YouTube Videos")
                 ProtocolCapabilityBadge("FFmpeg SW Decoder")
                 ProtocolCapabilityBadge("HTTPS / TLS")
                 ProtocolCapabilityBadge("HTTP")

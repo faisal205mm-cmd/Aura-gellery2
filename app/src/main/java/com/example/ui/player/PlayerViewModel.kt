@@ -26,6 +26,8 @@ import com.example.player.PlayerPlaybackState
 import com.example.player.SubtitleImportResult
 import com.example.player.TimedTextCue
 import com.example.player.VideoSurfaceMode
+import com.example.player.YouTubePlaybackState
+import com.example.player.YouTubeUrlParser
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlinx.coroutines.Job
@@ -36,6 +38,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -44,6 +47,7 @@ data class PlayerUiState(
   val settings: PlaybackSettings = PlaybackSettings(),
   val isLoadingSource: Boolean = true,
   val subtitleFeedbackMessage: String? = null,
+  val youTubePlayback: YouTubePlaybackState? = null,
 )
 
 @HiltViewModel
@@ -61,6 +65,7 @@ constructor(
 
   private val isLoadingSource = MutableStateFlow(true)
   private val subtitleFeedbackMessage = MutableStateFlow<String?>(null)
+  private val youTubePlayback = MutableStateFlow<YouTubePlaybackState?>(null)
   private var loadedKey: String? = null
   private var pollingJob: Job? = null
   private var lastPersistedAtMs: Long = 0L
@@ -75,12 +80,14 @@ constructor(
         settingsRepository.settings,
         isLoadingSource,
         subtitleFeedbackMessage,
-      ) { playback, settings, loading, subFeedback ->
+        youTubePlayback,
+      ) { playback, settings, loading, subFeedback, ytPlayback ->
         PlayerUiState(
           playback = playback,
           settings = settings,
           isLoadingSource = loading,
           subtitleFeedbackMessage = subFeedback,
+          youTubePlayback = ytPlayback,
         )
       }
       .stateIn(
@@ -110,6 +117,11 @@ constructor(
     val requestKey = "$videoId:${playlistId ?: -1L}:$forceSoftwareDecoder"
     val activePlayer = playerManager.currentPlayer
     val activeState = playerManager.state.value
+    val activeYouTube = youTubePlayback.value
+    if (activeYouTube != null && activeYouTube.videoItem.id == videoId && loadedKey == requestKey) {
+      isLoadingSource.value = false
+      return
+    }
     if (
       activePlayer != null &&
         activePlayer.mediaItemCount > 0 &&
@@ -117,6 +129,7 @@ constructor(
         (!forceSoftwareDecoder || playerManager.isPreferringSoftwareDecoder()) &&
         (loadedKey == requestKey || playlistId == null)
     ) {
+      youTubePlayback.value = null
       loadedKey = requestKey
       isLoadingSource.value = false
       startPolling()
@@ -148,6 +161,57 @@ constructor(
 
       if (finalQueue.isNotEmpty()) {
         val startVideo = finalQueue[startIndex]
+        val parsedYouTube = YouTubeUrlParser.parse(startVideo.uri)
+        if (parsedYouTube != null) {
+          pollingJob?.cancel()
+          playerManager.releasePlayer()
+
+          val resumeSec =
+            when {
+              parsedYouTube.startSeconds > 0L -> parsedYouTube.startSeconds
+              currentSettings.resumePlayback && startVideo.lastPlayedPositionMs > 1_000L ->
+                startVideo.lastPlayedPositionMs / 1_000L
+              else -> 0L
+            }
+          val effectiveRef = YouTubeUrlParser.withStartSeconds(parsedYouTube, resumeSec)
+          val initialPositionMs = resumeSec * 1_000L
+          youTubePlayback.value =
+            YouTubePlaybackState(
+              videoItem = startVideo,
+              videoRef = effectiveRef,
+              isPlaying = true,
+              isBuffering = true,
+              isReady = false,
+              currentPositionMs = initialPositionMs,
+              durationMs = startVideo.durationMs,
+            )
+          isLoadingSource.value = false
+          savePlaybackProgressUseCase(startVideo.id, initialPositionMs, startVideo.durationMs)
+
+          launch {
+            val ytMeta = YouTubeUrlParser.fetchOEmbedMetadata(effectiveRef) ?: return@launch
+            val shouldUpdateTitle = startVideo.title.startsWith("YouTube (")
+            if (shouldUpdateTitle) {
+              videoRepository.renameVideo(startVideo.id, ytMeta.title)
+            }
+            youTubePlayback.update { current ->
+              if (current?.videoItem?.id != startVideo.id) return@update current
+              val updatedItem =
+                current.videoItem.copy(
+                  title = if (shouldUpdateTitle) ytMeta.title else current.videoItem.title,
+                  folderName =
+                    ytMeta.authorName?.let { "YouTube • $it" } ?: current.videoItem.folderName,
+                )
+              current.copy(
+                videoItem = updatedItem,
+                resolvedTitle = current.resolvedTitle ?: ytMeta.title,
+              )
+            }
+          }
+          return@launch
+        }
+
+        youTubePlayback.value = null
         val resolvedStreamOverrides =
           if (startVideo.sourceType == VideoSourceType.NETWORK_STREAM) {
             mapOf(startVideo.id to NetworkStreamResolver.resolve(startVideo.uri))
@@ -230,6 +294,23 @@ constructor(
   }
 
   fun persistCurrentProgress(onlyIfMoved: Boolean = false) {
+    val activeYt = youTubePlayback.value
+    if (activeYt != null) {
+      val videoId = activeYt.videoItem.id
+      val posMs = activeYt.currentPositionMs
+      val durMs = activeYt.durationMs
+      if (
+        onlyIfMoved &&
+          videoId == lastPersistedVideoId &&
+          kotlin.math.abs(posMs - lastPersistedPositionMs) < 500L
+      ) {
+        return
+      }
+      lastPersistedVideoId = videoId
+      lastPersistedPositionMs = posMs
+      viewModelScope.launch { savePlaybackProgressUseCase(videoId, posMs, durMs) }
+      return
+    }
     val snapshot = playerManager.currentProgressSnapshot() ?: return
     if (
       onlyIfMoved &&
@@ -254,7 +335,7 @@ constructor(
   }
 
   fun onAppForegrounded() {
-    if (loadedKey != null) {
+    if (loadedKey != null && youTubePlayback.value == null) {
       startPolling()
     }
   }
@@ -262,6 +343,14 @@ constructor(
   fun onLeavePlayer(preservePlayer: Boolean = false) {
     pollingJob?.cancel()
     persistCurrentProgress()
+    if (youTubePlayback.value != null) {
+      if (!preservePlayer) {
+        youTubePlayback.value = null
+        loadedKey = null
+      }
+      playerManager.setUiActive(false)
+      return
+    }
     if (preservePlayer) {
       playerManager.setUiActive(false)
       loadedKey = null
@@ -442,8 +531,146 @@ constructor(
   ) = playerManager.updateVideoSurfaceState(attached, width, height, mode, reason)
 
   fun toggleCurrentFavorite() {
+    val activeYt = youTubePlayback.value
+    if (activeYt != null) {
+      val nextFav = !activeYt.videoItem.isFavorite
+      youTubePlayback.update { current ->
+        current?.copy(videoItem = current.videoItem.copy(isFavorite = nextFav))
+      }
+      viewModelScope.launch { toggleFavoriteUseCase(activeYt.videoItem.id, nextFav) }
+      return
+    }
     val video = playerManager.state.value.currentVideo ?: return
     viewModelScope.launch { toggleFavoriteUseCase(video.id, !video.isFavorite) }
+  }
+
+  fun onYouTubeReady() {
+    youTubePlayback.update { current ->
+      current?.copy(
+        isReady = true,
+        isBuffering = false,
+        errorCode = null,
+        errorMessage = null,
+      )
+    }
+  }
+
+  fun onYouTubeStateChanged(isPlaying: Boolean, isBuffering: Boolean) {
+    youTubePlayback.update { current ->
+      current?.copy(
+        isPlaying = isPlaying,
+        isBuffering = isBuffering,
+        isReady = true,
+      )
+    }
+  }
+
+  fun onYouTubeProgress(positionMs: Long, durationMs: Long, title: String?) {
+    val cleanTitle = title?.trim()?.takeIf { it.isNotBlank() }
+    val currentBefore = youTubePlayback.value ?: return
+    val shouldRenameRepo = cleanTitle != null && currentBefore.videoItem.title.startsWith("YouTube (")
+
+    youTubePlayback.update { current ->
+      if (current == null) return@update null
+      val updatedTitle =
+        if (cleanTitle != null && current.videoItem.title.startsWith("YouTube (")) cleanTitle
+        else current.videoItem.title
+      current.copy(
+        currentPositionMs = positionMs.coerceAtLeast(0L),
+        durationMs = if (durationMs > 0L) durationMs else current.durationMs,
+        resolvedTitle = current.resolvedTitle ?: cleanTitle,
+        videoItem =
+          if (updatedTitle != current.videoItem.title || (durationMs > 0L && current.videoItem.durationMs <= 0L)) {
+            current.videoItem.copy(
+              title = updatedTitle,
+              durationMs = if (durationMs > 0L) durationMs else current.videoItem.durationMs,
+            )
+          } else {
+            current.videoItem
+          },
+      )
+    }
+
+    if (shouldRenameRepo && cleanTitle != null) {
+      viewModelScope.launch { videoRepository.renameVideo(currentBefore.videoItem.id, cleanTitle) }
+    }
+
+    val now = System.currentTimeMillis()
+    if (now - lastPersistedAtMs >= 2_500L) {
+      persistCurrentProgress(onlyIfMoved = true)
+      lastPersistedAtMs = now
+    }
+  }
+
+  fun onYouTubeEmbedError(errorCode: Int) {
+    val current = youTubePlayback.value ?: return
+    val autoFallbackCodes = setOf(5, 101, 150, 152, 153, -1)
+    if (!current.fallbackToMobileWeb && errorCode in autoFallbackCodes) {
+      youTubePlayback.update { state ->
+        state?.copy(
+          fallbackToMobileWeb = true,
+          isBuffering = true,
+          isReady = false,
+          errorCode = null,
+          errorMessage = null,
+          reloadToken = state.reloadToken + 1,
+        )
+      }
+      return
+    }
+    val reason =
+      when (errorCode) {
+        2 -> "Invalid YouTube video ID. Check the link and try again."
+        100 -> "This YouTube video was removed or marked private."
+        101,
+        150,
+        152,
+        153 -> "This video restricts embedded playback. Try Web Mode or open it in YouTube."
+        else -> "YouTube playback could not start (error $errorCode)."
+      }
+    youTubePlayback.update { state ->
+      state?.copy(
+        isPlaying = false,
+        isBuffering = false,
+        errorCode = errorCode,
+        errorMessage = reason,
+      )
+    }
+  }
+
+  fun onYouTubeWebError(message: String) {
+    youTubePlayback.update { state ->
+      state?.copy(
+        isPlaying = false,
+        isBuffering = false,
+        errorMessage = message,
+      )
+    }
+  }
+
+  fun retryYouTubePlayback() {
+    youTubePlayback.update { state ->
+      state?.copy(
+        isBuffering = true,
+        isReady = false,
+        errorCode = null,
+        errorMessage = null,
+        reloadToken = state.reloadToken + 1,
+      )
+    }
+  }
+
+  fun switchYouTubeToMobileWeb() {
+    youTubePlayback.update { state ->
+      state?.copy(
+        fallbackToMobileWeb = !state.fallbackToMobileWeb,
+        isBuffering = true,
+        isReady = false,
+        errorCode = null,
+        errorMessage = null,
+        reloadToken = state.reloadToken + 1,
+      )
+    }
   }
 
   override fun onCleared() {
