@@ -22,6 +22,7 @@ import kotlinx.coroutines.launch
 data class NetworkStreamUiState(
   val urlInput: String = "",
   val titleInput: String = "",
+  val useSoftwareDecoder: Boolean = true,
   val validation: StreamUrlValidationResult? = null,
   val inlineError: String? = null,
   val isSubmitting: Boolean = false,
@@ -38,6 +39,7 @@ constructor(
   private data class DraftState(
     val urlInput: String = "",
     val titleInput: String = "",
+    val useSoftwareDecoder: Boolean = true,
     val inlineError: String? = null,
     val isSubmitting: Boolean = false,
   )
@@ -63,6 +65,7 @@ constructor(
       NetworkStreamUiState(
         urlInput = form.urlInput,
         titleInput = form.titleInput,
+        useSoftwareDecoder = form.useSoftwareDecoder,
         validation = liveValidation,
         inlineError = form.inlineError,
         isSubmitting = form.isSubmitting,
@@ -82,6 +85,10 @@ constructor(
     draft.update { it.copy(titleInput = value) }
   }
 
+  fun onUseSoftwareDecoderChanged(enabled: Boolean) {
+    draft.update { it.copy(useSoftwareDecoder = enabled) }
+  }
+
   fun clearUrl() {
     draft.update { it.copy(urlInput = "", inlineError = null) }
   }
@@ -99,7 +106,7 @@ constructor(
           val customTitle = snapshot.titleInput.trim().takeIf { it.isNotEmpty() }
           when (val result = videoRepository.addNetworkStream(validation.normalizedUrl, customTitle)) {
             is AppResult.Success -> {
-              draft.value = DraftState()
+              draft.value = DraftState(useSoftwareDecoder = snapshot.useSoftwareDecoder)
               onStreamReady(result.data.id)
             }
             is AppResult.Error -> {

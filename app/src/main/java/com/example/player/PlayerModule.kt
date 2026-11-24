@@ -33,9 +33,9 @@ interface ExoPlayerFactory {
 @InstallIn(SingletonComponent::class)
 object PlayerModule {
 
-  private const val STREAM_USER_AGENT = "AuraGallery/1.0 (Android; Media3)"
-  private const val CONNECT_TIMEOUT_MS = 12_000
-  private const val READ_TIMEOUT_MS = 15_000
+  private const val STREAM_USER_AGENT = NetworkStreamResolver.BROWSER_USER_AGENT
+  private const val CONNECT_TIMEOUT_MS = 15_000
+  private const val READ_TIMEOUT_MS = 20_000
   private const val VIDEO_JOINING_TIME_MS = 2_500L
   private const val EVENT_LOGGER_TAG = "AuraExoPlayer"
 

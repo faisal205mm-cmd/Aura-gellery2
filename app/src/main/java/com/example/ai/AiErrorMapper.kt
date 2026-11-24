@@ -10,8 +10,18 @@ import javax.net.ssl.SSLException
 
 object AiErrorMapper {
 
-  fun mapHttpError(provider: AiProvider, code: Int, apiDetail: String? = null): String {
+  fun mapHttpError(
+    provider: AiProvider,
+    code: Int,
+    apiDetail: String? = null,
+    errorCode: String? = null,
+    errorType: String? = null,
+  ): String {
     val cleanDetail = apiDetail?.trim()?.takeIf { it.isNotEmpty() }
+    val normalizedCode = errorCode?.trim()?.lowercase().orEmpty()
+    val normalizedType = errorType?.trim()?.lowercase().orEmpty()
+    val normalizedDetail = cleanDetail?.lowercase().orEmpty()
+
     return when (code) {
       400 ->
         if (cleanDetail != null) "${provider.displayName} rejected the request (HTTP 400): $cleanDetail"
@@ -31,9 +41,29 @@ object AiErrorMapper {
       422 ->
         if (cleanDetail != null) "${provider.displayName} validation error (HTTP 422): $cleanDetail"
         else "${provider.displayName} could not process the request parameters (HTTP 422)."
-      429 ->
-        if (cleanDetail != null) "${provider.displayName} rate limit or quota exceeded (HTTP 429): $cleanDetail"
-        else "${provider.displayName} rate limit or quota exceeded (HTTP 429). Wait a moment or check quota."
+      429 -> {
+        val isBillingQuota =
+          normalizedCode == "insufficient_quota" ||
+            normalizedType == "insufficient_quota" ||
+            normalizedCode == "billing_hard_limit_reached" ||
+            normalizedDetail.contains("exceeded your current quota") ||
+            normalizedDetail.contains("insufficient_quota") ||
+            normalizedDetail.contains("check your plan and billing")
+        when {
+          isBillingQuota && provider == AiProvider.OPENAI -> {
+            val suffix = cleanDetail?.let { " ($it)" }.orEmpty()
+            "ChatGPT OpenAI API credits are exhausted (insufficient_quota)$suffix. Note: a ChatGPT Plus subscription does not include Platform API credits — add billing credits at platform.openai.com or tap 'Use Gemini' below."
+          }
+          isBillingQuota -> {
+            val suffix = cleanDetail?.let { " ($it)" }.orEmpty()
+            "${provider.displayName} API quota/billing credits exhausted (HTTP 429)$suffix. Check billing or tap 'Use Gemini' below."
+          }
+          cleanDetail != null ->
+            "${provider.displayName} temporary rate limit (HTTP 429): $cleanDetail. Wait a few seconds and tap Retry, or switch to Gemini."
+          else ->
+            "${provider.displayName} temporary rate limit reached (HTTP 429). Wait a few seconds and tap Retry, or switch to Gemini."
+        }
+      }
       in 500..599 ->
         if (cleanDetail != null) "${provider.displayName} server error (HTTP $code): $cleanDetail"
         else "${provider.displayName} server is temporarily unavailable (HTTP $code). Please retry shortly."

@@ -375,8 +375,14 @@ fun AuraAppScaffold(
           composable<AuraRoute.NetworkStream> {
             NetworkStreamScreen(
               onNavigateBack = { navController.popBackStack() },
-              onPlayStream = { videoId ->
-                navController.navigate(AuraRoute.Player(videoId = videoId, playlistId = null))
+              onPlayStream = { videoId, useSoftwareDecoder ->
+                navController.navigate(
+                  AuraRoute.Player(
+                    videoId = videoId,
+                    playlistId = null,
+                    forceSoftwareDecoder = useSoftwareDecoder,
+                  )
+                )
               },
             )
           }
@@ -401,6 +407,7 @@ fun AuraAppScaffold(
               playlistId = route.playlistId,
               playerManager = playerManager,
               preservePlayerOnBack = route.preservePlayerOnBack,
+              forceSoftwareDecoder = route.forceSoftwareDecoder,
               isInPipMode = isInPipMode,
               onUpdatePipParams = onUpdatePipParams,
               onRequestEnterPip = onRequestEnterPip,

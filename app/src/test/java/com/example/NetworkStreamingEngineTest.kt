@@ -22,15 +22,23 @@ import com.example.media.MediaMetadataExtractor
 import com.example.media.MediaStoreVideoDataSource
 import com.example.player.AuraMediaCodecSelector
 import com.example.player.AuraPlayerManager
+import com.example.player.DecoderMode
+import com.example.player.NetworkStreamResolver
 import com.example.player.NetworkStreamUrlValidator
 import com.example.player.PlaybackErrorClassifier
 import com.example.player.PlayerModule
+import com.example.player.ResolvedNetworkStream
 import com.example.player.StreamProtocol
 import com.example.player.StreamUrlValidationResult
 import com.example.player.TrackInspector
 import com.example.ui.stream.NetworkStreamViewModel
 import com.example.utils.AppResult
 import com.example.utils.ErrorHandler
+import java.io.BufferedReader
+import java.io.InputStreamReader
+import java.net.InetAddress
+import java.net.ServerSocket
+import kotlin.concurrent.thread
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.collect
@@ -321,10 +329,151 @@ class NetworkStreamingEngineTest {
         assertEquals(3, recent.size)
         assertEquals(addedDash.id, recent.first().id)
         assertEquals(addedHls.id, recent[2].id)
+        assertTrue(readyState.useSoftwareDecoder)
+
+        viewModel.onUseSoftwareDecoderChanged(false)
+        val swOffState = withTimeout(3_000L) { viewModel.uiState.first { !it.useSoftwareDecoder } }
+        assertFalse(swOffState.useSoftwareDecoder)
 
         collectJob.cancel()
       } finally {
         Dispatchers.resetMain()
       }
     }
+
+  @Test
+  fun `NetworkStreamUrlValidator accepts dynamic php query, scheme-less, and extra video container URLs`() {
+    val phpStream =
+      NetworkStreamUrlValidator.validate("https://cdn.example.com/stream.php?id=942&token=abc")
+    assertTrue(phpStream is StreamUrlValidationResult.Valid)
+    assertEquals(
+      StreamProtocol.HTTPS_PROGRESSIVE,
+      (phpStream as StreamUrlValidationResult.Valid).protocol,
+    )
+
+    val hlsQuery = NetworkStreamUrlValidator.validate("https://cdn.example.com/play?format=m3u8")
+    assertTrue(hlsQuery is StreamUrlValidationResult.Valid)
+    assertEquals(StreamProtocol.HLS, (hlsQuery as StreamUrlValidationResult.Valid).protocol)
+
+    val schemeLessDomain = NetworkStreamUrlValidator.validate("media.example.org/movie.mkv")
+    assertTrue(schemeLessDomain is StreamUrlValidationResult.Valid)
+    schemeLessDomain as StreamUrlValidationResult.Valid
+    assertEquals("https://media.example.org/movie.mkv", schemeLessDomain.normalizedUrl)
+    assertEquals("video/x-matroska", schemeLessDomain.inferredContainerMime)
+
+    val schemeLessLan = NetworkStreamUrlValidator.validate("192.168.1.50:8080/live.flv")
+    assertTrue(schemeLessLan is StreamUrlValidationResult.Valid)
+    schemeLessLan as StreamUrlValidationResult.Valid
+    assertEquals("http://192.168.1.50:8080/live.flv", schemeLessLan.normalizedUrl)
+    assertEquals("video/x-flv", schemeLessLan.inferredContainerMime)
+  }
+
+  @Test
+  fun `NetworkStreamResolver detects redirects, EXTM3U HLS manifests, and HTML video embeds via local HTTP server`() =
+    runBlocking {
+      val server = ServerSocket(0, 10, InetAddress.getByName("127.0.0.1"))
+      val port = server.localPort
+      val acceptThread =
+        thread(start = true, isDaemon = true) {
+          while (!server.isClosed) {
+            val socket = runCatching { server.accept() }.getOrNull() ?: break
+            runCatching {
+              socket.use { s ->
+                val reader = BufferedReader(InputStreamReader(s.getInputStream()))
+                val requestLine = reader.readLine().orEmpty()
+                while (true) {
+                  val headerLine = reader.readLine() ?: break
+                  if (headerLine.isEmpty()) break
+                }
+                val path = requestLine.split(" ").getOrNull(1).orEmpty()
+                val out = s.getOutputStream()
+                when {
+                  path.startsWith("/redirect") -> {
+                    val resp =
+                      "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:$port/extm3u\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    out.write(resp.toByteArray())
+                  }
+                  path.startsWith("/extm3u") -> {
+                    val body = "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:10.0,\nseg0.ts\n"
+                    val resp =
+                      "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+                    out.write(resp.toByteArray())
+                  }
+                  path.startsWith("/page") -> {
+                    val body =
+                      "<html><body><video src=\"http://127.0.0.1:$port/direct.mp4\"></video></body></html>"
+                    val resp =
+                      "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+                    out.write(resp.toByteArray())
+                  }
+                  else -> {
+                    val resp =
+                      "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    out.write(resp.toByteArray())
+                  }
+                }
+                out.flush()
+              }
+            }
+          }
+        }
+
+      try {
+        val redirectedHls = NetworkStreamResolver.resolve("http://127.0.0.1:$port/redirect?id=7")
+        assertEquals("http://127.0.0.1:$port/extm3u", redirectedHls.resolvedUrl)
+        assertEquals(MimeTypes.APPLICATION_M3U8, redirectedHls.media3MimeType)
+
+        val htmlWrapped = NetworkStreamResolver.resolve("http://127.0.0.1:$port/page")
+        assertEquals("http://127.0.0.1:$port/direct.mp4", htmlWrapped.resolvedUrl)
+        assertNull(htmlWrapped.media3MimeType)
+      } finally {
+        server.close()
+        acceptThread.join(1_000L)
+      }
+    }
+
+  @Test
+  fun `AuraPlayerManager plays NetworkStream in SW decoder mode and applies resolved stream overrides`() {
+    val dynamicItem =
+      VideoItem(
+        id = "dyn-1",
+        uri = "https://cdn.example.com/watch?v=123",
+        title = "Extensionless Stream",
+        folderName = "cdn.example.com",
+        durationMs = 0L,
+        width = 0,
+        height = 0,
+        sizeBytes = 0L,
+        mimeType = "video/mp4",
+        sourceType = VideoSourceType.NETWORK_STREAM,
+        dateAddedMs = 500L,
+      )
+
+    val resolvedOverride =
+      ResolvedNetworkStream(
+        originalUrl = dynamicItem.uri,
+        resolvedUrl = "https://edge.example.com/live/playlist",
+        media3MimeType = MimeTypes.APPLICATION_M3U8,
+        containerMimeType = MimeTypes.APPLICATION_M3U8,
+      )
+
+    playerManager.playQueue(
+      videos = listOf(dynamicItem),
+      startIndex = 0,
+      resumeSavedPosition = false,
+      initialSpeed = 1.0f,
+      aspectMode = AspectResizeMode.FIT,
+      preferSoftwareDecoder = true,
+      streamOverrides = mapOf(dynamicItem.id to resolvedOverride),
+    )
+
+    assertTrue(playerManager.isPreferringSoftwareDecoder())
+    assertEquals(DecoderMode.SOFTWARE_FALLBACK, playerManager.state.value.decoderMode)
+    assertFalse(playerManager.state.value.isHardwareDecoder)
+    assertEquals("HLS", playerManager.state.value.streamProtocolBadge)
+
+    val mediaItem = playerManager.buildMediaItems(listOf(dynamicItem)).single()
+    assertEquals("https://edge.example.com/live/playlist", mediaItem.localConfiguration?.uri.toString())
+    assertEquals(MimeTypes.APPLICATION_M3U8, mediaItem.localConfiguration?.mimeType)
+  }
 }

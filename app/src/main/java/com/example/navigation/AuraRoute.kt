@@ -28,5 +28,6 @@ sealed interface AuraRoute {
     val videoId: String,
     val playlistId: Long? = null,
     val preservePlayerOnBack: Boolean = false,
+    val forceSoftwareDecoder: Boolean = false,
   ) : AuraRoute
 }

@@ -163,7 +163,9 @@ class AuraMediaCodecSelector : MediaCodecSelector {
       val name = codecInfo.name.lowercase()
       return name.startsWith("omx.google.") ||
         name.startsWith("c2.android.") ||
+        name.startsWith("c2.google.") ||
         name.contains(".sw.") ||
+        name.contains(".software.") ||
         name.startsWith("ffmpeg")
     }
 
@@ -172,7 +174,9 @@ class AuraMediaCodecSelector : MediaCodecSelector {
       val lower = decoderName.lowercase()
       return !(lower.startsWith("omx.google.") ||
         lower.startsWith("c2.android.") ||
+        lower.startsWith("c2.google.") ||
         lower.contains(".sw.") ||
+        lower.contains(".software.") ||
         lower.startsWith("ffmpeg"))
     }
   }

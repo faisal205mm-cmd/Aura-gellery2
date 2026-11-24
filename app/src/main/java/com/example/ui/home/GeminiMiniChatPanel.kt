@@ -64,10 +64,10 @@ import com.example.utils.Formatters
 
 private val QUICK_PROMPTS =
   listOf(
-    "Summarize this video",
-    "এই ভিডিওতে কী দেখানো হচ্ছে?",
-    "What is shown on screen?",
-    "Explain the topic",
+    "Full summary of this video",
+    "Explain video in full details",
+    "এই ভিডিওর পুরো সারমর্ম ও বিস্তারিত বলো",
+    "What is shown right now?",
   )
 
 @Composable
@@ -82,6 +82,7 @@ fun GeminiMiniChatPanel(
   configuredProviders: List<AiProvider> = listOf(AiProvider.GEMINI),
   canRetry: Boolean = false,
   onSelectProvider: (AiProvider) -> Unit = {},
+  onUseBuiltInGemini: () -> Unit = {},
   onRetryLastQuestion: () -> Unit = {},
   onDismissError: () -> Unit = {},
   onOpenApiSettings: () -> Unit = {},
@@ -295,6 +296,15 @@ fun GeminiMiniChatPanel(
               modifier = Modifier.fillMaxWidth().padding(end = 8.dp),
               horizontalArrangement = Arrangement.End,
             ) {
+              if (activeProvider != AiProvider.GEMINI) {
+                TextButton(
+                  onClick = onUseBuiltInGemini,
+                  modifier =
+                    Modifier.heightIn(min = 40.dp).testTag("gemini_error_switch_gemini_button"),
+                ) {
+                  Text("Use Gemini", color = MaterialTheme.colorScheme.onErrorContainer)
+                }
+              }
               TextButton(
                 onClick = onOpenApiSettings,
                 modifier = Modifier.heightIn(min = 40.dp).testTag("gemini_error_settings_button"),

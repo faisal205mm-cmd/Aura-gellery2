@@ -610,6 +610,7 @@ fun HomeScreen(
             configuredProviders = uiState.configuredAiProviders,
             canRetry = uiState.canRetryGemini,
             onSelectProvider = viewModel::selectAiProvider,
+            onUseBuiltInGemini = viewModel::switchToBuiltInGeminiAndRetry,
             onRetryLastQuestion = viewModel::retryLastGeminiQuestion,
             onDismissError = viewModel::dismissGeminiError,
             onOpenApiSettings = onOpenSettings,

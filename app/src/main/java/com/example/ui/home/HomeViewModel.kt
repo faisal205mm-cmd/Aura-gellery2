@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.text.Cue
+import com.example.ai.AiPromptBuilder
 import com.example.ai.GeminiStreamEvent
 import com.example.ai.GeminiVideoContext
 import com.example.ai.VideoAiAssistant
@@ -20,6 +21,7 @@ import com.example.domain.model.SubtitleTextColor
 import com.example.domain.model.SubtitleTrackOption
 import com.example.domain.model.VideoItem
 import com.example.domain.model.VideoQualityOption
+import com.example.domain.model.VideoSourceType
 import com.example.domain.repository.AiProviderConfigRepository
 import com.example.domain.repository.PlaylistRepository
 import com.example.domain.repository.SettingsRepository
@@ -30,6 +32,7 @@ import com.example.media.MediaLibrarySyncManager
 import com.example.media.MediaPermissionLevel
 import com.example.player.AuraPlayerManager
 import com.example.player.ExternalSubtitleDiscovery
+import com.example.player.NetworkStreamResolver
 import com.example.player.PlayerPlaybackState
 import com.example.player.SubtitleImportResult
 import com.example.player.TimedTextCue
@@ -285,7 +288,18 @@ constructor(
 
         if (finalQueue.isNotEmpty()) {
           val startVideo = finalQueue[startIndex]
-          val discoveredSubtitles = externalSubtitleDiscovery.loadSubtitlesForVideo(startVideo)
+          val resolvedStreamOverrides =
+            if (startVideo.sourceType == VideoSourceType.NETWORK_STREAM) {
+              mapOf(startVideo.id to NetworkStreamResolver.resolve(startVideo.uri))
+            } else {
+              emptyMap()
+            }
+          val discoveredSubtitles =
+            if (startVideo.sourceType == VideoSourceType.NETWORK_STREAM) {
+              emptyList()
+            } else {
+              externalSubtitleDiscovery.loadSubtitlesForVideo(startVideo)
+            }
           val parsedCuesMap = mutableMapOf<String, List<TimedTextCue>>()
           discoveredSubtitles.forEach { attachment ->
             if (
@@ -324,6 +338,7 @@ constructor(
                   emptyMap()
                 },
               preferSoftwareDecoder = currentSettings.preferSoftwareDecoder,
+              streamOverrides = resolvedStreamOverrides,
             )
           }
           startPolling()
@@ -394,6 +409,18 @@ constructor(
     }
   }
 
+  fun switchToBuiltInGeminiAndRetry() {
+    val failedQuestion = chatState.value.lastFailedQuestion
+    viewModelScope.launch {
+      aiProviderConfigRepository.setActiveProvider(AiProvider.GEMINI)
+      videoAiAssistant.resetSession()
+      chatState.update { it.copy(error = null) }
+      if (!failedQuestion.isNullOrBlank()) {
+        sendGeminiQuestion(failedQuestion)
+      }
+    }
+  }
+
   fun sendGeminiQuestion(rawQuestion: String) {
     val cleanQuestion = rawQuestion.trim()
     if (cleanQuestion.isEmpty() || chatState.value.isStreaming) return
@@ -439,13 +466,45 @@ constructor(
 
           val effectiveDurationMs =
             playbackSnapshot.durationMs.takeIf { it > 0L } ?: currentVideo?.durationMs ?: 0L
-          val capturedFrames =
-            videoFrameSampler.captureKeyFrames(
+          val isDetailedSummary = AiPromptBuilder.isSummaryOrDetailQuery(cleanQuestion)
+          val visualSample =
+            videoFrameSampler.captureVisualSample(
               video = currentVideo,
               positionMs = playbackSnapshot.currentPositionMs,
               durationMs = effectiveDurationMs,
-              maxFrames = 4,
+              maxFrames = if (isDetailedSummary) 6 else 4,
+              includeStoryboard = true,
             )
+
+          val transcriptSummary = playerManager.getVideoTranscriptSummaryForAi()
+          val audioTracksSummary =
+            if (playbackSnapshot.audioTracks.isEmpty()) {
+              null
+            } else {
+              playbackSnapshot.audioTracks.joinToString(", ") { track ->
+                val details =
+                  listOf(track.languageDisplay, track.codecLabel, track.channelLabel)
+                    .filter { it.isNotBlank() }
+                    .joinToString("/")
+                val selectedMark = if (track.isSelected) "*" else ""
+                if (details.isNotEmpty()) "${track.title}$selectedMark ($details)"
+                else "${track.title}$selectedMark"
+              }
+            }
+          val subtitleTracksSummary =
+            if (playbackSnapshot.subtitleTracks.isEmpty()) {
+              null
+            } else {
+              playbackSnapshot.subtitleTracks.joinToString(", ") { track ->
+                val badge =
+                  if (track.externalUri != null) " [External ${track.formatLabel}]"
+                  else " [${track.formatLabel}]"
+                "${track.title} (${track.languageDisplay})$badge"
+              }
+            }
+          val resolvedBitrateKbps =
+            playbackSnapshot.activeVideoBitrateKbps.takeIf { it > 0 }
+              ?: visualSample.extractedBitrateKbps
 
           val context =
             currentVideo?.let { video ->
@@ -458,8 +517,14 @@ constructor(
                 codecMime = playbackSnapshot.videoCodecMime,
                 codecFourCc = playbackSnapshot.videoCodecFourCc,
                 activeSubtitles = activeCaptions,
-                capturedFrame = capturedFrames.firstOrNull()?.bitmap,
-                capturedFrames = capturedFrames,
+                capturedFrame = visualSample.currentFrameBitmap ?: visualSample.frames.firstOrNull()?.bitmap,
+                capturedFrames = visualSample.frames,
+                storyboardSheet = visualSample.storyboardBitmap,
+                transcriptSummary = transcriptSummary,
+                audioTracksSummary = audioTracksSummary,
+                subtitleTracksSummary = subtitleTracksSummary,
+                activeBitrateKbps = resolvedBitrateKbps,
+                frameRateFps = visualSample.frameRateFps,
               )
             }
 

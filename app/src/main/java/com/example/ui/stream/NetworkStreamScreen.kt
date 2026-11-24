@@ -43,6 +43,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -76,7 +77,7 @@ import com.example.utils.Formatters
 @Composable
 fun NetworkStreamScreen(
   onNavigateBack: () -> Unit,
-  onPlayStream: (videoId: String) -> Unit,
+  onPlayStream: (videoId: String, useSoftwareDecoder: Boolean) -> Unit,
   modifier: Modifier = Modifier,
   viewModel: NetworkStreamViewModel = hiltViewModel(),
 ) {
@@ -176,7 +177,7 @@ fun NetworkStreamScreen(
                       modifier = Modifier.testTag("network_url_error"),
                     )
                   } else {
-                    Text("Supports adaptive HLS (.m3u8), DASH (.mpd), HTTPS & HTTP streams")
+                    Text("Supports MP4, MKV, AVI, FLV, HLS (.m3u8), DASH (.mpd) & direct video URLs")
                   }
                 },
                 singleLine = true,
@@ -241,12 +242,54 @@ fun NetworkStreamScreen(
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                 keyboardActions =
-                  KeyboardActions(onDone = { viewModel.submitAndPlay(onPlayStream) }),
+                  KeyboardActions(
+                    onDone = {
+                      val preferSw = uiState.useSoftwareDecoder
+                      viewModel.submitAndPlay { videoId -> onPlayStream(videoId, preferSw) }
+                    }
+                  ),
                 modifier = Modifier.fillMaxWidth().testTag("network_title_input"),
               )
 
+              Surface(
+                shape = MaterialTheme.shapes.medium,
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                modifier = Modifier.fillMaxWidth(),
+              ) {
+                Row(
+                  modifier =
+                    Modifier.fillMaxWidth()
+                      .clickable {
+                        viewModel.onUseSoftwareDecoderChanged(!uiState.useSoftwareDecoder)
+                      }
+                      .padding(horizontal = 14.dp, vertical = 10.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                  Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                      text = "Software Decoder (SW)",
+                      style = MaterialTheme.typography.titleSmall,
+                    )
+                    Text(
+                      text = "FFmpeg + SW codecs for all video links",
+                      style = MaterialTheme.typography.bodySmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                  }
+                  Switch(
+                    checked = uiState.useSoftwareDecoder,
+                    onCheckedChange = viewModel::onUseSoftwareDecoderChanged,
+                    modifier = Modifier.testTag("network_sw_decoder_switch"),
+                  )
+                }
+              }
+
               Button(
-                onClick = { viewModel.submitAndPlay(onPlayStream) },
+                onClick = {
+                  val preferSw = uiState.useSoftwareDecoder
+                  viewModel.submitAndPlay { videoId -> onPlayStream(videoId, preferSw) }
+                },
                 enabled = uiState.urlInput.isNotBlank() && !uiState.isSubmitting,
                 modifier =
                   Modifier.fillMaxWidth().height(50.dp).testTag("network_play_now_button"),
@@ -266,7 +309,7 @@ fun NetworkStreamScreen(
                     modifier = Modifier.size(20.dp),
                   )
                   Spacer(modifier = Modifier.width(8.dp))
-                  Text("Play Stream")
+                  Text(if (uiState.useSoftwareDecoder) "Play Stream (SW Decoder)" else "Play Stream")
                 }
               }
             }
@@ -292,6 +335,7 @@ fun NetworkStreamScreen(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
               ) {
+                ProtocolCapabilityBadge("FFmpeg SW Decoder")
                 ProtocolCapabilityBadge("HTTPS / TLS")
                 ProtocolCapabilityBadge("HTTP")
                 ProtocolCapabilityBadge("HLS (.m3u8)")
@@ -337,7 +381,7 @@ fun NetworkStreamScreen(
           items(uiState.recentStreams, key = { it.id }) { stream ->
             RecentStreamCard(
               stream = stream,
-              onPlay = { onPlayStream(stream.id) },
+              onPlay = { onPlayStream(stream.id, uiState.useSoftwareDecoder) },
               onRemove = { streamToDelete = stream },
             )
           }

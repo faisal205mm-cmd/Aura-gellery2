@@ -13,6 +13,7 @@ import com.example.domain.model.SubtitleFontSize
 import com.example.domain.model.SubtitleTextColor
 import com.example.domain.model.SubtitleTrackOption
 import com.example.domain.model.VideoQualityOption
+import com.example.domain.model.VideoSourceType
 import com.example.domain.repository.PlaylistRepository
 import com.example.domain.repository.SettingsRepository
 import com.example.domain.repository.VideoRepository
@@ -20,6 +21,7 @@ import com.example.domain.usecase.SavePlaybackProgressUseCase
 import com.example.domain.usecase.ToggleFavoriteUseCase
 import com.example.player.AuraPlayerManager
 import com.example.player.ExternalSubtitleDiscovery
+import com.example.player.NetworkStreamResolver
 import com.example.player.PlayerPlaybackState
 import com.example.player.SubtitleImportResult
 import com.example.player.TimedTextCue
@@ -100,14 +102,19 @@ constructor(
     playerManager.acquirePlayer()
   }
 
-  fun loadAndPlay(videoId: String, playlistId: Long?) {
-    val requestKey = "$videoId:${playlistId ?: -1L}"
+  fun loadAndPlay(
+    videoId: String,
+    playlistId: Long?,
+    forceSoftwareDecoder: Boolean = false,
+  ) {
+    val requestKey = "$videoId:${playlistId ?: -1L}:$forceSoftwareDecoder"
     val activePlayer = playerManager.currentPlayer
     val activeState = playerManager.state.value
     if (
       activePlayer != null &&
         activePlayer.mediaItemCount > 0 &&
         activeState.currentVideo?.id == videoId &&
+        (!forceSoftwareDecoder || playerManager.isPreferringSoftwareDecoder()) &&
         (loadedKey == requestKey || playlistId == null)
     ) {
       loadedKey = requestKey
@@ -127,20 +134,32 @@ constructor(
           emptyList()
         }
 
+      val targetVideo = videoRepository.getVideoById(videoId)
       val queue =
         when {
           playlistVideos.isNotEmpty() -> playlistVideos
+          targetVideo?.sourceType == VideoSourceType.NETWORK_STREAM -> listOf(targetVideo)
           currentSettings.autoPlayNext -> videoRepository.observeAllVideos().first()
-          else -> listOfNotNull(videoRepository.getVideoById(videoId))
+          else -> listOfNotNull(targetVideo)
         }
 
-      val finalQueue =
-        queue.ifEmpty { listOfNotNull(videoRepository.getVideoById(videoId)) }
+      val finalQueue = queue.ifEmpty { listOfNotNull(targetVideo) }
       val startIndex = finalQueue.indexOfFirst { it.id == videoId }.coerceAtLeast(0)
 
       if (finalQueue.isNotEmpty()) {
         val startVideo = finalQueue[startIndex]
-        val discoveredSubtitles = externalSubtitleDiscovery.loadSubtitlesForVideo(startVideo)
+        val resolvedStreamOverrides =
+          if (startVideo.sourceType == VideoSourceType.NETWORK_STREAM) {
+            mapOf(startVideo.id to NetworkStreamResolver.resolve(startVideo.uri))
+          } else {
+            emptyMap()
+          }
+        val discoveredSubtitles =
+          if (startVideo.sourceType == VideoSourceType.NETWORK_STREAM) {
+            emptyList()
+          } else {
+            externalSubtitleDiscovery.loadSubtitlesForVideo(startVideo)
+          }
         val parsedCuesMap = mutableMapOf<String, List<TimedTextCue>>()
         discoveredSubtitles.forEach { attachment ->
           if (
@@ -163,6 +182,7 @@ constructor(
           parsedByUri = parsedCuesMap,
         )
 
+        val effectivePreferSw = forceSoftwareDecoder || currentSettings.preferSoftwareDecoder
         playerManager.playQueue(
           videos = finalQueue,
           startIndex = startIndex,
@@ -177,7 +197,8 @@ constructor(
             } else {
               emptyMap()
             },
-          preferSoftwareDecoder = currentSettings.preferSoftwareDecoder,
+          preferSoftwareDecoder = effectivePreferSw,
+          streamOverrides = resolvedStreamOverrides,
         )
       }
       isLoadingSource.value = false

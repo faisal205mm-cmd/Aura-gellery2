@@ -31,14 +31,32 @@ object NetworkStreamUrlValidator {
 
   private val unsupportedSchemes = setOf("rtmp", "rtmps", "ftp", "ftps", "mms", "magnet", "javascript", "file", "content")
 
+  private val ipHostRegex = Regex("""^\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?(?:/.*)?$""")
+
   fun validate(rawUrl: String): StreamUrlValidationResult {
-    val trimmed = rawUrl.trim()
-    if (trimmed.isEmpty()) {
+    val trimmedInput = rawUrl.trim()
+    if (trimmedInput.isEmpty()) {
       return StreamUrlValidationResult.Invalid("Enter an HTTP, HTTPS, HLS (.m3u8), or DASH (.mpd) stream URL.")
     }
-    if (trimmed.any { it.isWhitespace() }) {
+    if (trimmedInput.any { it.isWhitespace() }) {
       return StreamUrlValidationResult.Invalid("Stream URL cannot contain spaces.")
     }
+
+    val trimmed =
+      if (!trimmedInput.contains("://") && looksLikeHostOrIpUrl(trimmedInput)) {
+        val defaultScheme =
+          if (
+            trimmedInput.startsWith("localhost", ignoreCase = true) ||
+              ipHostRegex.matches(trimmedInput)
+          ) {
+            "http://"
+          } else {
+            "https://"
+          }
+        "$defaultScheme$trimmedInput"
+      } else {
+        trimmedInput
+      }
 
     val uri =
       try {
@@ -68,19 +86,30 @@ object NetworkStreamUrlValidator {
     val pathLower = uri.path.orEmpty().lowercase()
     val fullLower = trimmed.lowercase()
 
-    // Reject obviously non-media document/image URLs
-    val rejectedExtensions = listOf(".html", ".htm", ".php", ".pdf", ".jpg", ".jpeg", ".png", ".gif", ".txt", ".zip")
+    // Reject obviously non-media static document/image/asset URLs (note: .php/.asp/etc. can stream media!)
+    val rejectedExtensions =
+      listOf(".html", ".htm", ".pdf", ".jpg", ".jpeg", ".png", ".gif", ".txt", ".zip", ".css", ".js")
     if (rejectedExtensions.any { pathLower.endsWith(it) }) {
       return StreamUrlValidationResult.Invalid(
-        "This URL points to a webpage or document rather than a direct media stream or playlist (.m3u8 / .mpd / .mp4)."
+        "This URL points to a static webpage or image rather than a media stream or playlist (.m3u8 / .mpd / .mp4)."
       )
     }
 
     val protocol =
       when {
-        pathLower.endsWith(".m3u8") || fullLower.contains(".m3u8?") || fullLower.contains(".m3u8#") ->
+        pathLower.endsWith(".m3u8") ||
+          fullLower.contains(".m3u8?") ||
+          fullLower.contains(".m3u8#") ||
+          fullLower.contains(".m3u8&") ||
+          fullLower.contains("format=m3u8") ||
+          fullLower.contains("type=m3u8") ->
           StreamProtocol.HLS
-        pathLower.endsWith(".mpd") || fullLower.contains(".mpd?") || fullLower.contains(".mpd#") ->
+        pathLower.endsWith(".mpd") ||
+          fullLower.contains(".mpd?") ||
+          fullLower.contains(".mpd#") ||
+          fullLower.contains(".mpd&") ||
+          fullLower.contains("format=mpd") ||
+          fullLower.contains("type=mpd") ->
           StreamProtocol.DASH
         scheme == "http" -> StreamProtocol.HTTP_PROGRESSIVE
         else -> StreamProtocol.HTTPS_PROGRESSIVE
@@ -93,14 +122,25 @@ object NetworkStreamUrlValidator {
         pathLower.endsWith(".mkv") -> "video/x-matroska"
         pathLower.endsWith(".webm") -> "video/webm"
         pathLower.endsWith(".mov") -> "video/quicktime"
-        pathLower.endsWith(".ts") -> "video/mp2t"
+        pathLower.endsWith(".ts") || pathLower.endsWith(".mts") || pathLower.endsWith(".m2ts") ->
+          "video/mp2t"
+        pathLower.endsWith(".avi") -> "video/x-msvideo"
+        pathLower.endsWith(".flv") -> "video/x-flv"
+        pathLower.endsWith(".wmv") -> "video/x-ms-wmv"
+        pathLower.endsWith(".3gp") -> "video/3gpp"
+        pathLower.endsWith(".mpg") || pathLower.endsWith(".mpeg") -> "video/mpeg"
+        pathLower.endsWith(".ogv") || pathLower.endsWith(".ogg") -> "video/ogg"
         else -> "video/mp4"
       }
 
     val rawSegment = uri.path?.substringAfterLast('/')?.substringBeforeLast('.')?.takeIf { it.isNotBlank() }
     val suggestedTitle =
       when {
-        rawSegment != null && !rawSegment.equals("master", true) && !rawSegment.equals("playlist", true) && !rawSegment.equals("manifest", true) ->
+        rawSegment != null &&
+          !rawSegment.equals("master", true) &&
+          !rawSegment.equals("playlist", true) &&
+          !rawSegment.equals("manifest", true) &&
+          !rawSegment.equals("stream", true) ->
           rawSegment
         rawSegment != null -> "$host ($rawSegment)"
         else -> host
@@ -116,11 +156,20 @@ object NetworkStreamUrlValidator {
     )
   }
 
+  private fun looksLikeHostOrIpUrl(input: String): Boolean {
+    val hostPart = input.substringBefore('/')
+    return hostPart.contains('.') || hostPart.startsWith("localhost", ignoreCase = true)
+  }
+
   fun detectProtocolBadge(url: String, mimeType: String? = null): String {
     val lower = url.lowercase()
     return when {
-      mimeType == MimeTypes.APPLICATION_M3U8 || mimeType == "application/x-mpegURL" || lower.contains(".m3u8") -> "HLS"
-      mimeType == MimeTypes.APPLICATION_MPD || mimeType == "application/dash+xml" || lower.contains(".mpd") -> "DASH"
+      mimeType == MimeTypes.APPLICATION_M3U8 ||
+        mimeType.equals("application/x-mpegURL", ignoreCase = true) ||
+        lower.contains(".m3u8") -> "HLS"
+      mimeType == MimeTypes.APPLICATION_MPD ||
+        mimeType.equals("application/dash+xml", ignoreCase = true) ||
+        lower.contains(".mpd") -> "DASH"
       lower.startsWith("http://") -> "HTTP"
       lower.startsWith("https://") -> "HTTPS"
       else -> "STREAM"

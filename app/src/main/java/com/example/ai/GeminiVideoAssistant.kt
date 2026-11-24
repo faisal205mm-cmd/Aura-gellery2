@@ -32,6 +32,12 @@ data class GeminiVideoContext(
   val activeSubtitles: String?,
   val capturedFrame: Bitmap? = null,
   val capturedFrames: List<SampledVideoFrame> = emptyList(),
+  val storyboardSheet: Bitmap? = null,
+  val transcriptSummary: String? = null,
+  val audioTracksSummary: String? = null,
+  val subtitleTracksSummary: String? = null,
+  val activeBitrateKbps: Int = 0,
+  val frameRateFps: Float? = null,
 ) {
   fun allFrames(): List<SampledVideoFrame> =
     if (capturedFrames.isNotEmpty()) {
@@ -39,6 +45,22 @@ data class GeminiVideoContext(
     } else {
       capturedFrame?.let { listOf(SampledVideoFrame(positionMs, it)) } ?: emptyList()
     }
+
+  fun bitmapsForExternalProvider(provider: AiProvider): List<Bitmap> {
+    val frames = allFrames()
+    val sheet = storyboardSheet
+    if (sheet != null && !sheet.isRecycled) {
+      val currentFrame =
+        capturedFrame?.takeUnless { it.isRecycled }
+          ?: frames.minByOrNull { kotlin.math.abs(it.timestampMs - positionMs) }?.bitmap
+      return if (provider == AiProvider.OPENAI) {
+        listOfNotNull(sheet, currentFrame).distinct()
+      } else {
+        (listOf(sheet) + frames.take(2).map { it.bitmap }).distinct()
+      }
+    }
+    return frames.map { it.bitmap }
+  }
 }
 
 sealed interface GeminiStreamEvent {
@@ -68,7 +90,8 @@ constructor(
 
   companion object {
     private const val TAG = "GeminiVideoAssistant"
-    private const val TIMEOUT_MS = 60_000L
+    private const val TIMEOUT_MS = 90_000L
+    private const val MAX_HISTORY_TURNS = 8
   }
 
   private val firebaseModels = mutableMapOf<String, GenerativeModel>()
@@ -137,15 +160,23 @@ constructor(
       streamViaFirebaseGemini(selectedModel, promptText, videoContext).collect { emit(it) }
     } else {
       val frameBase64List =
-        if (provider.supportsVision) {
-          AiPromptBuilder.encodeFramesJpegBase64(videoContext?.allFrames().orEmpty())
+        if (provider.supportsVision && videoContext != null) {
+          AiPromptBuilder.encodeBitmapsJpegBase64(
+            videoContext.bitmapsForExternalProvider(provider),
+            quality = if (provider == AiProvider.OPENAI) 74 else 78,
+          )
         } else {
           emptyList()
         }
+      val conciseTurnSummary =
+        if (videoContext != null) {
+          "[Video: ${videoContext.video.title} @ ${Formatters.formatDuration(videoContext.positionMs)}] $cleanQuestion"
+        } else {
+          cleanQuestion
+        }
       streamViaExternalProvider(
         providerLabel = provider.displayName,
-        promptText = promptText,
-        userTurnSummary = cleanQuestion,
+        userTurnSummary = conciseTurnSummary,
       ) {
         externalAiProviderClient.streamResponse(
           entry = entry,
@@ -165,8 +196,7 @@ constructor(
   ): Flow<GeminiStreamEvent> = flow {
     val model = getOrCreateFirebaseModel(modelName)
     val chat = activeChat ?: model.startChat().also { activeChat = it }
-    val frames = videoContext?.allFrames().orEmpty()
-    val promptContent = buildFirebaseContent(promptText, frames)
+    val promptContent = buildFirebaseContent(promptText, videoContext)
     val accumulated = StringBuilder()
 
     try {
@@ -191,7 +221,7 @@ constructor(
       Log.e(TAG, "Gemini request timed out after ${TIMEOUT_MS}ms", e)
       emit(
         GeminiStreamEvent.Error(
-          "Gemini timed out after 60 seconds. Check your connection and retry."
+          "Gemini timed out after 90 seconds. Check your connection and retry."
         )
       )
     } catch (e: CancellationException) {
@@ -205,7 +235,6 @@ constructor(
 
   private fun streamViaExternalProvider(
     providerLabel: String,
-    promptText: String,
     userTurnSummary: String,
     callStream: () -> Flow<GeminiStreamEvent>,
   ): Flow<GeminiStreamEvent> = flow {
@@ -221,14 +250,17 @@ constructor(
       }
       val reply = completedReply?.trim()
       if (!reply.isNullOrEmpty()) {
-        externalHistory.add(AiChatTurn("user", promptText.ifBlank { userTurnSummary }))
+        externalHistory.add(AiChatTurn("user", userTurnSummary))
         externalHistory.add(AiChatTurn("assistant", reply))
+        while (externalHistory.size > MAX_HISTORY_TURNS) {
+          externalHistory.removeAt(0)
+        }
       }
     } catch (e: TimeoutCancellationException) {
       Log.e(TAG, "$providerLabel request timed out after ${TIMEOUT_MS}ms", e)
       emit(
         GeminiStreamEvent.Error(
-          "$providerLabel timed out after 60 seconds. Check your network or server URL."
+          "$providerLabel timed out after 90 seconds. Check your network or server URL."
         )
       )
     } catch (e: CancellationException) {
@@ -246,12 +278,19 @@ constructor(
 
   private fun buildFirebaseContent(
     promptText: String,
-    frames: List<SampledVideoFrame>,
+    videoContext: GeminiVideoContext?,
   ): Content =
     content("user") {
-      frames.forEach { frame ->
-        image(frame.bitmap)
-        text("[Video frame @ ${Formatters.formatDuration(frame.timestampMs)}]")
+      val sheet = videoContext?.storyboardSheet?.takeUnless { it.isRecycled }
+      if (sheet != null) {
+        image(sheet)
+        text("[Full-timeline storyboard grid with chronological scene timestamps]")
+      }
+      videoContext?.allFrames().orEmpty().forEach { frame ->
+        if (!frame.bitmap.isRecycled) {
+          image(frame.bitmap)
+          text("[Video frame @ ${Formatters.formatDuration(frame.timestampMs)}]")
+        }
       }
       text(promptText)
     }

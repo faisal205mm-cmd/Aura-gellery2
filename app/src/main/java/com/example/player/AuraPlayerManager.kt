@@ -32,6 +32,7 @@ import com.example.media.NoOpPlaybackSessionBridge
 import com.example.media.PlaybackSessionBridge
 import com.example.utils.AppError
 import com.example.utils.ErrorHandler
+import com.example.utils.Formatters
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -190,12 +191,16 @@ constructor(
     private set
 
   private var attemptedAutoSoftwareFallbackForMediaId: String? = null
+  private var attemptedStrictSwFallbackForMediaId: String? = null
   private var lastTrackedVideoId: String? = null
   private var lastTrackedPositionMs: Long = 0L
   private var lastTrackedDurationMs: Long = 0L
   private var playRequestStartedElapsedMs: Long = 0L
 
   private val externalSubtitlesByVideo = mutableMapOf<String, List<ExternalSubtitleAttachment>>()
+  private val streamUriOverrides = mutableMapOf<String, String>()
+  private val streamMimeOverrides = mutableMapOf<String, String>()
+  private val attemptedStreamMimeFallbacks = mutableMapOf<String, MutableSet<String>>()
   private val parsedCuesBySubtitleUri = LinkedHashMap<String, List<TimedTextCue>>(8, 0.75f, true)
   private val delayedCueQueue = DelayedCueQueue()
   private var pendingSelectExternalSubtitleUri: String? = null
@@ -461,7 +466,9 @@ constructor(
 
       override fun onPlayerError(error: PlaybackException) {
         val snapshot = _state.value
-        val itemMime = snapshot.currentVideo?.mimeType
+        val currentVideo = snapshot.currentVideo
+        val currentId = currentVideo?.id
+        val itemMime = currentVideo?.mimeType
         val mime =
           snapshot.videoCodecMime
             ?: itemMime?.takeUnless { AviContainerInspector.isContainerMimeType(it) }
@@ -469,6 +476,42 @@ constructor(
         val containerMime =
           snapshot.containerMimeType
             ?: itemMime?.takeIf { AviContainerInspector.isContainerMimeType(it) }
+
+        val isStreamParsingError =
+          error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
+            error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
+            error.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED ||
+            error.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED
+
+        if (
+          isStreamParsingError &&
+            currentVideo != null &&
+            currentVideo.sourceType == VideoSourceType.NETWORK_STREAM &&
+            currentId != null
+        ) {
+          val tried = attemptedStreamMimeFallbacks.getOrPut(currentId) { mutableSetOf() }
+          val activeOverride = streamMimeOverrides[currentId]
+          if (activeOverride != null) tried.add(activeOverride)
+          val nextManifestMime =
+            listOf(MimeTypes.APPLICATION_M3U8, MimeTypes.APPLICATION_MPD).firstOrNull { candidate ->
+              candidate !in tried &&
+                when (val validated = NetworkStreamUrlValidator.validate(streamUriOverrides[currentId] ?: currentVideo.uri)) {
+                  is StreamUrlValidationResult.Valid -> validated.protocol.media3MimeType != candidate || activeOverride != candidate
+                  else -> activeOverride != candidate
+                }
+            }
+          if (nextManifestMime != null) {
+            tried.add(nextManifestMime)
+            streamMimeOverrides[currentId] = nextManifestMime
+            val badge =
+              if (nextManifestMime == MimeTypes.APPLICATION_M3U8) "HLS"
+              else "DASH"
+            updatePlaybackState { it.copy(streamProtocolBadge = badge) }
+            rebuildAndPrepareCurrentQueue(resumePosMs = snapshot.currentPositionMs)
+            return
+          }
+        }
+
         val softwareAvailable = codecSelector.hasSoftwareDecoder(mime, fourCc)
         val diagnostics =
           PlaybackErrorClassifier.classify(
@@ -480,7 +523,6 @@ constructor(
             containerMimeType = containerMime,
           )
 
-        val currentId = snapshot.currentVideo?.id
         if (
           diagnostics.canRetryWithSoftwareDecoder &&
             !codecSelector.preferSoftwareOnly &&
@@ -498,6 +540,22 @@ constructor(
             error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
             error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
             error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES
+
+        if (isDecoderError && codecSelector.preferSoftwareOnly && currentId != null) {
+          if (!codecSelector.strictSoftwareOnly && attemptedStrictSwFallbackForMediaId != currentId) {
+            attemptedStrictSwFallbackForMediaId = currentId
+            retryWithSoftwareDecoder()
+            return
+          }
+          if (
+            snapshot.surfaceMode == VideoSurfaceMode.SURFACE_VIEW &&
+              !snapshot.hasAttemptedTextureFallbackForCurrentItem
+          ) {
+            switchToTextureViewFallback("Decoder error on SurfaceView in SW mode")
+            rebuildAndPrepareCurrentQueue(resumePosMs = snapshot.currentPositionMs)
+            return
+          }
+        }
 
         updatePlaybackState {
           it.copy(
@@ -739,6 +797,8 @@ constructor(
     return created
   }
 
+  fun isPreferringSoftwareDecoder(): Boolean = codecSelector.preferSoftwareOnly
+
   fun playQueue(
     videos: List<VideoItem>,
     startIndex: Int,
@@ -749,6 +809,7 @@ constructor(
     preferredAudioLanguage: String? = null,
     initialExternalSubtitles: Map<String, List<ExternalSubtitleAttachment>> = emptyMap(),
     preferSoftwareDecoder: Boolean = true,
+    streamOverrides: Map<String, ResolvedNetworkStream> = emptyMap(),
   ) {
     if (videos.isEmpty()) return
 
@@ -757,6 +818,18 @@ constructor(
 
     initialExternalSubtitles.forEach { (id, list) ->
       externalSubtitlesByVideo[id] = list
+    }
+
+    streamUriOverrides.clear()
+    streamMimeOverrides.clear()
+    attemptedStreamMimeFallbacks.clear()
+    streamOverrides.forEach { (id, resolved) ->
+      if (resolved.resolvedUrl.isNotBlank()) {
+        streamUriOverrides[id] = resolved.resolvedUrl
+      }
+      if (!resolved.media3MimeType.isNullOrBlank()) {
+        streamMimeOverrides[id] = resolved.media3MimeType
+      }
     }
 
     codecSelector.strictSoftwareOnly = false
@@ -781,6 +854,7 @@ constructor(
       }
 
     attemptedAutoSoftwareFallbackForMediaId = null
+    attemptedStrictSwFallbackForMediaId = null
     lastTrackedVideoId = startVideo.id
     lastTrackedPositionMs = startPosition
     lastTrackedDurationMs = startVideo.durationMs
@@ -814,10 +888,12 @@ constructor(
         videoHeight = startVideo.height,
         videoCodecMime = null,
         videoCodecFourCc = null,
-        containerMimeType = startVideo.mimeType,
+        containerMimeType = streamOverrides[startVideo.id]?.containerMimeType ?: startVideo.mimeType,
         activeDecoderName = null,
-        isHardwareDecoder = true,
-        decoderMode = DecoderMode.HARDWARE_PREFERRED,
+        isHardwareDecoder = !preferSoftwareDecoder,
+        decoderMode =
+          if (preferSoftwareDecoder) DecoderMode.SOFTWARE_FALLBACK
+          else DecoderMode.HARDWARE_PREFERRED,
         unsupportedTrackWarning = null,
         playerError = null,
         errorTitle = null,
@@ -1340,6 +1416,48 @@ constructor(
     return parsedCuesBySubtitleUri[uri]
   }
 
+  fun getVideoTranscriptSummaryForAi(maxChars: Int = 3_200): String? {
+    val activeCues = activeParsedExternalCues()
+    val cues =
+      if (!activeCues.isNullOrEmpty()) {
+        activeCues
+      } else {
+        val currentId = _state.value.currentVideo?.id ?: return null
+        val attachments = externalSubtitlesByVideo[currentId].orEmpty()
+        attachments.firstNotNullOfOrNull { att ->
+          parsedCuesBySubtitleUri[att.subtitleUri]?.takeIf { it.isNotEmpty() }
+        }
+      }
+    if (cues.isNullOrEmpty()) return null
+
+    val formattedLines =
+      cues.mapNotNull { cue ->
+        val clean = cue.text.replace('\n', ' ').trim()
+        if (clean.isEmpty()) null else "[${Formatters.formatDuration(cue.startMs)}] $clean"
+      }
+    if (formattedLines.isEmpty()) return null
+
+    val joinedFull = formattedLines.joinToString("\n")
+    if (joinedFull.length <= maxChars) return joinedFull
+
+    // Evenly sample cues from start to finish so full narrative stays represented within budget
+    val targetSampleCount = (maxChars / 60).coerceIn(12, formattedLines.size)
+    val sb = StringBuilder()
+    var lastIdx = -1
+    for (i in 0 until targetSampleCount) {
+      val idx =
+        if (targetSampleCount == 1) 0
+        else ((i.toLong() * (formattedLines.size - 1)) / (targetSampleCount - 1)).toInt()
+      if (idx == lastIdx) continue
+      lastIdx = idx
+      val line = formattedLines[idx]
+      if (sb.length + line.length + 1 > maxChars) break
+      if (sb.isNotEmpty()) sb.append('\n')
+      sb.append(line)
+    }
+    return sb.toString().takeIf { it.isNotBlank() }
+  }
+
   fun currentProgressSnapshot(): ProgressSnapshot? {
     val video = _state.value.currentVideo ?: return null
     val player = _exoPlayer
@@ -1396,7 +1514,11 @@ constructor(
       )
     }
 
-    player.setMediaItems(mediaItems, clampedIndex, resumePosMs.coerceAtLeast(0L))
+    player.setMediaItems(
+      mediaItems,
+      clampedIndex,
+      if (snapshot.isCurrentItemLive && resumePosMs <= 0L) C.TIME_UNSET else resumePosMs.coerceAtLeast(0L),
+    )
     player.setPlaybackSpeed(snapshot.playbackSpeed)
     player.prepare()
     player.playWhenReady = true
@@ -1505,7 +1627,9 @@ constructor(
 
   private fun resolveProtocolBadge(video: VideoItem?): String? {
     if (video == null || video.sourceType != VideoSourceType.NETWORK_STREAM) return null
-    return NetworkStreamUrlValidator.detectProtocolBadge(video.uri, video.mimeType)
+    val effectiveUri = streamUriOverrides[video.id] ?: video.uri
+    val effectiveMime = streamMimeOverrides[video.id] ?: video.mimeType
+    return NetworkStreamUrlValidator.detectProtocolBadge(effectiveUri, effectiveMime)
   }
 
   internal fun buildMediaItems(videos: List<VideoItem>): List<MediaItem> =
@@ -1521,10 +1645,16 @@ constructor(
             .setSelectionFlags(if (idx == 0) C.SELECTION_FLAG_DEFAULT else 0)
             .build()
         }
+      val effectiveUriString =
+        if (video.sourceType == VideoSourceType.NETWORK_STREAM) {
+          streamUriOverrides[video.id] ?: video.uri
+        } else {
+          video.uri
+        }
       val builder =
         MediaItem.Builder()
           .setMediaId(video.id)
-          .setUri(Uri.parse(video.uri))
+          .setUri(Uri.parse(effectiveUriString))
           .setSubtitleConfigurations(subConfigs)
           .setMediaMetadata(
             MediaMetadata.Builder()
@@ -1536,13 +1666,18 @@ constructor(
           )
 
       if (video.sourceType == VideoSourceType.NETWORK_STREAM) {
-        when (val validated = NetworkStreamUrlValidator.validate(video.uri)) {
-          is StreamUrlValidationResult.Valid -> {
-            validated.protocol.media3MimeType?.let { builder.setMimeType(it) }
-          }
-          is StreamUrlValidationResult.Invalid -> {
-            if (video.mimeType == MimeTypes.APPLICATION_M3U8 || video.mimeType == MimeTypes.APPLICATION_MPD) {
-              builder.setMimeType(video.mimeType)
+        val overrideMime = streamMimeOverrides[video.id]
+        if (!overrideMime.isNullOrBlank()) {
+          builder.setMimeType(overrideMime)
+        } else {
+          when (val validated = NetworkStreamUrlValidator.validate(effectiveUriString)) {
+            is StreamUrlValidationResult.Valid -> {
+              validated.protocol.media3MimeType?.let { builder.setMimeType(it) }
+            }
+            is StreamUrlValidationResult.Invalid -> {
+              if (video.mimeType == MimeTypes.APPLICATION_M3U8 || video.mimeType == MimeTypes.APPLICATION_MPD) {
+                builder.setMimeType(video.mimeType)
+              }
             }
           }
         }

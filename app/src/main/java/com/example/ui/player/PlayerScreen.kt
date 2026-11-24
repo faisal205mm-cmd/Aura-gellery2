@@ -155,6 +155,7 @@ fun PlayerScreen(
   onNavigateBack: () -> Unit,
   modifier: Modifier = Modifier,
   preservePlayerOnBack: Boolean = false,
+  forceSoftwareDecoder: Boolean = false,
   isInPipMode: Boolean = false,
   onUpdatePipParams: (Int, Int, Boolean, Rect?, Boolean, Int) -> Unit = { _, _, _, _, _, _ -> },
   onRequestEnterPip: (Int, Int, Boolean, Rect?, Int) -> Boolean = { _, _, _, _, _ -> false },
@@ -245,7 +246,9 @@ fun PlayerScreen(
     }
   }
 
-  LaunchedEffect(videoId, playlistId) { viewModel.loadAndPlay(videoId, playlistId) }
+  LaunchedEffect(videoId, playlistId, forceSoftwareDecoder) {
+    viewModel.loadAndPlay(videoId, playlistId, forceSoftwareDecoder)
+  }
 
   LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
     viewModel.onAppBackgrounded(isInPipMode = latestIsInPipMode)
@@ -1050,9 +1053,12 @@ fun PlayerScreen(
                 TrackInspector.formatBitrate(playback.activeVideoBitrateKbps * 1000)
               } else null
             val decoderBadge =
-              if (playback.activeDecoderName != null) {
-                if (playback.decoderMode == DecoderMode.SOFTWARE_FALLBACK) "SW" else "HW"
-              } else null
+              when {
+                playback.decoderMode == DecoderMode.SOFTWARE_FALLBACK -> "SW"
+                playback.activeDecoderName != null ->
+                  if (playback.isHardwareDecoder) "HW" else "SW"
+                else -> null
+              }
             val liveBadge = if (playback.isCurrentItemLive) "LIVE" else null
             val bgAudioBadge = if (uiState.settings.backgroundAudioPlayback) "BG Audio" else null
             val metaText =
@@ -1500,7 +1506,8 @@ fun PlayerScreen(
       firstFrameLatencyMs = playback.firstFrameLatencyMs,
       videoDiagnostics = playback.videoDiagnostics,
       onSwitchSurfaceMode = { nextMode -> viewModel.setSurfaceMode(nextMode) },
-      preferSoftwareDecoder = uiState.settings.preferSoftwareDecoder,
+      preferSoftwareDecoder =
+        playback.decoderMode == DecoderMode.SOFTWARE_FALLBACK || !playback.isHardwareDecoder,
       onToggleSoftwareDecoder = { useSw ->
         showInfoSheet = false
         viewModel.setPreferSoftwareDecoder(useSw)

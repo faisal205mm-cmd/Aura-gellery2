@@ -10,6 +10,7 @@ import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
@@ -43,6 +44,11 @@ constructor(
   companion object {
     private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     private val jsonParser = Json { ignoreUnknownKeys = true }
+    private val OPENAI_MODEL_FALLBACK_CHAIN = listOf("gpt-5-mini", "gpt-4.1-mini", "gpt-4o-mini")
+    private val RETRY_IN_SECONDS_REGEX = Regex("""try again in\s+(\d+(?:\.\d+)?)\s*s""", RegexOption.IGNORE_CASE)
+    private val RETRY_IN_MS_REGEX = Regex("""try again in\s+(\d+)\s*ms""", RegexOption.IGNORE_CASE)
+    private const val MAX_RETRY_DELAY_MS = 4_500L
+    private const val DEFAULT_RETRY_DELAY_MS = 1_500L
   }
 
   fun streamResponse(
@@ -157,7 +163,8 @@ constructor(
           if (!response.isSuccessful) {
             return@withContext Result.failure(
               IllegalStateException(
-                parseHttpErrorMessage(entry.provider, response.code, bodyText)
+                parseHttpErrorDetails(entry.provider, response.code, bodyText, response.header("Retry-After"))
+                  .formattedMessage
               )
             )
           }
@@ -200,7 +207,8 @@ constructor(
           if (!response.isSuccessful) {
             return@withContext Result.failure(
               IllegalStateException(
-                parseHttpErrorMessage(AiProvider.OLLAMA, response.code, bodyText)
+                parseHttpErrorDetails(AiProvider.OLLAMA, response.code, bodyText, response.header("Retry-After"))
+                  .formattedMessage
               )
             )
           }
@@ -229,6 +237,7 @@ constructor(
     promptText: String,
     history: List<AiChatTurn>,
     imagesBase64: List<String>,
+    rateLimitAttempt: Int = 0,
   ): Flow<GeminiStreamEvent> = flow {
     val modelName = entry.effectiveModelName()
     val url =
@@ -274,15 +283,39 @@ constructor(
         .build()
 
     val accumulated = StringBuilder()
-    executeStreamingRequest(entry.provider, entry.effectiveBaseUrl(), request) { line ->
-      if (!line.startsWith("data:")) return@executeStreamingRequest
-      val jsonLine = line.removePrefix("data:").trim()
-      if (jsonLine.isEmpty() || jsonLine == "[DONE]") return@executeStreamingRequest
-      val delta = extractGeminiSseText(jsonLine)
-      if (delta.isNotEmpty()) {
-        accumulated.append(delta)
-        emit(GeminiStreamEvent.Streaming(accumulated.toString()))
+    var pendingRateLimitError: HttpProviderException? = null
+
+    try {
+      executeStreamingRequest(entry.provider, entry.effectiveBaseUrl(), request) { line ->
+        if (!line.startsWith("data:")) return@executeStreamingRequest
+        val jsonLine = line.removePrefix("data:").trim()
+        if (jsonLine.isEmpty() || jsonLine == "[DONE]") return@executeStreamingRequest
+        val delta = extractGeminiSseText(jsonLine)
+        if (delta.isNotEmpty()) {
+          accumulated.append(delta)
+          emit(GeminiStreamEvent.Streaming(accumulated.toString()))
+        }
       }
+    } catch (e: HttpProviderException) {
+      if (accumulated.isEmpty() && rateLimitAttempt < 1 && e.isTransientRateLimitError()) {
+        pendingRateLimitError = e
+      } else {
+        throw e
+      }
+    }
+
+    if (pendingRateLimitError != null) {
+      val waitMs = pendingRateLimitError.suggestedRetryDelayMs(rateLimitAttempt)
+      delay(waitMs)
+      streamGeminiRest(
+        entry = entry,
+        promptText = promptText,
+        history = history.takeLast(2),
+        imagesBase64 = imagesBase64.take(1),
+        rateLimitAttempt = rateLimitAttempt + 1,
+      )
+        .collect { emit(it) }
+      return@flow
     }
 
     val finalText = accumulated.toString().trim()
@@ -299,13 +332,24 @@ constructor(
     history: List<AiChatTurn>,
     imagesBase64: List<String>,
     allowImageFallbackRetry: Boolean = true,
+    rateLimitAttempt: Int = 0,
+    forceLowImageDetail: Boolean = false,
+    triedFallbackModels: Set<String> = emptySet(),
   ): Flow<GeminiStreamEvent> = flow {
     val base = entry.effectiveBaseUrl()
     val url = if (base.endsWith("/chat/completions")) base else "$base/chat/completions"
-    val attachImages = entry.provider.supportsVision && imagesBase64.isNotEmpty()
+    val modelName = entry.effectiveModelName()
+    val maxImages =
+      when {
+        entry.provider != AiProvider.OPENAI -> imagesBase64.size
+        forceLowImageDetail || rateLimitAttempt > 0 -> 1
+        else -> 2
+      }
+    val boundedImages = imagesBase64.take(maxImages)
+    val attachImages = entry.provider.supportsVision && boundedImages.isNotEmpty()
 
     val payload = buildJsonObject {
-      put("model", entry.effectiveModelName())
+      put("model", modelName)
       put("stream", true)
       putJsonArray("messages") {
         addJsonObject {
@@ -326,11 +370,20 @@ constructor(
                 put("type", "text")
                 put("text", promptText)
               }
-              imagesBase64.forEach { img ->
+              boundedImages.forEachIndexed { idx, img ->
                 addJsonObject {
                   put("type", "image_url")
                   putJsonObject("image_url") {
                     put("url", "data:image/jpeg;base64,$img")
+                    if (entry.provider == AiProvider.OPENAI) {
+                      val detailLevel =
+                        when {
+                          forceLowImageDetail || rateLimitAttempt > 0 -> "low"
+                          idx == 0 -> "auto"
+                          else -> "low"
+                        }
+                      put("detail", detailLevel)
+                    }
                   }
                 }
               }
@@ -352,6 +405,8 @@ constructor(
 
     val accumulated = StringBuilder()
     var needsTextOnlyRetry = false
+    var rateLimitException: HttpProviderException? = null
+    var modelFallbackTarget: String? = null
 
     try {
       executeStreamingRequest(entry.provider, base, request) { line ->
@@ -365,11 +420,70 @@ constructor(
         }
       }
     } catch (e: HttpProviderException) {
-      if (allowImageFallbackRetry && attachImages && e.isVisionUnsupportedError()) {
-        needsTextOnlyRetry = true
-      } else {
+      if (accumulated.isNotEmpty()) {
         throw e
       }
+      when {
+        allowImageFallbackRetry && attachImages && e.isVisionUnsupportedError() -> {
+          needsTextOnlyRetry = true
+        }
+        entry.provider == AiProvider.OPENAI && e.isModelNotFoundError() -> {
+          val nextModel =
+            OPENAI_MODEL_FALLBACK_CHAIN.firstOrNull { candidate ->
+              !candidate.equals(modelName, ignoreCase = true) && candidate !in triedFallbackModels
+            }
+          if (nextModel != null) {
+            modelFallbackTarget = nextModel
+          } else {
+            throw e
+          }
+        }
+        e.isTransientRateLimitError() && rateLimitAttempt < 2 -> {
+          rateLimitException = e
+        }
+        else -> throw e
+      }
+    }
+
+    if (modelFallbackTarget != null) {
+      streamOpenAiCompatible(
+        entry = entry.copy(modelName = modelFallbackTarget),
+        promptText = promptText,
+        history = history,
+        imagesBase64 = imagesBase64,
+        allowImageFallbackRetry = allowImageFallbackRetry,
+        rateLimitAttempt = rateLimitAttempt,
+        forceLowImageDetail = forceLowImageDetail,
+        triedFallbackModels = triedFallbackModels + modelName,
+      )
+        .collect { emit(it) }
+      return@flow
+    }
+
+    if (rateLimitException != null) {
+      val err = rateLimitException!!
+      val waitMs = err.suggestedRetryDelayMs(rateLimitAttempt)
+      delay(waitMs)
+      val nextAttempt = rateLimitAttempt + 1
+      val nextImages =
+        if (nextAttempt >= 2 && attachImages && err.isTokenBudgetRateLimit()) {
+          emptyList()
+        } else {
+          imagesBase64.take(1)
+        }
+      val nextHistory = if (nextAttempt >= 2) emptyList() else history.takeLast(2)
+      streamOpenAiCompatible(
+        entry = entry,
+        promptText = promptText,
+        history = nextHistory,
+        imagesBase64 = nextImages,
+        allowImageFallbackRetry = allowImageFallbackRetry,
+        rateLimitAttempt = nextAttempt,
+        forceLowImageDetail = true,
+        triedFallbackModels = triedFallbackModels,
+      )
+        .collect { emit(it) }
+      return@flow
     }
 
     if (needsTextOnlyRetry) {
@@ -379,6 +493,9 @@ constructor(
         history = history,
         imagesBase64 = emptyList(),
         allowImageFallbackRetry = false,
+        rateLimitAttempt = rateLimitAttempt,
+        forceLowImageDetail = forceLowImageDetail,
+        triedFallbackModels = triedFallbackModels,
       )
         .collect { emit(it) }
       return@flow
@@ -510,10 +627,21 @@ constructor(
       call.execute().use { response ->
         if (!response.isSuccessful) {
           val errorBody = response.body?.string().orEmpty()
+          val parsed =
+            parseHttpErrorDetails(
+              provider = provider,
+              code = response.code,
+              rawBody = errorBody,
+              retryAfterHeader = response.header("Retry-After"),
+            )
           throw HttpProviderException(
             provider = provider,
             httpCode = response.code,
-            message = parseHttpErrorMessage(provider, response.code, errorBody),
+            message = parsed.formattedMessage,
+            rawApiMessage = parsed.apiMessage,
+            errorCode = parsed.errorCode,
+            errorType = parsed.errorType,
+            retryAfterMs = parsed.retryAfterMs,
           )
         }
         val source =
@@ -568,31 +696,85 @@ constructor(
     }
       .getOrDefault("")
 
-  private fun parseHttpErrorMessage(
+  private fun parseHttpErrorDetails(
     provider: AiProvider,
     code: Int,
     rawBody: String,
-  ): String {
-    val apiMessage =
-      runCatching {
-        val root = jsonParser.parseToJsonElement(rawBody).jsonObject
-        val errEl = root["error"]
-        when (errEl) {
-          is JsonObject -> (errEl["message"] as? JsonPrimitive)?.content
-          is JsonPrimitive -> errEl.content
-          else -> (root["message"] as? JsonPrimitive)?.content
-        }
-      }
-        .getOrNull()
-        ?.takeIf { it.isNotBlank() }
+    retryAfterHeader: String? = null,
+  ): ParsedHttpErrorDetails {
+    var apiMessage: String? = null
+    var errorCode: String? = null
+    var errorType: String? = null
 
-    return AiErrorMapper.mapHttpError(provider, code, apiMessage)
+    runCatching {
+      val root = jsonParser.parseToJsonElement(rawBody).jsonObject
+      val errEl = root["error"]
+      when (errEl) {
+        is JsonObject -> {
+          apiMessage = (errEl["message"] as? JsonPrimitive)?.content
+          errorCode = (errEl["code"] as? JsonPrimitive)?.content
+          errorType = (errEl["type"] as? JsonPrimitive)?.content
+        }
+        is JsonPrimitive -> apiMessage = errEl.content
+        else -> apiMessage = (root["message"] as? JsonPrimitive)?.content
+      }
+    }
+
+    val cleanMessage = apiMessage?.takeIf { it.isNotBlank() }
+    val retryAfterMs = parseRetryAfterMs(retryAfterHeader, cleanMessage)
+    val formatted =
+      AiErrorMapper.mapHttpError(
+        provider = provider,
+        code = code,
+        apiDetail = cleanMessage,
+        errorCode = errorCode,
+        errorType = errorType,
+      )
+    return ParsedHttpErrorDetails(
+      formattedMessage = formatted,
+      apiMessage = cleanMessage,
+      errorCode = errorCode,
+      errorType = errorType,
+      retryAfterMs = retryAfterMs,
+    )
   }
+
+  private fun parseRetryAfterMs(headerValue: String?, apiMessage: String?): Long? {
+    val headerMs =
+      headerValue
+        ?.trim()
+        ?.toDoubleOrNull()
+        ?.let { (it * 1_000.0).toLong() }
+    if (headerMs != null && headerMs > 0L) {
+      return headerMs.coerceIn(500L, MAX_RETRY_DELAY_MS)
+    }
+    if (!apiMessage.isNullOrBlank()) {
+      RETRY_IN_MS_REGEX.find(apiMessage)?.groupValues?.getOrNull(1)?.toLongOrNull()?.let { ms ->
+        return ms.coerceIn(500L, MAX_RETRY_DELAY_MS)
+      }
+      RETRY_IN_SECONDS_REGEX.find(apiMessage)?.groupValues?.getOrNull(1)?.toDoubleOrNull()?.let { secs ->
+        return (secs * 1_000.0).toLong().coerceIn(500L, MAX_RETRY_DELAY_MS)
+      }
+    }
+    return null
+  }
+
+  private data class ParsedHttpErrorDetails(
+    val formattedMessage: String,
+    val apiMessage: String?,
+    val errorCode: String?,
+    val errorType: String?,
+    val retryAfterMs: Long?,
+  )
 
   private class HttpProviderException(
     val provider: AiProvider,
     val httpCode: Int,
     override val message: String,
+    val rawApiMessage: String? = null,
+    val errorCode: String? = null,
+    val errorType: String? = null,
+    val retryAfterMs: Long? = null,
     cause: Throwable? = null,
   ) : Exception(message, cause) {
     fun isVisionUnsupportedError(): Boolean {
@@ -603,5 +785,44 @@ constructor(
         lower.contains("multimodal") ||
         lower.contains("does not support")
     }
+
+    fun isInsufficientQuotaError(): Boolean {
+      val code = errorCode?.lowercase().orEmpty()
+      val type = errorType?.lowercase().orEmpty()
+      val raw = rawApiMessage?.lowercase().orEmpty()
+      return code == "insufficient_quota" ||
+        type == "insufficient_quota" ||
+        code == "billing_hard_limit_reached" ||
+        raw.contains("exceeded your current quota") ||
+        raw.contains("check your plan and billing")
+    }
+
+    fun isTransientRateLimitError(): Boolean {
+      if (isInsufficientQuotaError()) return false
+      return httpCode == 429 || httpCode == 503 || httpCode == 529
+    }
+
+    fun isTokenBudgetRateLimit(): Boolean {
+      val type = errorType?.lowercase().orEmpty()
+      val raw = rawApiMessage?.lowercase().orEmpty()
+      return type == "tokens" ||
+        raw.contains("tokens per min") ||
+        raw.contains("tpm") ||
+        raw.contains("request too large") ||
+        raw.contains("context_length")
+    }
+
+    fun isModelNotFoundError(): Boolean {
+      if (httpCode != 404 && httpCode != 400) return false
+      val code = errorCode?.lowercase().orEmpty()
+      val raw = rawApiMessage?.lowercase().orEmpty()
+      return code == "model_not_found" ||
+        raw.contains("does not exist") ||
+        raw.contains("do not have access to model") ||
+        raw.contains("model_not_found")
+    }
+
+    fun suggestedRetryDelayMs(attempt: Int): Long =
+      retryAfterMs ?: (DEFAULT_RETRY_DELAY_MS * (attempt + 1)).coerceAtMost(MAX_RETRY_DELAY_MS)
   }
 }

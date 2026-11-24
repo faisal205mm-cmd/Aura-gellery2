@@ -477,12 +477,257 @@ class MultiProviderAiApiKeyTest {
     val encoded = com.example.ai.AiPromptBuilder.encodeFramesJpegBase64(ctx.allFrames())
     assertEquals(2, encoded.size)
   }
+
+  @Test
+  fun `OpenAI transient HTTP 429 rate_limit_exceeded automatically retries with low detail and succeeds`() =
+    runBlocking {
+      val seenBodies = mutableListOf<String>()
+      val server = LocalStubHttpServer { requestPath, _, requestBody ->
+        assertEquals("/v1/chat/completions", requestPath)
+        seenBodies.add(requestBody)
+        if (seenBodies.size == 1) {
+          HttpResponseSpec(
+            statusLine = "HTTP/1.1 429 Too Many Requests",
+            contentType = "application/json",
+            body =
+              """{"error":{"message":"Rate limit reached for gpt-6-luna on tokens per min (TPM). Please try again in 500ms.","type":"tokens","code":"rate_limit_exceeded"}}""",
+            extraHeaders = listOf("Retry-After: 0.5"),
+          )
+        } else {
+          HttpResponseSpec(
+            statusLine = "HTTP/1.1 200 OK",
+            contentType = "text/event-stream",
+            body =
+              """
+              data: {"choices":[{"delta":{"content":"Full summary after recovery."}}]}
+
+              data: [DONE]
+
+              """.trimIndent(),
+          )
+        }
+      }
+
+      try {
+        val repo =
+          AiProviderConfigRepositoryImpl(
+            PreferenceDataStoreFactory.create(produceFile = { File(tempDir, "429_recover.preferences_pb") }),
+            cipher,
+          )
+        repo.saveProviderConfig(
+          provider = AiProvider.OPENAI,
+          apiKey = "sk-rate-limit-test",
+          modelName = "gpt-6-luna",
+          baseUrl = "${server.baseUrl}/v1",
+          activateProvider = true,
+        )
+
+        val bmp1 = android.graphics.Bitmap.createBitmap(24, 24, android.graphics.Bitmap.Config.ARGB_8888)
+        val bmp2 = android.graphics.Bitmap.createBitmap(24, 24, android.graphics.Bitmap.Config.ARGB_8888)
+        val ctx =
+          sampleContext.copy(
+            capturedFrame = bmp1,
+            capturedFrames =
+              listOf(
+                com.example.ai.SampledVideoFrame(5_000L, bmp1),
+                com.example.ai.SampledVideoFrame(55_000L, bmp2),
+              ),
+          )
+
+        val assistant = GeminiVideoAssistant(repo, externalClient)
+        val events = assistant.askQuestionStream("Full summary of this video", ctx).toList()
+
+        assertEquals(2, seenBodies.size)
+        assertTrue(seenBodies[1].contains("\"detail\":\"low\""))
+        val completed = events.filterIsInstance<GeminiStreamEvent.Completed>().singleOrNull()
+        assertEquals("Full summary after recovery.", completed?.finalText)
+        assertTrue(events.filterIsInstance<GeminiStreamEvent.Error>().isEmpty())
+      } finally {
+        server.close()
+      }
+    }
+
+  @Test
+  fun `OpenAI insufficient_quota HTTP 429 stops immediately with clear billing vs ChatGPT Plus guidance`() =
+    runBlocking {
+      var requestCount = 0
+      val server = LocalStubHttpServer { _, _, _ ->
+        requestCount += 1
+        HttpResponseSpec(
+          statusLine = "HTTP/1.1 429 Too Many Requests",
+          contentType = "application/json",
+          body =
+            """{"error":{"message":"You exceeded your current quota, please check your plan and billing details.","type":"insufficient_quota","code":"insufficient_quota"}}""",
+        )
+      }
+
+      try {
+        val repo =
+          AiProviderConfigRepositoryImpl(
+            PreferenceDataStoreFactory.create(produceFile = { File(tempDir, "429_quota.preferences_pb") }),
+            cipher,
+          )
+        repo.saveProviderConfig(
+          provider = AiProvider.OPENAI,
+          apiKey = "sk-zero-quota",
+          modelName = "gpt-6-luna",
+          baseUrl = "${server.baseUrl}/v1",
+          activateProvider = true,
+        )
+
+        val assistant = GeminiVideoAssistant(repo, externalClient)
+        val events = assistant.askQuestionStream("Summarize this video", sampleContext).toList()
+        val err = events.filterIsInstance<GeminiStreamEvent.Error>().singleOrNull()
+        assertEquals(1, requestCount)
+        assertTrue(err != null)
+        assertTrue(err!!.message.contains("insufficient_quota"))
+        assertTrue(err.message.contains("ChatGPT Plus"))
+      } finally {
+        server.close()
+      }
+    }
+
+  @Test
+  fun `OpenAI HTTP 404 model_not_found falls back to available model and answers cleanly`() =
+    runBlocking {
+      val requestedBodies = mutableListOf<String>()
+      val server = LocalStubHttpServer { _, _, requestBody ->
+        requestedBodies.add(requestBody)
+        if (requestBody.contains("\"model\":\"gpt-6-luna\"")) {
+          HttpResponseSpec(
+            statusLine = "HTTP/1.1 404 Not Found",
+            contentType = "application/json",
+            body = """{"error":{"message":"The model `gpt-6-luna` does not exist","code":"model_not_found"}}""",
+          )
+        } else {
+          HttpResponseSpec(
+            statusLine = "HTTP/1.1 200 OK",
+            contentType = "text/event-stream",
+            body =
+              """
+              data: {"choices":[{"delta":{"content":"Answered via fallback model."}}]}
+
+              data: [DONE]
+
+              """.trimIndent(),
+          )
+        }
+      }
+
+      try {
+        val repo =
+          AiProviderConfigRepositoryImpl(
+            PreferenceDataStoreFactory.create(produceFile = { File(tempDir, "404_fallback.preferences_pb") }),
+            cipher,
+          )
+        repo.saveProviderConfig(
+          provider = AiProvider.OPENAI,
+          apiKey = "sk-model-fallback",
+          modelName = "gpt-6-luna",
+          baseUrl = "${server.baseUrl}/v1",
+          activateProvider = true,
+        )
+
+        val assistant = GeminiVideoAssistant(repo, externalClient)
+        val events = assistant.askQuestionStream("Explain video details", sampleContext).toList()
+        assertTrue(requestedBodies.size >= 2)
+        val completed = events.filterIsInstance<GeminiStreamEvent.Completed>().singleOrNull()
+        assertEquals("Answered via fallback model.", completed?.finalText)
+      } finally {
+        server.close()
+      }
+    }
+
+  @Test
+  fun `Storyboard sheet and transcript enrich detailed summary prompt while multi-turn history stays compact`() =
+    runBlocking {
+      val bodies = mutableListOf<String>()
+      val server = LocalStubHttpServer { _, _, requestBody ->
+        bodies.add(requestBody)
+        HttpResponseSpec(
+          statusLine = "HTTP/1.1 200 OK",
+          contentType = "text/event-stream",
+          body =
+            """
+            data: {"choices":[{"delta":{"content":"Detailed ocean summary."}}]}
+
+            data: [DONE]
+
+            """.trimIndent(),
+        )
+      }
+
+      try {
+        val sampler = com.example.ai.VideoFrameSampler(androidx.test.core.app.ApplicationProvider.getApplicationContext())
+        val f1 = android.graphics.Bitmap.createBitmap(160, 90, android.graphics.Bitmap.Config.ARGB_8888)
+        val f2 = android.graphics.Bitmap.createBitmap(160, 90, android.graphics.Bitmap.Config.ARGB_8888)
+        val f3 = android.graphics.Bitmap.createBitmap(160, 90, android.graphics.Bitmap.Config.ARGB_8888)
+        val frames =
+          listOf(
+            com.example.ai.SampledVideoFrame(4_000L, f1),
+            com.example.ai.SampledVideoFrame(45_000L, f2),
+            com.example.ai.SampledVideoFrame(95_000L, f3),
+          )
+        val sheet = sampler.createStoryboardSheet(frames)
+        assertTrue(sheet != null)
+        assertEquals(640, sheet!!.width)
+        assertEquals(360, sheet.height)
+
+        val richCtx =
+          sampleContext.copy(
+            capturedFrame = f2,
+            capturedFrames = frames,
+            storyboardSheet = sheet,
+            transcriptSummary = "[0:04] Welcome to the ocean.\n[1:35] Reefs heal over time.",
+            audioTracksSummary = "English (eng/2ch)",
+            subtitleTracksSummary = "English [External]",
+            activeBitrateKbps = 4200,
+          )
+
+        val prompt =
+          com.example.ai.AiPromptBuilder.buildContextPromptText(
+            "এই ভিডিওর পুরো সারমর্ম ও বিস্তারিত বলো",
+            richCtx,
+          )
+        assertTrue(prompt.contains("Attached Full-Timeline Storyboard Grid (3 chronological scenes)"))
+        assertTrue(prompt.contains("[Video Transcript / Subtitles]"))
+        assertTrue(prompt.contains("Audio Tracks: English (eng/2ch)"))
+        assertTrue(prompt.contains("Bitrate: 4200 kbps"))
+        assertTrue(prompt.contains("Analysis Depth:"))
+
+        val repo =
+          AiProviderConfigRepositoryImpl(
+            PreferenceDataStoreFactory.create(produceFile = { File(tempDir, "history_compact.preferences_pb") }),
+            cipher,
+          )
+        repo.saveProviderConfig(
+          provider = AiProvider.OPENAI,
+          apiKey = "sk-compact-hist",
+          modelName = "gpt-6-luna",
+          baseUrl = "${server.baseUrl}/v1",
+          activateProvider = true,
+        )
+
+        val assistant = GeminiVideoAssistant(repo, externalClient)
+        assistant.askQuestionStream("Summarize this video", richCtx).toList()
+        assistant.askQuestionStream("Follow up question", richCtx).toList()
+
+        assertEquals(2, bodies.size)
+        // Second turn's conversation history must not duplicate [Video Transcript / Subtitles] inside prior user turn
+        val secondBody = bodies[1]
+        val transcriptOccurrences = Regex("\\[Video Transcript / Subtitles\\]").findAll(secondBody).count()
+        assertEquals(1, transcriptOccurrences)
+      } finally {
+        server.close()
+      }
+    }
 }
 
 private data class HttpResponseSpec(
   val statusLine: String,
   val contentType: String,
   val body: String,
+  val extraHeaders: List<String> = emptyList(),
 )
 
 private class LocalStubHttpServer(
@@ -548,6 +793,9 @@ private class LocalStubHttpServer(
                 append("${resp.statusLine}\r\n")
                 append("Content-Type: ${resp.contentType}\r\n")
                 append("Content-Length: ${respBytes.size}\r\n")
+                resp.extraHeaders.forEach { headerLine ->
+                  append("$headerLine\r\n")
+                }
                 append("Connection: close\r\n")
                 append("\r\n")
               }
