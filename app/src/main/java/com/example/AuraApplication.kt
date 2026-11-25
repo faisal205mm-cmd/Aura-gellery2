@@ -9,7 +9,10 @@ import coil.decode.VideoFrameDecoder
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import com.example.player.AuraPlayerManager
+import com.example.player.AuraStreamHeaderRegistry
 import com.example.player.DeviceMemoryProfile
+import com.example.player.NetworkStreamResolver
+import com.example.player.WebStreamExtractor
 import dagger.Lazy
 import dagger.hilt.android.HiltAndroidApp
 import javax.inject.Inject
@@ -22,6 +25,13 @@ class AuraApplication : Application(), ImageLoaderFactory {
   @Inject lateinit var playerManagerLazy: Lazy<AuraPlayerManager>
 
   val memoryProfile: DeviceMemoryProfile by lazy { DeviceMemoryProfile.fromContext(this) }
+
+  override fun onCreate() {
+    super.onCreate()
+    val appCtx = applicationContext
+    NetworkStreamResolver.webSniffer = { url -> WebStreamExtractor.extract(appCtx, url) }
+    AuraStreamHeaderRegistry.cookiesProvider = { url -> WebStreamExtractor.cookiesForUrl(url) }
+  }
 
   @OptIn(ExperimentalCoroutinesApi::class)
   override fun newImageLoader(): ImageLoader {

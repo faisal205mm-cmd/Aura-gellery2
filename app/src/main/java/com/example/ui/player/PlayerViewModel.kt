@@ -13,6 +13,7 @@ import com.example.domain.model.SubtitleBackgroundStyle
 import com.example.domain.model.SubtitleFontSize
 import com.example.domain.model.SubtitleTextColor
 import com.example.domain.model.SubtitleTrackOption
+import com.example.domain.model.VideoItem
 import com.example.domain.model.VideoQualityOption
 import com.example.domain.model.VideoSourceType
 import com.example.domain.repository.PlaylistRepository
@@ -52,6 +53,7 @@ data class PlayerUiState(
   val isLoadingSource: Boolean = true,
   val subtitleFeedbackMessage: String? = null,
   val youTubePlayback: YouTubePlaybackState? = null,
+  val webPlayback: WebVideoPlaybackState? = null,
 )
 
 @HiltViewModel
@@ -70,11 +72,13 @@ constructor(
   private val isLoadingSource = MutableStateFlow(true)
   private val subtitleFeedbackMessage = MutableStateFlow<String?>(null)
   private val youTubePlayback = MutableStateFlow<YouTubePlaybackState?>(null)
+  private val webPlayback = MutableStateFlow<WebVideoPlaybackState?>(null)
   private var loadedKey: String? = null
   private var lastRequestVideoId: String? = null
   private var lastRequestPlaylistId: Long? = null
   private var lastRequestForceSw: Boolean = false
   private val autoRecoveredYouTubeIds = mutableSetOf<String>()
+  private val autoRecoveredWebStreamIds = mutableSetOf<String>()
   private var pollingJob: Job? = null
   private var loadJob: Job? = null
   private var lastPersistedAtMs: Long = 0L
@@ -83,20 +87,24 @@ constructor(
 
   val subtitleCues: StateFlow<List<Cue>> = playerManager.subtitleCues
 
+  private val webPlayersFlow =
+    combine(youTubePlayback, webPlayback) { yt, web -> yt to web }
+
   val uiState: StateFlow<PlayerUiState> =
     combine(
         playerManager.state,
         settingsRepository.settings,
         isLoadingSource,
         subtitleFeedbackMessage,
-        youTubePlayback,
-      ) { playback, settings, loading, subFeedback, ytPlayback ->
+        webPlayersFlow,
+      ) { playback, settings, loading, subFeedback, (ytPlayback, genericWebPlayback) ->
         PlayerUiState(
           playback = playback,
           settings = settings,
           isLoadingSource = loading,
           subtitleFeedbackMessage = subFeedback,
           youTubePlayback = ytPlayback,
+          webPlayback = genericWebPlayback,
         )
       }
       .stateIn(
@@ -120,19 +128,41 @@ constructor(
         val currentVideo = playbackState.currentVideo ?: return@collect
         if (
           currentVideo.sourceType == VideoSourceType.NETWORK_STREAM &&
-            YouTubeUrlParser.isYouTubeUrl(currentVideo.uri) &&
             youTubePlayback.value == null &&
-            isAutoRecoverableStreamError(err.errorCode) &&
-            autoRecoveredYouTubeIds.add(currentVideo.id)
+            webPlayback.value == null &&
+            isAutoRecoverableStreamError(err.errorCode)
         ) {
+          val isYt = YouTubeUrlParser.isYouTubeUrl(currentVideo.uri)
           val vid = lastRequestVideoId ?: currentVideo.id
-          loadAndPlay(
-            videoId = vid,
-            playlistId = lastRequestPlaylistId,
-            forceSoftwareDecoder = lastRequestForceSw || playerManager.isPreferringSoftwareDecoder(),
-            forceReResolve = true,
-            preferProxyFallback = true,
-          )
+          if (isYt && autoRecoveredYouTubeIds.add(currentVideo.id)) {
+            loadAndPlay(
+              videoId = vid,
+              playlistId = lastRequestPlaylistId,
+              forceSoftwareDecoder = lastRequestForceSw || playerManager.isPreferringSoftwareDecoder(),
+              forceReResolve = true,
+              preferProxyFallback = true,
+            )
+          } else if (!isYt) {
+            if (autoRecoveredWebStreamIds.add(currentVideo.id)) {
+              loadAndPlay(
+                videoId = vid,
+                playlistId = lastRequestPlaylistId,
+                forceSoftwareDecoder = lastRequestForceSw || playerManager.isPreferringSoftwareDecoder(),
+                forceReResolve = true,
+                preferProxyFallback = false,
+                preferWebSniff = true,
+              )
+            } else if (
+              currentVideo.uri.startsWith("http", ignoreCase = true) &&
+                (err.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
+                  err.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED ||
+                  err.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED ||
+                  err.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
+                  err.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED)
+            ) {
+              openWebPlayerFallback(currentVideo)
+            }
+          }
         }
       }
     }
@@ -157,6 +187,7 @@ constructor(
     forceSoftwareDecoder: Boolean = false,
     forceReResolve: Boolean = false,
     preferProxyFallback: Boolean = false,
+    preferWebSniff: Boolean = false,
   ) {
     val requestKey = "$videoId:${playlistId ?: -1L}:$forceSoftwareDecoder"
     lastRequestVideoId = videoId
@@ -165,7 +196,12 @@ constructor(
     val activePlayer = playerManager.currentPlayer
     val activeState = playerManager.state.value
     val activeYouTube = youTubePlayback.value
+    val activeWeb = webPlayback.value
     if (!forceReResolve && activeYouTube != null && activeYouTube.videoItem.id == videoId && loadedKey == requestKey) {
+      isLoadingSource.value = false
+      return
+    }
+    if (!forceReResolve && activeWeb != null && activeWeb.videoItem.id == videoId && loadedKey == requestKey) {
       isLoadingSource.value = false
       return
     }
@@ -181,6 +217,7 @@ constructor(
         (loadedKey == requestKey || playlistId == null)
     ) {
       youTubePlayback.value = null
+      webPlayback.value = null
       loadedKey = requestKey
       isLoadingSource.value = false
       startPolling()
@@ -188,6 +225,7 @@ constructor(
     }
     if (!forceReResolve) {
       autoRecoveredYouTubeIds.remove(videoId)
+      autoRecoveredWebStreamIds.remove(videoId)
       playerManager.clearFailedStreamUrls(videoId)
     }
     loadedKey = requestKey
@@ -221,6 +259,7 @@ constructor(
             val startVideo = finalQueue[startIndex]
             val parsedYouTube = YouTubeUrlParser.parse(startVideo.uri)
             youTubePlayback.value = null
+            webPlayback.value = null
 
             val failedUrls =
               if (forceReResolve) playerManager.getFailedStreamUrls(startVideo.id) else emptySet()
@@ -230,6 +269,7 @@ constructor(
                   rawUrl = startVideo.uri,
                   skipUrls = failedUrls,
                   preferProxyFallback = preferProxyFallback,
+                  preferWebSniff = preferWebSniff,
                 )
               } else {
                 null
@@ -256,6 +296,13 @@ constructor(
                 lastPlayedPositionMs =
                   if (urlStartMs > 0L) urlStartMs else startVideo.lastPlayedPositionMs,
               )
+
+            if (resolvedStream?.requiresWebPlayerFallback == true && parsedYouTube == null) {
+              withContext(Dispatchers.Main.immediate) {
+                openWebPlayerFallback(effectiveStartVideo)
+              }
+              return@launch
+            }
 
             val effectiveQueue =
               finalQueue.mapIndexed { idx, item ->
@@ -474,7 +521,7 @@ constructor(
   }
 
   fun onAppForegrounded() {
-    if (loadedKey != null && youTubePlayback.value == null) {
+    if (loadedKey != null && youTubePlayback.value == null && webPlayback.value == null) {
       startPolling()
     }
   }
@@ -482,9 +529,10 @@ constructor(
   fun onLeavePlayer(preservePlayer: Boolean = false) {
     pollingJob?.cancel()
     persistCurrentProgress()
-    if (youTubePlayback.value != null) {
+    if (youTubePlayback.value != null || webPlayback.value != null) {
       if (!preservePlayer) {
         youTubePlayback.value = null
+        webPlayback.value = null
         loadedKey = null
       }
       playerManager.setUiActive(false)
@@ -645,13 +693,17 @@ constructor(
   fun previous() = playerManager.previous()
 
   fun retry() {
+    if (webPlayback.value != null) {
+      retryWebPlayback()
+      return
+    }
     val activeVideo = playerManager.state.value.currentVideo
     val isNetworkStream = activeVideo?.sourceType == VideoSourceType.NETWORK_STREAM
     val isYouTubeStream = activeVideo != null && YouTubeUrlParser.isYouTubeUrl(activeVideo.uri)
     val needsReResolution =
       isNetworkStream &&
         (playerManager.currentPlayer?.mediaItemCount == 0 ||
-          (isYouTubeStream && playerManager.state.value.playerError != null))
+          playerManager.state.value.playerError != null)
     val vid = lastRequestVideoId ?: activeVideo?.id
     if (needsReResolution && vid != null) {
       loadedKey = null
@@ -661,10 +713,79 @@ constructor(
         forceSoftwareDecoder = lastRequestForceSw || playerManager.isPreferringSoftwareDecoder(),
         forceReResolve = true,
         preferProxyFallback = isYouTubeStream,
+        preferWebSniff = !isYouTubeStream,
       )
     } else {
       playerManager.retry()
     }
+  }
+
+  fun openWebPlayerFallback(explicitVideo: VideoItem? = null) {
+    val video = explicitVideo ?: playerManager.state.value.currentVideo ?: return
+    val parsed = YouTubeUrlParser.parse(video.uri)
+    if (parsed != null) {
+      openYouTubeWebFallback()
+      return
+    }
+    val pageUrl = video.uri.trim().takeIf { it.startsWith("http", ignoreCase = true) } ?: return
+    pollingJob?.cancel()
+    playerManager.releasePlayer()
+    youTubePlayback.value = null
+    webPlayback.value =
+      WebVideoPlaybackState(
+        videoItem = video,
+        pageUrl = pageUrl,
+        isBuffering = true,
+        isReady = false,
+        resolvedTitle = video.title,
+      )
+    isLoadingSource.value = false
+  }
+
+  fun onWebVideoReady(title: String?) {
+    val cleanTitle = title?.trim()?.takeIf { it.isNotBlank() }
+    webPlayback.update { current ->
+      current?.copy(
+        isReady = true,
+        isBuffering = false,
+        errorMessage = null,
+        resolvedTitle = cleanTitle ?: current.resolvedTitle,
+      )
+    }
+  }
+
+  fun onWebVideoError(message: String) {
+    webPlayback.update { current ->
+      current?.copy(
+        isBuffering = false,
+        errorMessage = message,
+      )
+    }
+  }
+
+  fun retryWebPlayback() {
+    webPlayback.update { current ->
+      current?.copy(
+        isBuffering = true,
+        isReady = false,
+        errorMessage = null,
+        reloadToken = current.reloadToken + 1,
+      )
+    }
+  }
+
+  fun retryNativeFromWebPlayer() {
+    val vid = webPlayback.value?.videoItem?.id ?: lastRequestVideoId ?: return
+    webPlayback.value = null
+    loadedKey = null
+    autoRecoveredWebStreamIds.remove(vid)
+    loadAndPlay(
+      videoId = vid,
+      playlistId = lastRequestPlaylistId,
+      forceSoftwareDecoder = true,
+      forceReResolve = true,
+      preferWebSniff = true,
+    )
   }
 
   fun openYouTubeWebFallback() {
@@ -672,6 +793,7 @@ constructor(
     val parsed = YouTubeUrlParser.parse(video.uri) ?: return
     pollingJob?.cancel()
     playerManager.releasePlayer()
+    webPlayback.value = null
     val resumeSec =
       when {
         parsed.startSeconds > 0L -> parsed.startSeconds
@@ -725,6 +847,15 @@ constructor(
         current?.copy(videoItem = current.videoItem.copy(isFavorite = nextFav))
       }
       viewModelScope.launch { toggleFavoriteUseCase(activeYt.videoItem.id, nextFav) }
+      return
+    }
+    val activeWeb = webPlayback.value
+    if (activeWeb != null) {
+      val nextFav = !activeWeb.videoItem.isFavorite
+      webPlayback.update { current ->
+        current?.copy(videoItem = current.videoItem.copy(isFavorite = nextFav))
+      }
+      viewModelScope.launch { toggleFavoriteUseCase(activeWeb.videoItem.id, nextFav) }
       return
     }
     val video = playerManager.state.value.currentVideo ?: return
