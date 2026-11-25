@@ -21,6 +21,7 @@ data class ResolvedNetworkStream(
   val resolvedDurationMs: Long = 0L,
   val isLive: Boolean = false,
   val subtitleTracks: List<ExternalSubtitleAttachment> = emptyList(),
+  val fallbackStreams: List<ResolvedNetworkStream> = emptyList(),
   val resolutionError: String? = null,
 )
 

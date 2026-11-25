@@ -20,7 +20,11 @@ object AuraStreamHeaderRegistry {
   private val headersByExactUrl = ConcurrentHashMap<String, Map<String, String>>()
   private val headersByHostSuffix = ConcurrentHashMap<String, Map<String, String>>()
 
-  fun registerStreamHeaders(urls: List<String>, headers: Map<String, String>) {
+  fun registerStreamHeaders(
+    urls: List<String>,
+    headers: Map<String, String>,
+    includeManifestHostSuffix: Boolean = false,
+  ) {
     if (headers.isEmpty()) return
     val cleanHeaders = LinkedHashMap<String, String>(headers.size)
     headers.forEach { (k, v) ->
@@ -34,7 +38,7 @@ object AuraStreamHeaderRegistry {
       if (url.isNotBlank()) {
         headersByExactUrl[url] = cleanHeaders
         val host = extractHost(url)
-        if (host != null && isAdaptiveSegmentHost(host)) {
+        if (host != null && (includeManifestHostSuffix || isAdaptiveSegmentHost(host))) {
           headersByHostSuffix[canonicalSuffixForHost(host)] = cleanHeaders
         }
       }
@@ -64,7 +68,9 @@ object AuraStreamHeaderRegistry {
   private fun isAdaptiveSegmentHost(host: String): Boolean =
     host.endsWith("googlevideo.com") ||
       host.endsWith("youtube.com") ||
-      host.endsWith("ytimg.com")
+      host.endsWith("ytimg.com") ||
+      host.contains("piped") ||
+      host.contains("invidious")
 
   private fun canonicalSuffixForHost(host: String): String =
     when {

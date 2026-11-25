@@ -101,7 +101,7 @@ fun NetworkStreamScreen(
               style = MaterialTheme.typography.headlineSmall,
             )
             Text(
-              text = "HTTP, HTTPS, HLS (.m3u8) & DASH (.mpd)",
+              text = "YouTube, HTTP, HTTPS, HLS (.m3u8) & DASH (.mpd)",
               style = MaterialTheme.typography.labelMedium,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -377,7 +377,7 @@ fun NetworkStreamScreen(
               icon = Icons.Rounded.RssFeed,
               title = "No Recent Network Streams",
               subtitle =
-                "Paste an HTTP, HTTPS, HLS (.m3u8), or DASH (.mpd) link above to play it directly without downloading the video to RAM.",
+                "Paste a YouTube, HTTP, HTTPS, HLS (.m3u8), or DASH (.mpd) link above to stream it directly with SW decoder.",
               modifier = Modifier.testTag("network_streams_empty_state"),
             )
           }

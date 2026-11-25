@@ -49,6 +49,7 @@ object YouTubeUrlParser {
       "m.youtube.com",
       "music.youtube.com",
       "gaming.youtube.com",
+      "studio.youtube.com",
       "youtu.be",
       "www.youtu.be",
       "youtube-nocookie.com",
@@ -82,7 +83,14 @@ object YouTubeUrlParser {
         trimmed
       }
 
-    val uri = runCatching { URI(withScheme) }.getOrNull() ?: return null
+    val safeUriString =
+      withScheme
+        .replace("|", "%7C")
+        .replace("[", "%5B")
+        .replace("]", "%5D")
+        .replace("{", "%7B")
+        .replace("}", "%7D")
+    val uri = runCatching { URI(safeUriString) }.getOrNull() ?: return null
     val scheme = uri.scheme?.lowercase() ?: return null
     if (scheme != "http" && scheme != "https") return null
 
@@ -105,7 +113,8 @@ object YouTubeUrlParser {
       videoId = pathSegments.firstOrNull()
     } else {
       when (pathSegments.firstOrNull()?.lowercase()) {
-        "watch" -> videoId = queryParams["v"] ?: pathSegments.getOrNull(1)
+        "watch" -> videoId = queryParams["v"] ?: queryParams["vi"] ?: pathSegments.getOrNull(1)
+        "video",
         "shorts",
         "live",
         "embed",
@@ -122,7 +131,7 @@ object YouTubeUrlParser {
           }
         }
         else -> {
-          videoId = queryParams["v"]
+          videoId = queryParams["v"] ?: queryParams["vi"]
         }
       }
     }

@@ -203,6 +203,7 @@ constructor(
   private val streamMimeOverrides = mutableMapOf<String, String>()
   private val streamAudioUriOverrides = mutableMapOf<String, String>()
   private val streamAudioMimeOverrides = mutableMapOf<String, String>()
+  private val streamFallbackQueues = mutableMapOf<String, ArrayDeque<ResolvedNetworkStream>>()
   private val attemptedStreamMimeFallbacks = mutableMapOf<String, MutableSet<String>>()
   private val parsedCuesBySubtitleUri = LinkedHashMap<String, List<TimedTextCue>>(8, 0.75f, true)
   private val delayedCueQueue = DelayedCueQueue()
@@ -479,6 +480,38 @@ constructor(
         val containerMime =
           snapshot.containerMimeType
             ?: itemMime?.takeIf { AviContainerInspector.isContainerMimeType(it) }
+
+        val isStreamRecoverableError =
+          error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
+            error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
+            error.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED ||
+            error.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED ||
+            error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
+            error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+            error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
+            error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED
+
+        if (
+          isStreamRecoverableError &&
+            currentVideo != null &&
+            currentVideo.sourceType == VideoSourceType.NETWORK_STREAM &&
+            currentId != null
+        ) {
+          val fallbackQueue = streamFallbackQueues[currentId]
+          val nextStream = if (!fallbackQueue.isNullOrEmpty()) fallbackQueue.removeFirst() else null
+          if (nextStream != null && nextStream.resolvedUrl.isNotBlank()) {
+            applyResolvedStreamOverride(currentId, nextStream)
+            updatePlaybackState {
+              it.copy(
+                streamProtocolBadge = resolveProtocolBadge(currentVideo),
+                containerMimeType = nextStream.containerMimeType ?: it.containerMimeType,
+              )
+            }
+            logDiagnosticSnapshot("streamFallback:${nextStream.containerMimeType ?: "auto"}")
+            rebuildAndPrepareCurrentQueue(resumePosMs = snapshot.currentPositionMs)
+            return
+          }
+        }
 
         val isStreamParsingError =
           error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
@@ -829,28 +862,13 @@ constructor(
     streamMimeOverrides.clear()
     streamAudioUriOverrides.clear()
     streamAudioMimeOverrides.clear()
+    streamFallbackQueues.clear()
     attemptedStreamMimeFallbacks.clear()
     AuraStreamHeaderRegistry.clear()
     streamOverrides.forEach { (id, resolved) ->
-      if (resolved.resolvedUrl.isNotBlank()) {
-        streamUriOverrides[id] = resolved.resolvedUrl
-      }
-      if (!resolved.media3MimeType.isNullOrBlank()) {
-        streamMimeOverrides[id] = resolved.media3MimeType
-      }
-      if (!resolved.companionAudioUrl.isNullOrBlank()) {
-        streamAudioUriOverrides[id] = resolved.companionAudioUrl
-      }
-      if (!resolved.companionAudioMimeType.isNullOrBlank()) {
-        streamAudioMimeOverrides[id] = resolved.companionAudioMimeType
-      }
-      if (resolved.requestHeaders.isNotEmpty()) {
-        val urls =
-          listOfNotNull(
-            resolved.resolvedUrl.takeIf { it.isNotBlank() },
-            resolved.companionAudioUrl?.takeIf { it.isNotBlank() },
-          )
-        AuraStreamHeaderRegistry.registerStreamHeaders(urls, resolved.requestHeaders)
+      applyResolvedStreamOverride(id, resolved)
+      if (resolved.fallbackStreams.isNotEmpty()) {
+        streamFallbackQueues[id] = ArrayDeque(resolved.fallbackStreams)
       }
     }
 
@@ -1602,6 +1620,7 @@ constructor(
       streamMimeOverrides.clear()
       streamAudioUriOverrides.clear()
       streamAudioMimeOverrides.clear()
+      streamFallbackQueues.clear()
       attemptedStreamMimeFallbacks.clear()
       AuraStreamHeaderRegistry.clear()
     }
@@ -1687,6 +1706,44 @@ constructor(
         durationMs = lastTrackedDurationMs.coerceAtLeast(0L),
       )
     )
+  }
+
+  private fun applyResolvedStreamOverride(id: String, resolved: ResolvedNetworkStream) {
+    if (resolved.resolvedUrl.isNotBlank()) {
+      streamUriOverrides[id] = resolved.resolvedUrl
+    } else {
+      streamUriOverrides.remove(id)
+    }
+    if (!resolved.media3MimeType.isNullOrBlank()) {
+      streamMimeOverrides[id] = resolved.media3MimeType
+    } else {
+      streamMimeOverrides.remove(id)
+    }
+    if (!resolved.companionAudioUrl.isNullOrBlank()) {
+      streamAudioUriOverrides[id] = resolved.companionAudioUrl
+    } else {
+      streamAudioUriOverrides.remove(id)
+    }
+    if (!resolved.companionAudioMimeType.isNullOrBlank()) {
+      streamAudioMimeOverrides[id] = resolved.companionAudioMimeType
+    } else {
+      streamAudioMimeOverrides.remove(id)
+    }
+    if (resolved.requestHeaders.isNotEmpty()) {
+      val urls =
+        listOfNotNull(
+          resolved.resolvedUrl.takeIf { it.isNotBlank() },
+          resolved.companionAudioUrl?.takeIf { it.isNotBlank() },
+        )
+      val includeManifestHost =
+        resolved.media3MimeType == MimeTypes.APPLICATION_M3U8 ||
+          resolved.media3MimeType == MimeTypes.APPLICATION_MPD
+      AuraStreamHeaderRegistry.registerStreamHeaders(
+        urls = urls,
+        headers = resolved.requestHeaders,
+        includeManifestHostSuffix = includeManifestHost,
+      )
+    }
   }
 
   private fun resolveProtocolBadge(video: VideoItem?): String? {

@@ -532,6 +532,12 @@ class NetworkStreamingEngineTest {
       YouTubeUrlParser.parse("https://www.youtube.com/attribution_link?u=%2Fwatch%3Fv%3DAttribId999")
     assertEquals("AttribId999", attribution?.videoId)
 
+    val studio = YouTubeUrlParser.parse("https://studio.youtube.com/video/StudioVid12/edit")
+    assertEquals("StudioVid12", studio?.videoId)
+
+    val withPipes = YouTubeUrlParser.parse("https://www.youtube.com/watch?v=PipeVid1234&ab_channel=A|B")
+    assertEquals("PipeVid1234", withPipes?.videoId)
+
     assertNull(YouTubeUrlParser.parse("https://www.youtube.com/@SomeChannel"))
     assertNull(YouTubeUrlParser.parse("https://vimeo.com/12345678"))
     assertNull(YouTubeUrlParser.parse(""))
@@ -695,6 +701,75 @@ class NetworkStreamingEngineTest {
     assertEquals("https://rr1.googlevideo.com/audio128.m4a", picked?.companionAudioUrl)
     assertEquals(185_000L, picked?.resolvedDurationMs)
     assertEquals("YouTubeTestClient/1.0", picked?.requestHeaders?.get("User-Agent"))
+    // Also collects progressive fallback candidate so ExoPlayer can fail over automatically
+    assertEquals(1, picked?.fallbackStreams?.size)
+    assertEquals("https://rr1.googlevideo.com/progressive360.mp4", picked?.fallbackStreams?.first()?.resolvedUrl)
+  }
+
+  @Test
+  fun `YouTubeStreamResolver prefers SW-friendly H264 and VP9 codecs over AV1 and keeps fallbackStreams`() {
+    val codecOrderJson =
+      JSONObject().apply {
+        put("playabilityStatus", JSONObject().apply { put("status", "OK") })
+        put(
+          "videoDetails",
+          JSONObject().apply {
+            put("title", "SW Codec Priority")
+            put("lengthSeconds", "60")
+          },
+        )
+        put(
+          "streamingData",
+          JSONObject().apply {
+            put(
+              "adaptiveFormats",
+              JSONArray().apply {
+                put(
+                  JSONObject().apply {
+                    put("itag", 399)
+                    put("url", "https://rr1.googlevideo.com/video1080_av1.mp4")
+                    put("mimeType", "video/mp4; codecs=\"av01.0.08M.08\"")
+                    put("width", 1920)
+                    put("height", 1080)
+                    put("bitrate", 2500000)
+                  },
+                )
+                put(
+                  JSONObject().apply {
+                    put("itag", 248)
+                    put("url", "https://rr1.googlevideo.com/video1080_vp9.webm")
+                    put("mimeType", "video/webm; codecs=\"vp9\"")
+                    put("width", 1920)
+                    put("height", 1080)
+                    put("bitrate", 2400000)
+                  },
+                )
+                put(
+                  JSONObject().apply {
+                    put("itag", 140)
+                    put("url", "https://rr1.googlevideo.com/audio_default.m4a")
+                    put("mimeType", "audio/mp4; codecs=\"mp4a.40.2\"")
+                    put("bitrate", 128000)
+                    put("audioChannels", 2)
+                  },
+                )
+              },
+            )
+          },
+        )
+      }
+
+    val parsed = YouTubeStreamResolver.parsePlayerResponseJson("SwTest1", codecOrderJson)
+    val resolved =
+      YouTubeStreamResolver.pickFirstReachableStream(
+        originalUrl = "https://youtube.com/watch?v=SwTest1",
+        parsed = parsed,
+        headers = emptyMap(),
+      ) { _, _, _ -> true }
+
+    assertNotNull(resolved)
+    assertEquals("https://rr1.googlevideo.com/video1080_vp9.webm", resolved?.resolvedUrl)
+    assertEquals("https://rr1.googlevideo.com/video1080_av1.mp4", resolved?.fallbackStreams?.first()?.resolvedUrl)
   }
 
   private suspend fun awaitPlayerUiState(

@@ -59,9 +59,16 @@ object NetworkStreamUrlValidator {
         trimmedInput
       }
 
+    val uriInput =
+      trimmed
+        .replace("|", "%7C")
+        .replace("[", "%5B")
+        .replace("]", "%5D")
+        .replace("{", "%7B")
+        .replace("}", "%7D")
     val uri =
       try {
-        URI(trimmed)
+        URI(uriInput)
       } catch (_: Exception) {
         return StreamUrlValidationResult.Invalid("Invalid URL syntax. Example: https://example.com/stream.m3u8")
       }
