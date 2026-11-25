@@ -975,6 +975,525 @@ class NetworkStreamingEngineTest {
       }
     }
 
+  @Test
+  fun `YouTubeStreamResolver deep probe rejects HLS 200 manifests whose segments 403 and rejects HTML 200`() {
+    val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+    val port = server.localPort
+    val acceptThread =
+      thread(start = true, isDaemon = true) {
+        while (!server.isClosed) {
+          val socket = runCatching { server.accept() }.getOrNull() ?: break
+          runCatching {
+            socket.use { s ->
+              val reader = BufferedReader(InputStreamReader(s.getInputStream()))
+              val requestLine = reader.readLine().orEmpty()
+              while (true) {
+                val line = reader.readLine() ?: break
+                if (line.isEmpty()) break
+              }
+              val path = requestLine.split(" ").getOrNull(1).orEmpty()
+              val out = s.getOutputStream()
+              when (path) {
+                "/master-403.m3u8" -> {
+                  val body = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\n/variant-403.m3u8\n"
+                  out.write("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body".toByteArray())
+                }
+                "/variant-403.m3u8" -> {
+                  val body = "#EXTM3U\n#EXTINF:5.0,\n/seg-403.ts\n"
+                  out.write("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body".toByteArray())
+                }
+                "/seg-403.ts" -> {
+                  out.write("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                }
+                "/master-ok.m3u8" -> {
+                  val body = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\n/variant-ok.m3u8\n"
+                  out.write("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body".toByteArray())
+                }
+                "/variant-ok.m3u8" -> {
+                  val body = "#EXTM3U\n#EXTINF:5.0,\n/seg-ok.ts\n"
+                  out.write("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body".toByteArray())
+                }
+                "/seg-ok.ts" -> {
+                  val bytes = ByteArray(188) { 0x47.toByte() }
+                  out.write("HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n".toByteArray())
+                  out.write(bytes)
+                }
+                "/html-200.mp4" -> {
+                  val body = "<!doctype html><html><body>Access Denied</body></html>"
+                  out.write("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body".toByteArray())
+                }
+                else -> {
+                  out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                }
+              }
+              out.flush()
+            }
+          }
+        }
+      }
+
+    try {
+      assertFalse(
+        YouTubeStreamResolver.verifyStreamReachable(
+          url = "http://127.0.0.1:$port/master-403.m3u8",
+          headers = emptyMap(),
+          isManifest = true,
+        )
+      )
+      assertTrue(
+        YouTubeStreamResolver.verifyStreamReachable(
+          url = "http://127.0.0.1:$port/master-ok.m3u8",
+          headers = emptyMap(),
+          isManifest = true,
+        )
+      )
+      assertFalse(
+        YouTubeStreamResolver.verifyStreamReachable(
+          url = "http://127.0.0.1:$port/html-200.mp4",
+          headers = emptyMap(),
+          isManifest = false,
+        )
+      )
+    } finally {
+      server.close()
+      acceptThread.join(1_000L)
+    }
+  }
+
+  @Test
+  fun `YouTubeStreamResolver honors skipUrls and PlaybackErrorClassifier makes YouTube 403 retryable`() {
+    val playerJson =
+      JSONObject().apply {
+        put("playabilityStatus", JSONObject().apply { put("status", "OK") })
+        put("videoDetails", JSONObject().apply { put("title", "Skip Test"); put("lengthSeconds", "90") })
+        put(
+          "streamingData",
+          JSONObject().apply {
+            put("hlsManifestUrl", "https://manifest.googlevideo.com/api/manifest/hls_variant/master.m3u8")
+            put(
+              "formats",
+              JSONArray().apply {
+                put(
+                  JSONObject().apply {
+                    put("itag", 18)
+                    put("url", "https://rr2.googlevideo.com/working360.mp4")
+                    put("mimeType", "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"")
+                    put("width", 640)
+                    put("height", 360)
+                    put("bitrate", 650000)
+                    put("audioChannels", 2)
+                  },
+                )
+              },
+            )
+          },
+        )
+      }
+
+    val parsed = YouTubeStreamResolver.parsePlayerResponseJson("SkipId1", playerJson)
+    val picked =
+      YouTubeStreamResolver.pickFirstReachableStream(
+        originalUrl = "https://youtube.com/watch?v=SkipId1",
+        parsed = parsed,
+        headers = emptyMap(),
+        skipUrls = setOf("https://manifest.googlevideo.com/api/manifest/hls_variant/master.m3u8"),
+      ) { _, _, _ -> true }
+
+    assertNotNull(picked)
+    assertEquals("https://rr2.googlevideo.com/working360.mp4", picked?.resolvedUrl)
+
+    val dataSpec = DataSpec.Builder().setUri(Uri.parse("https://rr1.googlevideo.com/videoplayback")).build()
+    val err403 =
+      PlaybackException(
+        "403",
+        HttpDataSource.InvalidResponseCodeException(403, "Forbidden", null, emptyMap(), dataSpec, ByteArray(0)),
+        PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
+      )
+    val nonYt403 = PlaybackErrorClassifier.classify(err403, null, false, true, isYouTubeStream = false)
+    assertFalse(nonYt403.appError.isRetryable)
+
+    val yt403 = PlaybackErrorClassifier.classify(err403, null, false, true, isYouTubeStream = true)
+    assertTrue(yt403.appError.isRetryable)
+  }
+
+  @Test
+  fun `PlayerViewModel automatically re-resolves YouTube stream via proxy fallback on HTTP 403 in SW mode`() =
+    runBlocking {
+      try {
+        val youtubeVideo =
+          VideoItem(
+            id = "yt_403_recover",
+            uri = "https://www.youtube.com/watch?v=Recover403",
+            title = "YouTube (Recover403)",
+            folderName = "YouTube",
+            durationMs = 0L,
+            width = 0,
+            height = 0,
+            sizeBytes = 0L,
+            mimeType = "video/youtube",
+            sourceType = VideoSourceType.NETWORK_STREAM,
+            dateAddedMs = 1100L,
+          )
+        database.videoDao().upsertVideo(
+          com.example.database.entity.VideoEntity(
+            id = youtubeVideo.id,
+            uri = youtubeVideo.uri,
+            title = youtubeVideo.title,
+            folderName = youtubeVideo.folderName,
+            durationMs = youtubeVideo.durationMs,
+            width = youtubeVideo.width,
+            height = youtubeVideo.height,
+            sizeBytes = youtubeVideo.sizeBytes,
+            mimeType = youtubeVideo.mimeType,
+            sourceType = youtubeVideo.sourceType.name,
+            dateAddedMs = youtubeVideo.dateAddedMs,
+          )
+        )
+
+        val badUrl = "https://rr1.googlevideo.com/forbidden.mp4"
+        val goodUrl = "https://piped.example.org/recovered.m3u8"
+        var capturedSkipUrls: Set<String> = emptySet()
+        var capturedPreferProxy = false
+
+        NetworkStreamResolver.youtubeRetryResolverOverrideForTest = { originalUrl, skipUrls, preferProxy ->
+          if (!preferProxy) {
+            ResolvedNetworkStream(
+              originalUrl = originalUrl,
+              resolvedUrl = badUrl,
+              media3MimeType = null,
+              containerMimeType = "video/mp4",
+              resolvedTitle = "Recovered YouTube Video",
+            )
+          } else {
+            capturedSkipUrls = skipUrls
+            capturedPreferProxy = preferProxy
+            ResolvedNetworkStream(
+              originalUrl = originalUrl,
+              resolvedUrl = goodUrl,
+              media3MimeType = MimeTypes.APPLICATION_M3U8,
+              containerMimeType = MimeTypes.APPLICATION_M3U8,
+              resolvedTitle = "Recovered YouTube Video",
+            )
+          }
+        }
+
+        val playlistRepo =
+          PlaylistRepositoryImpl(
+            playlistDao = database.playlistDao(),
+            errorHandler = ErrorHandler(),
+            ioDispatcher = Dispatchers.Unconfined,
+          )
+        val vm =
+          PlayerViewModel(
+            playerManager = playerManager,
+            videoRepository = repository,
+            playlistRepository = playlistRepo,
+            settingsRepository = FakeStreamSettingsRepository(),
+            externalSubtitleDiscovery =
+              ExternalSubtitleDiscovery(context, database.externalSubtitleDao()),
+            savePlaybackProgressUseCase = SavePlaybackProgressUseCase(repository),
+            toggleFavoriteUseCase = ToggleFavoriteUseCase(repository),
+          )
+
+        vm.loadAndPlay(youtubeVideo.id, playlistId = null, forceSoftwareDecoder = true)
+
+        val initialLoaded =
+          awaitPlayerUiState(vm) { state ->
+            !state.isLoadingSource && state.playback.currentVideo?.id == youtubeVideo.id
+          }
+        assertEquals("YouTube", initialLoaded.playback.streamProtocolBadge)
+
+        val dataSpec = DataSpec.Builder().setUri(Uri.parse(badUrl)).build()
+        val err403 =
+          PlaybackException(
+            "403",
+            HttpDataSource.InvalidResponseCodeException(403, "Forbidden", null, emptyMap(), dataSpec, ByteArray(0)),
+            PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
+          )
+        playerManager.dispatchPlayerErrorForTest(err403)
+
+        val recovered =
+          awaitPlayerUiState(vm) { state ->
+            !state.isLoadingSource &&
+              capturedPreferProxy &&
+              state.playback.streamProtocolBadge == "YouTube • HLS"
+          }
+
+        assertTrue(capturedPreferProxy)
+        assertTrue(badUrl in capturedSkipUrls)
+        assertNull(recovered.youTubePlayback)
+        assertNull(recovered.playback.playerError)
+        assertEquals(DecoderMode.SOFTWARE_FALLBACK, recovered.playback.decoderMode)
+        assertEquals("YouTube • HLS", recovered.playback.streamProtocolBadge)
+      } finally {
+        NetworkStreamResolver.youtubeRetryResolverOverrideForTest = null
+      }
+    }
+
+  @Test
+  fun `NetworkStreamUrlValidator and YouTubeUrlParser extract embedded URLs from pasted share text`() {
+    val ytShare =
+      NetworkStreamUrlValidator.validate("Watch this clip: https://youtu.be/dQw4w9WgXcQ?t=15!")
+    assertTrue(ytShare is StreamUrlValidationResult.Valid)
+    ytShare as StreamUrlValidationResult.Valid
+    assertEquals(StreamProtocol.YOUTUBE, ytShare.protocol)
+    assertEquals("dQw4w9WgXcQ", YouTubeUrlParser.parse("Check out https://youtu.be/dQw4w9WgXcQ")?.videoId)
+
+    val hlsShare =
+      NetworkStreamUrlValidator.validate("Cool live stream -> https://cdn.example.com/live.m3u8)")
+    assertTrue(hlsShare is StreamUrlValidationResult.Valid)
+    hlsShare as StreamUrlValidationResult.Valid
+    assertEquals(StreamProtocol.HLS, hlsShare.protocol)
+    assertEquals("https://cdn.example.com/live.m3u8", hlsShare.normalizedUrl)
+
+    // Genuine malformed URL starting with http/https containing whitespace remains Invalid
+    assertTrue(NetworkStreamUrlValidator.validate("https://example.com/has space.mp4") is StreamUrlValidationResult.Invalid)
+  }
+
+  @Test
+  fun `NetworkStreamResolver ignores 404 error HTML, strips UTF-8 BOM, and supports reversed og video`() =
+    runBlocking {
+      val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+      val port = server.localPort
+      val acceptThread =
+        thread(start = true, isDaemon = true) {
+          while (!server.isClosed) {
+            val socket = runCatching { server.accept() }.getOrNull() ?: break
+            runCatching {
+              socket.use { s ->
+                val reader = BufferedReader(InputStreamReader(s.getInputStream()))
+                val requestLine = reader.readLine().orEmpty()
+                while (true) {
+                  val headerLine = reader.readLine() ?: break
+                  if (headerLine.isEmpty()) break
+                }
+                val path = requestLine.split(" ").getOrNull(1).orEmpty()
+                val out = s.getOutputStream()
+                when (path) {
+                  "/error-404" -> {
+                    val body =
+                      "<html><body><video src=\"http://127.0.0.1:$port/fake.mp4\"></video></body></html>"
+                    out.write(
+                      "HTTP/1.1 404 Not Found\r\nContent-Type: text/html\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+                        .toByteArray()
+                    )
+                  }
+                  "/bom-hls" -> {
+                    val bodyBytes = "\uFEFF#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:5.0,\nseg0.ts\n".toByteArray(Charsets.UTF_8)
+                    out.write(
+                      "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${bodyBytes.size}\r\nConnection: close\r\n\r\n"
+                        .toByteArray()
+                    )
+                    out.write(bodyBytes)
+                  }
+                  "/bom-mpd" -> {
+                    val bodyBytes =
+                      "\uFEFF<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\"><Period/></MPD>".toByteArray(Charsets.UTF_8)
+                    out.write(
+                      "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${bodyBytes.size}\r\nConnection: close\r\n\r\n"
+                        .toByteArray()
+                    )
+                    out.write(bodyBytes)
+                  }
+                  "/og-reversed" -> {
+                    val body =
+                      "<html><head><meta content=\"http://127.0.0.1:$port/resolved.mp4\" property=\"og:video\"></head></html>"
+                    out.write(
+                      "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+                        .toByteArray()
+                    )
+                  }
+                  else -> {
+                    out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                  }
+                }
+                out.flush()
+              }
+            }
+          }
+        }
+
+      try {
+        val notFound = NetworkStreamResolver.resolve("http://127.0.0.1:$port/error-404")
+        assertEquals("http://127.0.0.1:$port/error-404", notFound.resolvedUrl)
+
+        val bomHls = NetworkStreamResolver.resolve("http://127.0.0.1:$port/bom-hls")
+        assertEquals(MimeTypes.APPLICATION_M3U8, bomHls.media3MimeType)
+
+        val bomMpd = NetworkStreamResolver.resolve("http://127.0.0.1:$port/bom-mpd")
+        assertEquals(MimeTypes.APPLICATION_MPD, bomMpd.media3MimeType)
+
+        val ogReversed = NetworkStreamResolver.resolve("http://127.0.0.1:$port/og-reversed")
+        assertEquals("http://127.0.0.1:$port/resolved.mp4", ogReversed.resolvedUrl)
+      } finally {
+        server.close()
+        acceptThread.join(1_000L)
+      }
+    }
+
+  @Test
+  fun `YouTubeStreamResolver verifyStreamReachable falls back to second HLS variant when first returns 403`() {
+    val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+    val port = server.localPort
+    val acceptThread =
+      thread(start = true, isDaemon = true) {
+        while (!server.isClosed) {
+          val socket = runCatching { server.accept() }.getOrNull() ?: break
+          runCatching {
+            socket.use { s ->
+              val reader = BufferedReader(InputStreamReader(s.getInputStream()))
+              val requestLine = reader.readLine().orEmpty()
+              while (true) {
+                val line = reader.readLine() ?: break
+                if (line.isEmpty()) break
+              }
+              val path = requestLine.split(" ").getOrNull(1).orEmpty()
+              val out = s.getOutputStream()
+              when (path) {
+                "/master-multi.m3u8" -> {
+                  val body =
+                    "#EXTM3U\n" +
+                      "#EXT-X-STREAM-INF:BANDWIDTH=2000000\n/variant-1.m3u8\n" +
+                      "#EXT-X-STREAM-INF:BANDWIDTH=800000\n/variant-2.m3u8\n"
+                  out.write(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+                      .toByteArray()
+                  )
+                }
+                "/variant-1.m3u8" -> {
+                  out.write("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                }
+                "/variant-2.m3u8" -> {
+                  val body = "#EXTM3U\n#EXTINF:5.0,\n/seg-2.ts\n"
+                  out.write(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+                      .toByteArray()
+                  )
+                }
+                "/seg-2.ts" -> {
+                  val bytes = ByteArray(188) { 0x47.toByte() }
+                  out.write(
+                    "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+                      .toByteArray()
+                  )
+                  out.write(bytes)
+                }
+                else -> {
+                  out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                }
+              }
+              out.flush()
+            }
+          }
+        }
+      }
+
+    try {
+      assertTrue(
+        YouTubeStreamResolver.verifyStreamReachable(
+          url = "http://127.0.0.1:$port/master-multi.m3u8",
+          headers = emptyMap(),
+          isManifest = true,
+        )
+      )
+    } finally {
+      server.close()
+      acceptThread.join(1_000L)
+    }
+  }
+
+  @Test
+  fun `PlayerViewModel stops spinner on resolver exception, re-resolves stale error, and forces SW on NETWORK_STREAM`() =
+    runBlocking {
+      try {
+        val httpStream =
+          VideoItem(
+            id = "http_recover_1",
+            uri = "https://cdn.example.com/live/stream.m3u8",
+            title = "Live Test",
+            folderName = "cdn.example.com",
+            durationMs = 0L,
+            width = 0,
+            height = 0,
+            sizeBytes = 0L,
+            mimeType = MimeTypes.APPLICATION_M3U8,
+            sourceType = VideoSourceType.NETWORK_STREAM,
+            dateAddedMs = 1200L,
+          )
+        database.videoDao().upsertVideo(
+          com.example.database.entity.VideoEntity(
+            id = httpStream.id,
+            uri = httpStream.uri,
+            title = httpStream.title,
+            folderName = httpStream.folderName,
+            durationMs = httpStream.durationMs,
+            width = httpStream.width,
+            height = httpStream.height,
+            sizeBytes = httpStream.sizeBytes,
+            mimeType = httpStream.mimeType,
+            sourceType = httpStream.sourceType.name,
+            dateAddedMs = httpStream.dateAddedMs,
+          )
+        )
+
+        var shouldThrow = true
+        NetworkStreamResolver.resolverOverrideForTest = { originalUrl ->
+          if (shouldThrow) {
+            throw java.io.IOException("Simulated resolver timeout")
+          }
+          ResolvedNetworkStream(
+            originalUrl = originalUrl,
+            resolvedUrl = originalUrl,
+            media3MimeType = MimeTypes.APPLICATION_M3U8,
+            containerMimeType = MimeTypes.APPLICATION_M3U8,
+          )
+        }
+
+        val playlistRepo =
+          PlaylistRepositoryImpl(
+            playlistDao = database.playlistDao(),
+            errorHandler = ErrorHandler(),
+            ioDispatcher = Dispatchers.Unconfined,
+          )
+        val settingsRepo = FakeStreamSettingsRepository()
+        // Explicitly disable preferSoftwareDecoder in user settings to verify NETWORK_STREAM still enforces SW
+        settingsRepo.setPreferSoftwareDecoder(false)
+
+        val vm =
+          PlayerViewModel(
+            playerManager = playerManager,
+            videoRepository = repository,
+            playlistRepository = playlistRepo,
+            settingsRepository = settingsRepo,
+            externalSubtitleDiscovery =
+              ExternalSubtitleDiscovery(context, database.externalSubtitleDao()),
+            savePlaybackProgressUseCase = SavePlaybackProgressUseCase(repository),
+            toggleFavoriteUseCase = ToggleFavoriteUseCase(repository),
+          )
+
+        vm.loadAndPlay(httpStream.id, playlistId = null, forceSoftwareDecoder = false)
+        val errored =
+          awaitPlayerUiState(vm) {
+            !it.isLoadingSource && it.playback.playerError != null
+          }
+        assertFalse(errored.isLoadingSource)
+        assertEquals("Stream Unavailable", errored.playback.errorTitle)
+
+        // Now resolver succeeds; re-calling loadAndPlay with same args must re-resolve instead of returning stale error
+        shouldThrow = false
+        vm.loadAndPlay(httpStream.id, playlistId = null, forceSoftwareDecoder = false)
+        val recovered =
+          awaitPlayerUiState(vm) {
+            !it.isLoadingSource && it.playback.playerError == null && it.playback.currentVideo?.id == httpStream.id
+          }
+        assertNull(recovered.playback.playerError)
+        assertEquals(DecoderMode.SOFTWARE_FALLBACK, recovered.playback.decoderMode)
+        assertEquals("HLS", recovered.playback.streamProtocolBadge)
+      } finally {
+        NetworkStreamResolver.resolverOverrideForTest = null
+      }
+    }
+
   private class FakeStreamSettingsRepository : SettingsRepository {
     private val flow = MutableStateFlow(PlaybackSettings())
     override val settings: Flow<PlaybackSettings> = flow

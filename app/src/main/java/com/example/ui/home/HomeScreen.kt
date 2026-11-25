@@ -318,7 +318,7 @@ fun HomeScreen(
 
         val isBufferingNow =
           if (ytState != null) ytState.isBuffering && !ytState.isReady && ytState.errorMessage == null
-          else (playback.isBuffering || uiState.isLoadingSource) && playback.playerError == null
+          else uiState.isLoadingSource || (playback.isBuffering && playback.playerError == null)
         if (isBufferingNow) {
           CircularProgressIndicator(
             color = MaterialTheme.colorScheme.primary,
@@ -432,7 +432,7 @@ fun HomeScreen(
         }
 
         val playerError = playback.playerError
-        if (!isYouTubeMode && playerError != null) {
+        if (!isYouTubeMode && !uiState.isLoadingSource && playerError != null) {
           Surface(
             modifier = Modifier.padding(12.dp).testTag("home_player_error_card"),
             shape = MaterialTheme.shapes.medium,

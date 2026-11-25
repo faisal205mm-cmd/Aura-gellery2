@@ -34,29 +34,44 @@ object NetworkStreamUrlValidator {
 
   private val ipHostRegex = Regex("""^\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?(?:/.*)?$""")
 
+  private val embeddedHttpUrlRegex =
+    Regex("""https?://[^\s<>]+""", setOf(RegexOption.IGNORE_CASE))
+
   fun validate(rawUrl: String): StreamUrlValidationResult {
     val trimmedInput = rawUrl.trim()
     if (trimmedInput.isEmpty()) {
       return StreamUrlValidationResult.Invalid("Enter an HTTP, HTTPS, HLS (.m3u8), or DASH (.mpd) stream URL.")
     }
-    if (trimmedInput.any { it.isWhitespace() }) {
+    val candidateInput =
+      if (
+        !trimmedInput.startsWith("http://", ignoreCase = true) &&
+          !trimmedInput.startsWith("https://", ignoreCase = true) &&
+          trimmedInput.any { it.isWhitespace() }
+      ) {
+        val extracted =
+          embeddedHttpUrlRegex.find(trimmedInput)?.value?.trimEnd('.', ',', ')', ']', '>', ';', '"', '\'')
+        if (extracted != null && !extracted.any { it.isWhitespace() }) extracted else trimmedInput
+      } else {
+        trimmedInput
+      }
+    if (candidateInput.any { it.isWhitespace() }) {
       return StreamUrlValidationResult.Invalid("Stream URL cannot contain spaces.")
     }
 
     val trimmed =
-      if (!trimmedInput.contains("://") && looksLikeHostOrIpUrl(trimmedInput)) {
+      if (!candidateInput.contains("://") && looksLikeHostOrIpUrl(candidateInput)) {
         val defaultScheme =
           if (
-            trimmedInput.startsWith("localhost", ignoreCase = true) ||
-              ipHostRegex.matches(trimmedInput)
+            candidateInput.startsWith("localhost", ignoreCase = true) ||
+              ipHostRegex.matches(candidateInput)
           ) {
             "http://"
           } else {
             "https://"
           }
-        "$defaultScheme$trimmedInput"
+        "$defaultScheme$candidateInput"
       } else {
-        trimmedInput
+        candidateInput
       }
 
     val uriInput =

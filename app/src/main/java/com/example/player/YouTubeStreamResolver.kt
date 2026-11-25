@@ -3,8 +3,13 @@ package com.example.player
 import androidx.media3.common.MimeTypes
 import com.example.domain.model.ExternalSubtitleAttachment
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -100,13 +105,11 @@ object YouTubeStreamResolver {
         osVersion = "18.3.1.22D72",
       ),
       InnertubeClientProfile(
-        name = "ANDROID_CREATOR",
-        version = "24.47.100",
-        clientIdHeader = "14",
-        userAgent = "com.google.android.apps.youtube.creator/24.47.100 (Linux; U; Android 14) gzip",
-        osName = "Android",
-        osVersion = "14",
-        androidSdkVersion = 34,
+        name = "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+        version = "2.0",
+        clientIdHeader = "85",
+        userAgent = NetworkStreamResolver.BROWSER_USER_AGENT,
+        isTvEmbed = true,
       ),
       InnertubeClientProfile(
         name = "ANDROID",
@@ -118,11 +121,13 @@ object YouTubeStreamResolver {
         androidSdkVersion = 34,
       ),
       InnertubeClientProfile(
-        name = "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
-        version = "2.0",
-        clientIdHeader = "85",
-        userAgent = NetworkStreamResolver.BROWSER_USER_AGENT,
-        isTvEmbed = true,
+        name = "ANDROID_CREATOR",
+        version = "24.47.100",
+        clientIdHeader = "14",
+        userAgent = "com.google.android.apps.youtube.creator/24.47.100 (Linux; U; Android 14) gzip",
+        osName = "Android",
+        osVersion = "14",
+        androidSdkVersion = 34,
       ),
     )
 
@@ -177,10 +182,15 @@ object YouTubeStreamResolver {
   private data class WatchPageContext(
     val visitorData: String?,
     val apiKey: String?,
+    val signatureTimestamp: Int?,
     val playerResponse: JSONObject?,
   )
 
-  suspend fun resolve(rawUrl: String): ResolvedNetworkStream =
+  suspend fun resolve(
+    rawUrl: String,
+    skipUrls: Set<String> = emptySet(),
+    preferProxyFallback: Boolean = false,
+  ): ResolvedNetworkStream =
     withContext(Dispatchers.IO) {
       val ref =
         YouTubeUrlParser.parse(rawUrl)
@@ -210,19 +220,43 @@ object YouTubeStreamResolver {
         }
       }
 
-      // Phase 1: Try primary Innertube mobile/VR clients first (fast JSON, no HTML scrape needed)
-      for (profile in clientProfiles.take(2)) {
-        val json = fetchInnertubePlayer(ref.videoId, profile, visitorData = null, apiKey = null)
-        if (json != null) {
-          val parsed = parsePlayerResponseJson(ref.videoId, json)
-          captureMetadata(parsed)
-          pickFirstReachableStream(rawUrl, parsed, profile.exoPlayerHeaders())?.let {
-            return@withContext it
+      if (preferProxyFallback) {
+        resolveViaProxyFallbacksConcurrently(
+          originalUrl = rawUrl,
+          videoId = ref.videoId,
+          fallbackTitle = bestTitle,
+          fallbackAuthor = bestAuthor,
+          fallbackDurationMs = bestDurationMs,
+          fallbackCaptions = bestCaptions,
+          skipUrls = skipUrls,
+        )?.let { return@withContext it }
+      }
+
+      // Phase 1: Try non-PO-token Android/VR Innertube clients first (fast JSON, no HTML scrape needed)
+      if (!preferProxyFallback) {
+        for (profile in clientProfiles.take(2)) {
+          val json =
+            fetchInnertubePlayer(
+              videoId = ref.videoId,
+              profile = profile,
+              visitorData = null,
+              apiKey = null,
+              signatureTimestamp = null,
+            )
+          if (json != null) {
+            val parsed = parsePlayerResponseJson(ref.videoId, json)
+            captureMetadata(parsed)
+            pickFirstReachableStream(
+              originalUrl = rawUrl,
+              parsed = parsed,
+              headers = profile.exoPlayerHeaders(),
+              skipUrls = skipUrls,
+            )?.let { return@withContext it }
           }
         }
       }
 
-      // Phase 2: Fetch watch page for visitorData + API key + ytInitialPlayerResponse
+      // Phase 2: Fetch watch page for visitorData + API key + signatureTimestamp + ytInitialPlayerResponse
       val watchContext = fetchWatchPageContext(ref.videoId)
       if (watchContext?.playerResponse != null) {
         val parsed = parsePlayerResponseJson(ref.videoId, watchContext.playerResponse)
@@ -233,32 +267,56 @@ object YouTubeStreamResolver {
             "Origin" to "https://www.youtube.com",
             "Referer" to "https://www.youtube.com/",
           )
-        pickFirstReachableStream(rawUrl, parsed, webHeaders)?.let { return@withContext it }
+        pickFirstReachableStream(
+          originalUrl = rawUrl,
+          parsed = parsed,
+          headers = webHeaders,
+          skipUrls = skipUrls,
+        )?.let { return@withContext it }
       }
 
-      // Phase 3: Retry remaining Innertube clients with fresh visitorData & apiKey
-      for (profile in clientProfiles) {
+      // Phase 3: Try TV embed & remaining Innertube clients with fresh visitorData, apiKey & sts
+      val phase3Profiles =
+        listOf(
+          clientProfiles[2], // TVHTML5_SIMPLY_EMBEDDED_PLAYER
+          clientProfiles[0], // ANDROID_VR
+          clientProfiles[1], // IOS
+          clientProfiles[3], // ANDROID
+          clientProfiles[4], // ANDROID_CREATOR
+        )
+      for (profile in phase3Profiles) {
         val json =
           fetchInnertubePlayer(
             videoId = ref.videoId,
             profile = profile,
             visitorData = watchContext?.visitorData,
             apiKey = watchContext?.apiKey,
+            signatureTimestamp = watchContext?.signatureTimestamp,
           )
         if (json != null) {
           val parsed = parsePlayerResponseJson(ref.videoId, json)
           captureMetadata(parsed)
-          pickFirstReachableStream(rawUrl, parsed, profile.exoPlayerHeaders())?.let {
-            return@withContext it
-          }
+          pickFirstReachableStream(
+            originalUrl = rawUrl,
+            parsed = parsed,
+            headers = profile.exoPlayerHeaders(),
+            skipUrls = skipUrls,
+          )?.let { return@withContext it }
         }
       }
 
-      // Phase 4: Best-effort Piped & Invidious public stream proxy fallbacks if YouTube blocked direct clients
-      resolveViaPipedFallback(rawUrl, ref.videoId, bestTitle, bestAuthor, bestDurationMs, bestCaptions)
-        ?.let { return@withContext it }
-      resolveViaInvidiousFallback(rawUrl, ref.videoId, bestTitle, bestAuthor, bestDurationMs, bestCaptions)
-        ?.let { return@withContext it }
+      // Phase 4: Concurrent Piped & Invidious public stream proxy fallbacks if YouTube blocked direct clients
+      if (!preferProxyFallback) {
+        resolveViaProxyFallbacksConcurrently(
+          originalUrl = rawUrl,
+          videoId = ref.videoId,
+          fallbackTitle = bestTitle,
+          fallbackAuthor = bestAuthor,
+          fallbackDurationMs = bestDurationMs,
+          fallbackCaptions = bestCaptions,
+          skipUrls = skipUrls,
+        )?.let { return@withContext it }
+      }
 
       // Phase 5: Non-fatal oEmbed title enrichment for error reporting
       if (bestTitle == null) {
@@ -289,6 +347,7 @@ object YouTubeStreamResolver {
     profile: InnertubeClientProfile,
     visitorData: String?,
     apiKey: String?,
+    signatureTimestamp: Int?,
     endpointBase: String = "https://www.youtube.com",
   ): JSONObject? {
     val clientObj =
@@ -321,6 +380,17 @@ object YouTubeStreamResolver {
         put("context", contextObj)
         put("contentCheckOk", true)
         put("racyCheckOk", true)
+        if (signatureTimestamp != null) {
+          put(
+            "playbackContext",
+            JSONObject().apply {
+              put(
+                "contentPlaybackContext",
+                JSONObject().apply { put("signatureTimestamp", signatureTimestamp) },
+              )
+            },
+          )
+        }
       }
 
     val keyQuery = if (!apiKey.isNullOrBlank()) "&key=$apiKey" else ""
@@ -358,8 +428,15 @@ object YouTubeStreamResolver {
           Regex(""""visitorData"\s*:\s*"([^"]+)"""").find(html)?.groupValues?.getOrNull(1)
         val apiKey =
           Regex(""""INNERTUBE_API_KEY"\s*:\s*"([^"]+)"""").find(html)?.groupValues?.getOrNull(1)
+        val sts =
+          Regex(""""(?:STS|sts)"\s*:\s*(\d+)""").find(html)?.groupValues?.getOrNull(1)?.toIntOrNull()
         val playerJson = extractBalancedJsonAfter(html, "ytInitialPlayerResponse")
-        WatchPageContext(visitorData = visitorData, apiKey = apiKey, playerResponse = playerJson)
+        WatchPageContext(
+          visitorData = visitorData,
+          apiKey = apiKey,
+          signatureTimestamp = sts,
+          playerResponse = playerJson,
+        )
       }
     }.getOrNull()
   }
@@ -651,11 +728,15 @@ object YouTubeStreamResolver {
     originalUrl: String,
     parsed: ParsedYouTubePlayerResponse,
     headers: Map<String, String>,
+    skipUrls: Set<String> = emptySet(),
     verifier: (String, Map<String, String>, Boolean) -> Boolean = ::verifyStreamReachable,
   ): ResolvedNetworkStream? {
     if (parsed.candidates.isEmpty()) return null
     val verifiedStreams = ArrayList<ResolvedNetworkStream>(3)
     for (candidate in parsed.candidates) {
+      if (candidate.videoUrl in skipUrls || candidate.companionAudioUrl in skipUrls) {
+        continue
+      }
       val isManifest =
         candidate.media3MimeType == MimeTypes.APPLICATION_M3U8 ||
           candidate.media3MimeType == MimeTypes.APPLICATION_MPD
@@ -688,269 +769,534 @@ object YouTubeStreamResolver {
     return primary.copy(fallbackStreams = verifiedStreams.drop(1))
   }
 
-  private fun verifyStreamReachable(
+  internal fun verifyStreamReachable(
     url: String,
     headers: Map<String, String>,
     isManifest: Boolean,
+    depth: Int = 0,
+    client: OkHttpClient = verifyClient,
   ): Boolean {
+    // Perform an un-ranged GET matching ExoPlayer's DefaultHttpDataSource initial request
+    // so servers that allow Range/HEAD probes but return 403 on full GET or segments are caught here.
     val builder = Request.Builder().url(url).get()
     headers.forEach { (k, v) -> builder.header(k, v) }
-    if (!isManifest) {
-      builder.header("Range", "bytes=0-255")
-    }
-    val primaryResult =
-      runCatching {
-        verifyClient.newCall(builder.build()).execute().use { resp ->
-          if (resp.code == 416 && !isManifest) return@use null
-          if (!resp.isSuccessful) return@use false
-          if (!isManifest) return@use true
-          val contentType = resp.header("Content-Type")?.lowercase().orEmpty()
-          val peek =
+    return runCatching {
+      client.newCall(builder.build()).execute().use { resp ->
+        if (!resp.isSuccessful) return@use false
+        val contentType = resp.header("Content-Type")?.lowercase().orEmpty()
+        if (contentType.contains("text/html") || contentType.contains("application/xhtml")) {
+          return@use false
+        }
+
+        if (!isManifest) {
+          val peekBytes =
             resp.body?.source()?.let { src ->
               src.request(256L)
               val buf = src.buffer.clone()
               val count = minOf(buf.size, 256L).toInt()
-              if (count > 0) buf.readUtf8(count.toLong()) else ""
-            }.orEmpty()
-          contentType.contains("mpegurl") ||
-            contentType.contains("dash") ||
-            peek.trimStart().startsWith("#EXTM3U") ||
-            peek.contains("<MPD", ignoreCase = true)
+              if (count > 0) buf.readByteArray(count.toLong()) else ByteArray(0)
+            } ?: ByteArray(0)
+          if (peekBytes.isNotEmpty()) {
+            val preview = peekBytes.decodeToString(0, minOf(peekBytes.size, 256)).trimStart().lowercase()
+            if (preview.startsWith("<!doctype html") || preview.startsWith("<html")) {
+              return@use false
+            }
+          }
+          return@use true
         }
-      }.getOrDefault(false)
-    if (primaryResult != null) return primaryResult
 
-    // Retry once via HEAD if the server rejected Range: bytes=0-255 with HTTP 416
-    val headBuilder = Request.Builder().url(url).head()
-    headers.forEach { (k, v) -> headBuilder.header(k, v) }
-    return runCatching {
-      verifyClient.newCall(headBuilder.build()).execute().use { it.isSuccessful }
+        val manifestText =
+          resp.body?.source()?.let { src ->
+            src.request(131_072L)
+            val buf = src.buffer.clone()
+            val count = minOf(buf.size, 131_072L).toInt()
+            if (count > 0) buf.readUtf8(count.toLong()) else ""
+          }.orEmpty()
+
+        val trimmed = manifestText.trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+        val isHls = contentType.contains("mpegurl") || trimmed.startsWith("#EXTM3U")
+        if (isHls) {
+          if (!trimmed.startsWith("#EXTM3U")) return@use false
+          return@use verifyHlsManifestTargets(
+            manifestUrl = resp.request.url.toString(),
+            manifestText = manifestText,
+            headers = headers,
+            depth = depth,
+            client = client,
+          )
+        }
+
+        val isDash = contentType.contains("dash") || manifestText.contains("<MPD", ignoreCase = true)
+        if (isDash) {
+          val rawBaseMediaUrl =
+            Regex("""<BaseURL[^>]*>\s*([^<\s]+)\s*</BaseURL>""", RegexOption.IGNORE_CASE)
+              .find(manifestText)
+              ?.groupValues
+              ?.getOrNull(1)
+              ?.replace("&amp;", "&")
+          val resolvedBaseMediaUrl =
+            rawBaseMediaUrl?.let { resolveRelativeUrl(resp.request.url.toString(), it) }
+          return@use if (resolvedBaseMediaUrl != null && depth < 2) {
+            verifyStreamReachable(resolvedBaseMediaUrl, headers, isManifest = false, depth = depth + 1, client = client)
+          } else {
+            true
+          }
+        }
+        false
+      }
     }.getOrDefault(false)
   }
 
-  private fun resolveViaPipedFallback(
-    originalUrl: String,
-    videoId: String,
-    fallbackTitle: String?,
-    fallbackAuthor: String?,
-    fallbackDurationMs: Long,
-    fallbackCaptions: List<ExternalSubtitleAttachment>,
-  ): ResolvedNetworkStream? {
-    val browserHeaders = mapOf("User-Agent" to NetworkStreamResolver.BROWSER_USER_AGENT)
-    for (base in pipedFallbacks) {
-      val resolved =
-        runCatching {
-          val req =
-            Request.Builder()
-              .url("$base/streams/$videoId")
-              .get()
-              .header("User-Agent", NetworkStreamResolver.BROWSER_USER_AGENT)
-              .build()
-          verifyClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return@use null
-            val body = resp.body?.string()?.takeIf { it.isNotBlank() } ?: return@use null
-            val json = JSONObject(body)
-            val title = json.optString("title").trim().takeIf { it.isNotBlank() } ?: fallbackTitle
-            val author = json.optString("uploader").trim().takeIf { it.isNotBlank() } ?: fallbackAuthor
-            val durationMs =
-              json.optLong("duration", 0L).takeIf { it > 0L }?.times(1_000L) ?: fallbackDurationMs
-            val isLive = json.optBoolean("livestream", false)
+  private fun verifyHlsManifestTargets(
+    manifestUrl: String,
+    manifestText: String,
+    headers: Map<String, String>,
+    depth: Int,
+    client: OkHttpClient,
+  ): Boolean {
+    val lines =
+      manifestText
+        .trimStart('\uFEFF')
+        .lineSequence()
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .toList()
+    if (lines.isEmpty()) return false
 
-            val hls = json.optString("hls").trim().takeIf { it.startsWith("http") }
-            if (hls != null && verifyStreamReachable(hls, browserHeaders, true)) {
-              return@use ResolvedNetworkStream(
-                originalUrl = originalUrl,
-                resolvedUrl = hls,
-                media3MimeType = MimeTypes.APPLICATION_M3U8,
-                containerMimeType = MimeTypes.APPLICATION_M3U8,
-                requestHeaders = browserHeaders,
-                resolvedTitle = title,
-                resolvedAuthor = author,
-                resolvedDurationMs = durationMs,
-                isLive = isLive,
-                subtitleTracks = fallbackCaptions,
-              )
-            }
-
-            val videoStreams = json.optJSONArray("videoStreams")
-            val audioStreams = json.optJSONArray("audioStreams")
-            var muxedUrl: String? = null
-            var muxedMime: String? = null
-            var bestHeight = -1
-            if (videoStreams != null) {
-              for (i in 0 until videoStreams.length()) {
-                val vs = videoStreams.optJSONObject(i) ?: continue
-                if (vs.optBoolean("videoOnly", true)) continue
-                val u = vs.optString("url").trim().takeIf { it.startsWith("http") } ?: continue
-                val h = vs.optInt("height", 0)
-                if (h > bestHeight) {
-                  bestHeight = h
-                  muxedUrl = u
-                  muxedMime = vs.optString("mimeType").substringBefore(';').trim().takeIf { it.isNotBlank() }
-                }
-              }
-            }
-            if (muxedUrl != null && verifyStreamReachable(muxedUrl, browserHeaders, false)) {
-              return@use ResolvedNetworkStream(
-                originalUrl = originalUrl,
-                resolvedUrl = muxedUrl,
-                media3MimeType = null,
-                containerMimeType = muxedMime ?: "video/mp4",
-                requestHeaders = browserHeaders,
-                resolvedTitle = title,
-                resolvedAuthor = author,
-                resolvedDurationMs = durationMs,
-                isLive = isLive,
-                subtitleTracks = fallbackCaptions,
-              )
-            }
-
-            // Try separate video + audio
-            var sepVideoUrl: String? = null
-            var sepVideoMime: String? = null
-            var sepHeight = -1
-            if (videoStreams != null) {
-              for (i in 0 until videoStreams.length()) {
-                val vs = videoStreams.optJSONObject(i) ?: continue
-                val u = vs.optString("url").trim().takeIf { it.startsWith("http") } ?: continue
-                val mime = vs.optString("mimeType").substringBefore(';').trim()
-                val h = vs.optInt("height", 0)
-                if (h in 144..1080 && (h > sepHeight || (h == sepHeight && mime.startsWith("video/mp4")))) {
-                  sepHeight = h
-                  sepVideoUrl = u
-                  sepVideoMime = mime
-                }
-              }
-            }
-            var sepAudioUrl: String? = null
-            var bestBitrate = -1
-            if (audioStreams != null) {
-              for (i in 0 until audioStreams.length()) {
-                val a = audioStreams.optJSONObject(i) ?: continue
-                val u = a.optString("url").trim().takeIf { it.startsWith("http") } ?: continue
-                val br = a.optInt("bitrate", 0)
-                if (br > bestBitrate) {
-                  bestBitrate = br
-                  sepAudioUrl = u
-                }
-              }
-            }
-            if (
-              sepVideoUrl != null &&
-                sepAudioUrl != null &&
-                verifyStreamReachable(sepVideoUrl, browserHeaders, false) &&
-                verifyStreamReachable(sepAudioUrl, browserHeaders, false)
-            ) {
-              return@use ResolvedNetworkStream(
-                originalUrl = originalUrl,
-                resolvedUrl = sepVideoUrl,
-                media3MimeType = null,
-                containerMimeType = sepVideoMime ?: "video/mp4",
-                companionAudioUrl = sepAudioUrl,
-                requestHeaders = browserHeaders,
-                resolvedTitle = title,
-                resolvedAuthor = author,
-                resolvedDurationMs = durationMs,
-                isLive = isLive,
-                subtitleTracks = fallbackCaptions,
-              )
-            }
-            null
-          }
-        }.getOrNull()
-      if (resolved != null) return resolved
+    // Check fMP4 init segment if present (#EXT-X-MAP:URI="...")
+    val mapUri =
+      lines.firstNotNullOfOrNull { line ->
+        if (line.startsWith("#EXT-X-MAP:", ignoreCase = true)) {
+          Regex("""URI="([^"]+)"""").find(line)?.groupValues?.getOrNull(1)
+        } else {
+          null
+        }
+      }
+    if (mapUri != null) {
+      val resolvedMap = resolveRelativeUrl(manifestUrl, mapUri) ?: return false
+      return verifyStreamReachable(
+        url = resolvedMap,
+        headers = headers,
+        isManifest = false,
+        depth = depth + 1,
+        client = client,
+      )
     }
-    return null
+
+    // Master playlist: check up to 2 variants (#EXT-X-STREAM-INF -> next non-comment line)
+    val variantUrls = ArrayList<String>(4)
+    var nextLineIsVariant = false
+    for (line in lines) {
+      if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
+        nextLineIsVariant = true
+        continue
+      }
+      if (nextLineIsVariant && !line.startsWith("#")) {
+        nextLineIsVariant = false
+        resolveRelativeUrl(manifestUrl, line)?.let { variantUrls.add(it) }
+      }
+    }
+    if (variantUrls.isNotEmpty()) {
+      if (depth >= 2) return false
+      return variantUrls.take(2).any { variantUrl ->
+        verifyStreamReachable(
+          url = variantUrl,
+          headers = headers,
+          isManifest = true,
+          depth = depth + 1,
+          client = client,
+        )
+      }
+    }
+
+    // Alternate media playlist (#EXT-X-MEDIA:...URI="...") if no STREAM-INF was found
+    val mediaPlaylistUri =
+      lines.firstNotNullOfOrNull { line ->
+        if (line.startsWith("#EXT-X-MEDIA:", ignoreCase = true)) {
+          Regex("""URI="([^"]+)"""").find(line)?.groupValues?.getOrNull(1)
+        } else {
+          null
+        }
+      }
+    if (mediaPlaylistUri != null && depth < 2) {
+      val resolvedMedia = resolveRelativeUrl(manifestUrl, mediaPlaylistUri) ?: return false
+      return verifyStreamReachable(
+        url = resolvedMedia,
+        headers = headers,
+        isManifest = true,
+        depth = depth + 1,
+        client = client,
+      )
+    }
+
+    // Media playlist: verify first actual segment line
+    val firstSegment = lines.firstOrNull { !it.startsWith("#") } ?: return false
+    val segmentUrl = resolveRelativeUrl(manifestUrl, firstSegment) ?: return false
+    return verifyStreamReachable(
+      url = segmentUrl,
+      headers = headers,
+      isManifest = false,
+      depth = depth + 1,
+      client = client,
+    )
   }
 
-  private fun resolveViaInvidiousFallback(
+  private fun resolveRelativeUrl(baseUrl: String, target: String): String? =
+    baseUrl.toHttpUrlOrNull()?.resolve(target.trim())?.toString()
+
+  private suspend fun resolveViaProxyFallbacksConcurrently(
     originalUrl: String,
     videoId: String,
     fallbackTitle: String?,
     fallbackAuthor: String?,
     fallbackDurationMs: Long,
     fallbackCaptions: List<ExternalSubtitleAttachment>,
+    skipUrls: Set<String>,
+  ): ResolvedNetworkStream? =
+    withTimeoutOrNull(7_500L) {
+      coroutineScope {
+        val winner = CompletableDeferred<ResolvedNetworkStream?>()
+        val pipedJobs =
+          pipedFallbacks.map { base ->
+            launch(Dispatchers.IO) {
+              val resolved =
+                resolveSinglePipedInstance(
+                  base = base,
+                  originalUrl = originalUrl,
+                  videoId = videoId,
+                  fallbackTitle = fallbackTitle,
+                  fallbackAuthor = fallbackAuthor,
+                  fallbackDurationMs = fallbackDurationMs,
+                  fallbackCaptions = fallbackCaptions,
+                  skipUrls = skipUrls,
+                )
+              if (resolved != null) {
+                winner.complete(resolved)
+              }
+            }
+          }
+        val invidiousJobs =
+          invidiousFallbacks.map { base ->
+            launch(Dispatchers.IO) {
+              val resolved =
+                resolveSingleInvidiousInstance(
+                  base = base,
+                  originalUrl = originalUrl,
+                  videoId = videoId,
+                  fallbackTitle = fallbackTitle,
+                  fallbackAuthor = fallbackAuthor,
+                  fallbackDurationMs = fallbackDurationMs,
+                  fallbackCaptions = fallbackCaptions,
+                  skipUrls = skipUrls,
+                )
+              if (resolved != null) {
+                winner.complete(resolved)
+              }
+            }
+          }
+        val allJobs = pipedJobs + invidiousJobs
+        val watcher =
+          launch {
+            allJobs.forEach { it.join() }
+            winner.complete(null)
+          }
+        val result = winner.await()
+        watcher.cancel()
+        allJobs.forEach { it.cancel() }
+        result
+      }
+    }
+
+  private fun buildProxyCandidateList(
+    hlsUrl: String?,
+    adaptiveVideos: List<Triple<String, String, Int>>,
+    adaptiveAudios: List<Pair<String, Int>>,
+    muxedVideos: List<Pair<String, String>>,
+    originalUrl: String,
+    headers: Map<String, String>,
+    title: String?,
+    author: String?,
+    durationMs: Long,
+    isLive: Boolean,
+    captions: List<ExternalSubtitleAttachment>,
+    verifier: (String, Map<String, String>, Boolean) -> Boolean = ::verifyStreamReachable,
+  ): ResolvedNetworkStream? {
+    val verified = ArrayList<ResolvedNetworkStream>(3)
+
+    if (hlsUrl != null && verifier(hlsUrl, headers, true)) {
+      verified.add(
+        ResolvedNetworkStream(
+          originalUrl = originalUrl,
+          resolvedUrl = hlsUrl,
+          media3MimeType = MimeTypes.APPLICATION_M3U8,
+          containerMimeType = MimeTypes.APPLICATION_M3U8,
+          requestHeaders = headers,
+          resolvedTitle = title,
+          resolvedAuthor = author,
+          resolvedDurationMs = durationMs,
+          isLive = isLive,
+          subtitleTracks = captions,
+        )
+      )
+    }
+
+    val verifiedAudioUrl =
+      adaptiveAudios.take(2).firstOrNull { (audioUrl, _) ->
+        verifier(audioUrl, headers, false)
+      }?.first
+
+    if (verifiedAudioUrl != null) {
+      for ((videoUrl, mime, _) in adaptiveVideos.take(3)) {
+        if (verified.size >= 3) break
+        if (verifier(videoUrl, headers, false)) {
+          verified.add(
+            ResolvedNetworkStream(
+              originalUrl = originalUrl,
+              resolvedUrl = videoUrl,
+              media3MimeType = null,
+              containerMimeType = mime,
+              companionAudioUrl = verifiedAudioUrl,
+              requestHeaders = headers,
+              resolvedTitle = title,
+              resolvedAuthor = author,
+              resolvedDurationMs = durationMs,
+              isLive = isLive,
+              subtitleTracks = captions,
+            )
+          )
+        }
+      }
+    }
+
+    for ((muxedUrl, muxedMime) in muxedVideos.take(3)) {
+      if (verified.size >= 3) break
+      if (verifier(muxedUrl, headers, false)) {
+        verified.add(
+          ResolvedNetworkStream(
+            originalUrl = originalUrl,
+            resolvedUrl = muxedUrl,
+            media3MimeType = null,
+            containerMimeType = muxedMime,
+            requestHeaders = headers,
+            resolvedTitle = title,
+            resolvedAuthor = author,
+            resolvedDurationMs = durationMs,
+            isLive = isLive,
+            subtitleTracks = captions,
+          )
+        )
+      }
+    }
+
+    val primary = verified.firstOrNull() ?: return null
+    return primary.copy(fallbackStreams = verified.drop(1))
+  }
+
+  private fun resolveSinglePipedInstance(
+    base: String,
+    originalUrl: String,
+    videoId: String,
+    fallbackTitle: String?,
+    fallbackAuthor: String?,
+    fallbackDurationMs: Long,
+    fallbackCaptions: List<ExternalSubtitleAttachment>,
+    skipUrls: Set<String>,
   ): ResolvedNetworkStream? {
     val browserHeaders = mapOf("User-Agent" to NetworkStreamResolver.BROWSER_USER_AGENT)
-    for (base in invidiousFallbacks) {
-      val resolved =
-        runCatching {
-          val req =
-            Request.Builder()
-              .url("$base/api/v1/videos/$videoId?local=true")
-              .get()
-              .header("User-Agent", NetworkStreamResolver.BROWSER_USER_AGENT)
-              .build()
-          verifyClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return@use null
-            val body = resp.body?.string()?.takeIf { it.isNotBlank() } ?: return@use null
-            val json = JSONObject(body)
-            val title = json.optString("title").trim().takeIf { it.isNotBlank() } ?: fallbackTitle
-            val author = json.optString("author").trim().takeIf { it.isNotBlank() } ?: fallbackAuthor
-            val durationMs =
-              json.optLong("lengthSeconds", 0L).takeIf { it > 0L }?.times(1_000L) ?: fallbackDurationMs
-            val isLive = json.optBoolean("liveNow", false)
+    return runCatching {
+      val req =
+        Request.Builder()
+          .url("$base/streams/$videoId")
+          .get()
+          .header("User-Agent", NetworkStreamResolver.BROWSER_USER_AGENT)
+          .build()
+      verifyClient.newCall(req).execute().use { resp ->
+        if (!resp.isSuccessful) return@use null
+        val body = resp.body?.string()?.takeIf { it.isNotBlank() } ?: return@use null
+        val json = JSONObject(body)
+        val title = json.optString("title").trim().takeIf { it.isNotBlank() } ?: fallbackTitle
+        val author = json.optString("uploader").trim().takeIf { it.isNotBlank() } ?: fallbackAuthor
+        val durationMs =
+          json.optLong("duration", 0L).takeIf { it > 0L }?.times(1_000L) ?: fallbackDurationMs
+        val isLive = json.optBoolean("livestream", false)
 
-            fun normalizeProxyUrl(raw: String): String? {
-              val trimmed = raw.trim()
-              return when {
-                trimmed.startsWith("http") -> trimmed
-                trimmed.startsWith("/") -> "$base$trimmed"
-                else -> null
-              }
-            }
+        val hls = json.optString("hls").trim().takeIf { it.startsWith("http") && it !in skipUrls }
+        val videoStreams = json.optJSONArray("videoStreams")
+        val audioStreams = json.optJSONArray("audioStreams")
 
-            val hls = normalizeProxyUrl(json.optString("hlsUrl"))
-            if (hls != null && verifyStreamReachable(hls, browserHeaders, true)) {
-              return@use ResolvedNetworkStream(
-                originalUrl = originalUrl,
-                resolvedUrl = hls,
-                media3MimeType = MimeTypes.APPLICATION_M3U8,
-                containerMimeType = MimeTypes.APPLICATION_M3U8,
-                requestHeaders = browserHeaders,
-                resolvedTitle = title,
-                resolvedAuthor = author,
-                resolvedDurationMs = durationMs,
-                isLive = isLive,
-                subtitleTracks = fallbackCaptions,
-              )
-            }
-
-            val formatStreams = json.optJSONArray("formatStreams")
-            var bestMuxedUrl: String? = null
-            var bestMuxedMime: String? = null
-            var bestMuxedRes = -1
-            if (formatStreams != null) {
-              for (i in 0 until formatStreams.length()) {
-                val fs = formatStreams.optJSONObject(i) ?: continue
-                val u = normalizeProxyUrl(fs.optString("url")) ?: continue
-                val res = fs.optString("resolution").removeSuffix("p").toIntOrNull() ?: 0
-                if (res > bestMuxedRes) {
-                  bestMuxedRes = res
-                  bestMuxedUrl = u
-                  bestMuxedMime = fs.optString("type").substringBefore(';').trim().takeIf { it.isNotBlank() }
+        data class VideoEntry(val url: String, val mime: String, val rank: Int, val height: Int)
+        val adaptiveVideoEntries = ArrayList<VideoEntry>()
+        val muxedEntries = ArrayList<Pair<Pair<String, String>, Int>>()
+        if (videoStreams != null) {
+          for (i in 0 until videoStreams.length()) {
+            val vs = videoStreams.optJSONObject(i) ?: continue
+            val u = vs.optString("url").trim().takeIf { it.startsWith("http") && it !in skipUrls } ?: continue
+            val mime =
+              vs.optString("mimeType").substringBefore(';').trim().takeIf { it.isNotBlank() }
+                ?: "video/mp4"
+            val codec = vs.optString("codec").lowercase()
+            val h = vs.optInt("height", 0)
+            if (vs.optBoolean("videoOnly", true)) {
+              if (h !in 144..1080) continue
+              val rank =
+                when {
+                  codec.contains("avc") || codec.contains("h264") -> 3
+                  codec.contains("vp9") || mime == "video/webm" -> 2
+                  !codec.contains("av01") -> 1
+                  else -> 0
                 }
-              }
+              adaptiveVideoEntries.add(VideoEntry(u, mime, rank, h))
+            } else {
+              muxedEntries.add((u to mime) to h)
             }
-            if (bestMuxedUrl != null && verifyStreamReachable(bestMuxedUrl, browserHeaders, false)) {
-              return@use ResolvedNetworkStream(
-                originalUrl = originalUrl,
-                resolvedUrl = bestMuxedUrl,
-                media3MimeType = null,
-                containerMimeType = bestMuxedMime ?: "video/mp4",
-                requestHeaders = browserHeaders,
-                resolvedTitle = title,
-                resolvedAuthor = author,
-                resolvedDurationMs = durationMs,
-                isLive = isLive,
-                subtitleTracks = fallbackCaptions,
-              )
-            }
-            null
           }
-        }.getOrNull()
-      if (resolved != null) return resolved
-    }
-    return null
+        }
+        val sortedAdaptiveVideos =
+          adaptiveVideoEntries
+            .sortedWith(compareByDescending<VideoEntry> { it.rank }.thenByDescending { it.height })
+            .map { Triple(it.url, it.mime, it.height) }
+        val sortedMuxed =
+          muxedEntries.sortedByDescending { it.second }.map { it.first }
+
+        val audioEntries = ArrayList<Pair<String, Int>>()
+        if (audioStreams != null) {
+          for (i in 0 until audioStreams.length()) {
+            val a = audioStreams.optJSONObject(i) ?: continue
+            val u = a.optString("url").trim().takeIf { it.startsWith("http") && it !in skipUrls } ?: continue
+            val br = a.optInt("bitrate", 0)
+            audioEntries.add(u to br)
+          }
+        }
+        val sortedAudios = audioEntries.sortedByDescending { it.second }
+
+        buildProxyCandidateList(
+          hlsUrl = hls,
+          adaptiveVideos = sortedAdaptiveVideos,
+          adaptiveAudios = sortedAudios,
+          muxedVideos = sortedMuxed,
+          originalUrl = originalUrl,
+          headers = browserHeaders,
+          title = title,
+          author = author,
+          durationMs = durationMs,
+          isLive = isLive,
+          captions = fallbackCaptions,
+        )
+      }
+    }.getOrNull()
+  }
+
+  private fun resolveSingleInvidiousInstance(
+    base: String,
+    originalUrl: String,
+    videoId: String,
+    fallbackTitle: String?,
+    fallbackAuthor: String?,
+    fallbackDurationMs: Long,
+    fallbackCaptions: List<ExternalSubtitleAttachment>,
+    skipUrls: Set<String>,
+  ): ResolvedNetworkStream? {
+    val browserHeaders = mapOf("User-Agent" to NetworkStreamResolver.BROWSER_USER_AGENT)
+    return runCatching {
+      val req =
+        Request.Builder()
+          .url("$base/api/v1/videos/$videoId?local=true")
+          .get()
+          .header("User-Agent", NetworkStreamResolver.BROWSER_USER_AGENT)
+          .build()
+      verifyClient.newCall(req).execute().use { resp ->
+        if (!resp.isSuccessful) return@use null
+        val body = resp.body?.string()?.takeIf { it.isNotBlank() } ?: return@use null
+        val json = JSONObject(body)
+        val title = json.optString("title").trim().takeIf { it.isNotBlank() } ?: fallbackTitle
+        val author = json.optString("author").trim().takeIf { it.isNotBlank() } ?: fallbackAuthor
+        val durationMs =
+          json.optLong("lengthSeconds", 0L).takeIf { it > 0L }?.times(1_000L) ?: fallbackDurationMs
+        val isLive = json.optBoolean("liveNow", false)
+
+        fun normalizeProxyUrl(raw: String): String? {
+          val trimmed = raw.trim()
+          val normalized =
+            when {
+              trimmed.startsWith("http") -> trimmed
+              trimmed.startsWith("/") -> "$base$trimmed"
+              else -> null
+            }
+          return normalized?.takeIf { it !in skipUrls }
+        }
+
+        val hls = normalizeProxyUrl(json.optString("hlsUrl"))
+
+        data class VideoEntry(val url: String, val mime: String, val rank: Int, val height: Int)
+        data class AudioEntry(val url: String, val rank: Int, val bitrate: Int)
+        val adaptiveVideos = ArrayList<VideoEntry>()
+        val adaptiveAudios = ArrayList<AudioEntry>()
+        val adaptiveFormats = json.optJSONArray("adaptiveFormats")
+        if (adaptiveFormats != null) {
+          for (i in 0 until adaptiveFormats.length()) {
+            val af = adaptiveFormats.optJSONObject(i) ?: continue
+            val u = normalizeProxyUrl(af.optString("url")) ?: continue
+            val rawType = af.optString("type").lowercase()
+            val baseMime = rawType.substringBefore(';').trim().ifEmpty { "video/mp4" }
+            if (baseMime.startsWith("video/")) {
+              val h =
+                af.optString("resolution").removeSuffix("p").toIntOrNull()
+                  ?: af.optString("size").substringAfter('x', "0").toIntOrNull()
+                  ?: 0
+              if (h !in 144..1080) continue
+              val rank =
+                when {
+                  rawType.contains("avc1") || rawType.contains("h264") -> 3
+                  rawType.contains("vp9") || baseMime == "video/webm" -> 2
+                  !rawType.contains("av01") -> 1
+                  else -> 0
+                }
+              adaptiveVideos.add(VideoEntry(u, baseMime, rank, h))
+            } else if (baseMime.startsWith("audio/")) {
+              val br = af.optString("bitrate").toIntOrNull() ?: af.optInt("bitrate", 0)
+              val rank = if (baseMime.startsWith("audio/mp4")) 2 else 1
+              adaptiveAudios.add(AudioEntry(u, rank, br))
+            }
+          }
+        }
+        val sortedAdaptiveVideos =
+          adaptiveVideos
+            .sortedWith(compareByDescending<VideoEntry> { it.rank }.thenByDescending { it.height })
+            .map { Triple(it.url, it.mime, it.height) }
+        val sortedAdaptiveAudios =
+          adaptiveAudios
+            .sortedWith(compareByDescending<AudioEntry> { it.rank }.thenByDescending { it.bitrate })
+            .map { it.url to it.bitrate }
+
+        val muxedEntries = ArrayList<Pair<Pair<String, String>, Int>>()
+        val formatStreams = json.optJSONArray("formatStreams")
+        if (formatStreams != null) {
+          for (i in 0 until formatStreams.length()) {
+            val fs = formatStreams.optJSONObject(i) ?: continue
+            val u = normalizeProxyUrl(fs.optString("url")) ?: continue
+            val res = fs.optString("resolution").removeSuffix("p").toIntOrNull() ?: 0
+            val mime =
+              fs.optString("type").substringBefore(';').trim().takeIf { it.isNotBlank() }
+                ?: "video/mp4"
+            muxedEntries.add((u to mime) to res)
+          }
+        }
+        val sortedMuxed = muxedEntries.sortedByDescending { it.second }.map { it.first }
+
+        buildProxyCandidateList(
+          hlsUrl = hls,
+          adaptiveVideos = sortedAdaptiveVideos,
+          adaptiveAudios = sortedAdaptiveAudios,
+          muxedVideos = sortedMuxed,
+          originalUrl = originalUrl,
+          headers = browserHeaders,
+          title = title,
+          author = author,
+          durationMs = durationMs,
+          isLive = isLive,
+          captions = fallbackCaptions,
+        )
+      }
+    }.getOrNull()
   }
 }

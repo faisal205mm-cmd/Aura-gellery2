@@ -166,7 +166,8 @@ class AuraMediaCodecSelector : MediaCodecSelector {
         name.startsWith("c2.google.") ||
         name.contains(".sw.") ||
         name.contains(".software.") ||
-        name.startsWith("ffmpeg")
+        name.contains("ffmpeg") ||
+        name.contains("dav1d")
     }
 
     fun isHardwareDecoderName(decoderName: String?): Boolean {
@@ -177,7 +178,8 @@ class AuraMediaCodecSelector : MediaCodecSelector {
         lower.startsWith("c2.google.") ||
         lower.contains(".sw.") ||
         lower.contains(".software.") ||
-        lower.startsWith("ffmpeg"))
+        lower.contains("ffmpeg") ||
+        lower.contains("dav1d"))
     }
   }
 }

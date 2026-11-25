@@ -68,8 +68,23 @@ object YouTubeUrlParser {
 
   fun isYouTubeUrl(rawUrl: String): Boolean = parse(rawUrl) != null
 
+  private val embeddedHttpUrlRegex =
+    Regex("""https?://[^\s<>]+""", setOf(RegexOption.IGNORE_CASE))
+
   fun parse(rawUrl: String): YouTubeVideoRef? {
-    val trimmed = rawUrl.trim()
+    val trimmedInput = rawUrl.trim()
+    if (trimmedInput.isEmpty()) return null
+    val trimmed =
+      if (
+        !trimmedInput.startsWith("http://", ignoreCase = true) &&
+          !trimmedInput.startsWith("https://", ignoreCase = true) &&
+          trimmedInput.any { it.isWhitespace() }
+      ) {
+        embeddedHttpUrlRegex.find(trimmedInput)?.value?.trimEnd('.', ',', ')', ']', '>', ';', '"', '\'')
+          ?: trimmedInput
+      } else {
+        trimmedInput
+      }
     if (trimmed.isEmpty() || trimmed.any { it.isWhitespace() }) return null
 
     val withScheme =

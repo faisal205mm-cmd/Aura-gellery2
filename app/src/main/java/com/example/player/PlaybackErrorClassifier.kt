@@ -26,6 +26,7 @@ object PlaybackErrorClassifier {
     softwareDecoderAvailable: Boolean,
     videoCodecs: String? = null,
     containerMimeType: String? = null,
+    isYouTubeStream: Boolean = false,
   ): PlaybackErrorDiagnostics {
     val codecLabel = formatCodecLabel(videoMimeType, videoCodecs)
     val containerLabel =
@@ -145,17 +146,27 @@ object PlaybackErrorClassifier {
       PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS -> {
         val invalidResponse = findCause<HttpDataSource.InvalidResponseCodeException>(error)
         val statusCode = invalidResponse?.responseCode
+        val isYouTubeAccessDenied = isYouTubeStream && statusCode in listOf(401, 403, 410)
         val msg =
-          when (statusCode) {
-            401, 403 -> "Server denied access to this stream (HTTP $statusCode)."
-            404 -> "Stream not found on server (HTTP 404). Check that the URL is active."
-            410 -> "This stream link has expired (HTTP 410)."
-            in 500..599 -> "The streaming server encountered an error (HTTP $statusCode). Retry shortly."
-            null -> "The remote server rejected the stream request."
+          when {
+            isYouTubeAccessDenied ->
+              "YouTube denied or expired this stream link (HTTP $statusCode). Tap Retry Playback to switch to another stream source or open Web Fallback."
+            statusCode == 401 || statusCode == 403 ->
+              "Server denied access to this stream (HTTP $statusCode)."
+            statusCode == 404 -> "Stream not found on server (HTTP 404). Check that the URL is active."
+            statusCode == 410 -> "This stream link has expired (HTTP 410)."
+            statusCode in 500..599 -> "The streaming server encountered an error (HTTP $statusCode). Retry shortly."
+            statusCode == null -> "The remote server rejected the stream request."
             else -> "Server returned HTTP $statusCode while loading this stream."
           }
         PlaybackErrorDiagnostics(
-          appError = AppError.Playback(msg, error.errorCode, error, isRetryable = statusCode !in listOf(401, 403, 404, 410)),
+          appError =
+            AppError.Playback(
+              msg,
+              error.errorCode,
+              error,
+              isRetryable = isYouTubeAccessDenied || statusCode !in listOf(401, 403, 404, 410),
+            ),
           title = if (statusCode != null) "HTTP $statusCode Error" else "Stream Request Failed",
           canRetryWithSoftwareDecoder = false,
           isUnsupportedCodec = false,

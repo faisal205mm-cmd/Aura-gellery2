@@ -56,6 +56,11 @@ object NetworkStreamResolver {
       """<meta[^>]+(?:property|name)\s*=\s*["']og:video(?::(?:url|secure_url))?["'][^>]+content\s*=\s*["']([^"'\s>]+)["']""",
       setOf(RegexOption.IGNORE_CASE),
     )
+  private val ogVideoReversedRegex =
+    Regex(
+      """<meta[^>]+content\s*=\s*["']([^"'\s>]+)["'][^>]+(?:property|name)\s*=\s*["']og:video(?::(?:url|secure_url))?["']""",
+      setOf(RegexOption.IGNORE_CASE),
+    )
   private val embeddedStreamUrlRegex =
     Regex(
       """https?://[^\s"'<>\\]+\.(?:m3u8|mpd|mp4|mkv|webm|mov|ts|avi|flv)(?:\?[^\s"'<>\\]*)?""",
@@ -65,8 +70,20 @@ object NetworkStreamResolver {
   @Volatile
   internal var resolverOverrideForTest: (suspend (String) -> ResolvedNetworkStream)? = null
 
-  suspend fun resolve(rawUrl: String): ResolvedNetworkStream =
+  @Volatile
+  internal var youtubeRetryResolverOverrideForTest:
+    (suspend (String, Set<String>, Boolean) -> ResolvedNetworkStream)? =
+    null
+
+  suspend fun resolve(
+    rawUrl: String,
+    skipUrls: Set<String> = emptySet(),
+    preferProxyFallback: Boolean = false,
+  ): ResolvedNetworkStream =
     withContext(Dispatchers.IO) {
+      youtubeRetryResolverOverrideForTest?.let {
+        return@withContext it(rawUrl, skipUrls, preferProxyFallback)
+      }
       resolverOverrideForTest?.let { return@withContext it(rawUrl) }
       val validated = NetworkStreamUrlValidator.validate(rawUrl)
       val normalized =
@@ -77,7 +94,11 @@ object NetworkStreamResolver {
         (validated as? StreamUrlValidationResult.Valid)?.inferredContainerMime
 
       if (initialProtocol == StreamProtocol.YOUTUBE || YouTubeUrlParser.parse(normalized) != null) {
-        return@withContext YouTubeStreamResolver.resolve(normalized)
+        return@withContext YouTubeStreamResolver.resolve(
+          rawUrl = normalized,
+          skipUrls = skipUrls,
+          preferProxyFallback = preferProxyFallback,
+        )
       }
 
       val lower = normalized.lowercase()
@@ -131,10 +152,12 @@ object NetworkStreamResolver {
 
     runCatching {
       probeClient.newCall(headRequest).execute().use { response ->
-        finalUrl = response.request.url.toString()
-        contentType = response.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase()
-        if (response.isSuccessful && isDefinitiveVideoOrManifestMime(contentType)) {
-          shouldPeekBody = false
+        if (response.isSuccessful) {
+          finalUrl = response.request.url.toString()
+          contentType = response.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase()
+          if (isDefinitiveVideoOrManifestMime(contentType)) {
+            shouldPeekBody = false
+          }
         }
       }
     }
@@ -190,8 +213,11 @@ object NetworkStreamResolver {
           if (count > 0) buffer.readByteArray(count.toLong()) else ByteArray(0)
         } ?: ByteArray(0)
 
-      if (bodyBytes.isNotEmpty()) {
-        val textPreview = bodyBytes.decodeToString(0, minOf(bodyBytes.size, 16_384)).trimStart()
+      if (bodyBytes.isNotEmpty() && response.isSuccessful) {
+        val textPreview =
+          bodyBytes
+            .decodeToString(0, minOf(bodyBytes.size, 16_384))
+            .trimStart('\uFEFF', ' ', '\t', '\r', '\n')
         val previewLower = textPreview.lowercase()
 
         when {
@@ -203,7 +229,10 @@ object NetworkStreamResolver {
               containerMimeType = MimeTypes.APPLICATION_M3U8,
             )
           }
-          previewLower.contains("<mpd") && previewLower.contains("dash") -> {
+          previewLower.contains("<mpd") &&
+            (previewLower.contains("dash") ||
+              previewLower.contains("xmlns") ||
+              previewLower.contains("<period")) -> {
             return ResolvedNetworkStream(
               originalUrl = url,
               resolvedUrl = resolvedAfterGet,
@@ -216,6 +245,11 @@ object NetworkStreamResolver {
             previewLower.startsWith("<html") -> {
             val extractedUrl = extractMediaUrlFromHtml(textPreview, response.request.url)
             if (extractedUrl != null && extractedUrl != resolvedAfterGet) {
+              if (YouTubeUrlParser.parse(extractedUrl) != null) {
+                return kotlinx.coroutines.runBlocking {
+                  YouTubeStreamResolver.resolve(extractedUrl)
+                }
+              }
               val extractedValidation =
                 NetworkStreamUrlValidator.validate(extractedUrl) as? StreamUrlValidationResult.Valid
               return ResolvedNetworkStream(
@@ -243,6 +277,7 @@ object NetworkStreamResolver {
   private fun extractMediaUrlFromHtml(html: String, baseUrl: okhttp3.HttpUrl): String? {
     val rawCandidate =
       ogVideoRegex.find(html)?.groupValues?.getOrNull(1)
+        ?: ogVideoReversedRegex.find(html)?.groupValues?.getOrNull(1)
         ?: htmlVideoTagRegex.find(html)?.groupValues?.getOrNull(1)
         ?: embeddedStreamUrlRegex.find(html)?.value
         ?: return null

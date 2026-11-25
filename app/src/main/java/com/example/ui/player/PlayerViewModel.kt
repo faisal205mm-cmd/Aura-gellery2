@@ -4,6 +4,7 @@ import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.text.Cue
 import com.example.domain.model.AspectResizeMode
 import com.example.domain.model.AudioTrackOption
@@ -30,6 +31,7 @@ import com.example.player.YouTubePlaybackState
 import com.example.player.YouTubeUrlParser
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -72,7 +74,9 @@ constructor(
   private var lastRequestVideoId: String? = null
   private var lastRequestPlaylistId: Long? = null
   private var lastRequestForceSw: Boolean = false
+  private val autoRecoveredYouTubeIds = mutableSetOf<String>()
   private var pollingJob: Job? = null
+  private var loadJob: Job? = null
   private var lastPersistedAtMs: Long = 0L
   private var lastPersistedVideoId: String? = null
   private var lastPersistedPositionMs: Long = -1L
@@ -107,7 +111,40 @@ constructor(
         savePlaybackProgressUseCase(snapshot.videoId, snapshot.positionMs, snapshot.durationMs)
       }
     }
+    viewModelScope.launch {
+      combine(playerManager.state, isLoadingSource) { playbackState, loading ->
+        playbackState to loading
+      }.collect { (playbackState, loading) ->
+        if (loading) return@collect
+        val err = playbackState.playerError ?: return@collect
+        val currentVideo = playbackState.currentVideo ?: return@collect
+        if (
+          currentVideo.sourceType == VideoSourceType.NETWORK_STREAM &&
+            YouTubeUrlParser.isYouTubeUrl(currentVideo.uri) &&
+            youTubePlayback.value == null &&
+            isAutoRecoverableStreamError(err.errorCode) &&
+            autoRecoveredYouTubeIds.add(currentVideo.id)
+        ) {
+          val vid = lastRequestVideoId ?: currentVideo.id
+          loadAndPlay(
+            videoId = vid,
+            playlistId = lastRequestPlaylistId,
+            forceSoftwareDecoder = lastRequestForceSw || playerManager.isPreferringSoftwareDecoder(),
+            forceReResolve = true,
+            preferProxyFallback = true,
+          )
+        }
+      }
+    }
   }
+
+  private fun isAutoRecoverableStreamError(errorCode: Int?): Boolean =
+    errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
+      errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED ||
+      errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED ||
+      errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED ||
+      errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
+      errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED
 
   fun onPlayerScreenEntered() {
     playerManager.setUiActive(true)
@@ -118,6 +155,8 @@ constructor(
     videoId: String,
     playlistId: Long?,
     forceSoftwareDecoder: Boolean = false,
+    forceReResolve: Boolean = false,
+    preferProxyFallback: Boolean = false,
   ) {
     val requestKey = "$videoId:${playlistId ?: -1L}:$forceSoftwareDecoder"
     lastRequestVideoId = videoId
@@ -126,15 +165,19 @@ constructor(
     val activePlayer = playerManager.currentPlayer
     val activeState = playerManager.state.value
     val activeYouTube = youTubePlayback.value
-    if (activeYouTube != null && activeYouTube.videoItem.id == videoId && loadedKey == requestKey) {
+    if (!forceReResolve && activeYouTube != null && activeYouTube.videoItem.id == videoId && loadedKey == requestKey) {
       isLoadingSource.value = false
       return
     }
     if (
-      activePlayer != null &&
+      !forceReResolve &&
+        activePlayer != null &&
         activePlayer.mediaItemCount > 0 &&
+        activeState.playerError == null &&
         activeState.currentVideo?.id == videoId &&
         (!forceSoftwareDecoder || playerManager.isPreferringSoftwareDecoder()) &&
+        (activeState.currentVideo.sourceType != VideoSourceType.NETWORK_STREAM ||
+          playerManager.isPreferringSoftwareDecoder()) &&
         (loadedKey == requestKey || playlistId == null)
     ) {
       youTubePlayback.value = null
@@ -143,146 +186,227 @@ constructor(
       startPolling()
       return
     }
+    if (!forceReResolve) {
+      autoRecoveredYouTubeIds.remove(videoId)
+      playerManager.clearFailedStreamUrls(videoId)
+    }
     loadedKey = requestKey
 
-    viewModelScope.launch {
-      isLoadingSource.value = true
-      val currentSettings = settingsRepository.settings.first()
-      val playlistVideos =
-        if (playlistId != null && playlistId > 0L) {
-          playlistRepository.observePlaylistById(playlistId).first()?.videos.orEmpty()
-        } else {
-          emptyList()
-        }
+    loadJob?.cancel()
+    loadJob =
+      viewModelScope.launch {
+        isLoadingSource.value = true
+        try {
+          val currentSettings = settingsRepository.settings.first()
+          val playlistVideos =
+            if (playlistId != null && playlistId > 0L) {
+              playlistRepository.observePlaylistById(playlistId).first()?.videos.orEmpty()
+            } else {
+              emptyList()
+            }
 
-      val targetVideo = videoRepository.getVideoById(videoId)
-      val queue =
-        when {
-          playlistVideos.isNotEmpty() -> playlistVideos
-          targetVideo?.sourceType == VideoSourceType.NETWORK_STREAM -> listOf(targetVideo)
-          currentSettings.autoPlayNext -> videoRepository.observeAllVideos().first()
-          else -> listOfNotNull(targetVideo)
-        }
+          val targetVideo = videoRepository.getVideoById(videoId)
+          val queue =
+            when {
+              playlistVideos.isNotEmpty() -> playlistVideos
+              targetVideo?.sourceType == VideoSourceType.NETWORK_STREAM -> listOf(targetVideo)
+              currentSettings.autoPlayNext -> videoRepository.observeAllVideos().first()
+              else -> listOfNotNull(targetVideo)
+            }
 
-      val finalQueue = queue.ifEmpty { listOfNotNull(targetVideo) }
-      val startIndex = finalQueue.indexOfFirst { it.id == videoId }.coerceAtLeast(0)
+          val finalQueue = queue.ifEmpty { listOfNotNull(targetVideo) }
+          val startIndex = finalQueue.indexOfFirst { it.id == videoId }.coerceAtLeast(0)
 
-      if (finalQueue.isNotEmpty()) {
-        val startVideo = finalQueue[startIndex]
-        val parsedYouTube = YouTubeUrlParser.parse(startVideo.uri)
-        youTubePlayback.value = null
+          if (finalQueue.isNotEmpty()) {
+            val startVideo = finalQueue[startIndex]
+            val parsedYouTube = YouTubeUrlParser.parse(startVideo.uri)
+            youTubePlayback.value = null
 
-        val resolvedStream =
-          if (startVideo.sourceType == VideoSourceType.NETWORK_STREAM) {
-            NetworkStreamResolver.resolve(startVideo.uri)
-          } else {
-            null
-          }
-
-        val resolvedTitle = resolvedStream?.resolvedTitle?.trim()?.takeIf { it.isNotBlank() }
-        val renameTarget = resolvedTitle?.takeIf { startVideo.title.startsWith("YouTube (") }
-        if (renameTarget != null) {
-          videoRepository.renameVideo(startVideo.id, renameTarget)
-        }
-
-        val urlStartMs = (parsedYouTube?.startSeconds ?: 0L).coerceAtLeast(0L) * 1_000L
-        val effectiveStartVideo =
-          startVideo.copy(
-            title = renameTarget ?: startVideo.title,
-            folderName =
-              if (parsedYouTube != null && !resolvedStream?.resolvedAuthor.isNullOrBlank()) {
-                "YouTube • ${resolvedStream?.resolvedAuthor}"
+            val failedUrls =
+              if (forceReResolve) playerManager.getFailedStreamUrls(startVideo.id) else emptySet()
+            val resolvedStream =
+              if (startVideo.sourceType == VideoSourceType.NETWORK_STREAM) {
+                NetworkStreamResolver.resolve(
+                  rawUrl = startVideo.uri,
+                  skipUrls = failedUrls,
+                  preferProxyFallback = preferProxyFallback,
+                )
               } else {
-                startVideo.folderName
-              },
-            durationMs =
-              resolvedStream?.resolvedDurationMs?.takeIf { it > 0L } ?: startVideo.durationMs,
-            lastPlayedPositionMs =
-              if (urlStartMs > 0L) urlStartMs else startVideo.lastPlayedPositionMs,
-          )
+                null
+              }
 
-        val effectiveQueue =
-          finalQueue.mapIndexed { idx, item ->
-            if (idx == startIndex) effectiveStartVideo else item
+            val resolvedTitle = resolvedStream?.resolvedTitle?.trim()?.takeIf { it.isNotBlank() }
+            val renameTarget = resolvedTitle?.takeIf { startVideo.title.startsWith("YouTube (") }
+            if (renameTarget != null) {
+              videoRepository.renameVideo(startVideo.id, renameTarget)
+            }
+
+            val urlStartMs = (parsedYouTube?.startSeconds ?: 0L).coerceAtLeast(0L) * 1_000L
+            val effectiveStartVideo =
+              startVideo.copy(
+                title = renameTarget ?: startVideo.title,
+                folderName =
+                  if (parsedYouTube != null && !resolvedStream?.resolvedAuthor.isNullOrBlank()) {
+                    "YouTube • ${resolvedStream?.resolvedAuthor}"
+                  } else {
+                    startVideo.folderName
+                  },
+                durationMs =
+                  resolvedStream?.resolvedDurationMs?.takeIf { it > 0L } ?: startVideo.durationMs,
+                lastPlayedPositionMs =
+                  if (urlStartMs > 0L) urlStartMs else startVideo.lastPlayedPositionMs,
+              )
+
+            val effectiveQueue =
+              finalQueue.mapIndexed { idx, item ->
+                if (idx == startIndex) effectiveStartVideo else item
+              }
+
+            val repeatedFailedUrl =
+              forceReResolve &&
+                resolvedStream != null &&
+                resolvedStream.resolutionError == null &&
+                resolvedStream.resolvedUrl in failedUrls
+            val resolutionError =
+              resolvedStream?.resolutionError
+                ?: if (repeatedFailedUrl) {
+                  "YouTube denied access to all available stream endpoints (HTTP 403). Tap Retry Playback or open Web Fallback."
+                } else {
+                  null
+                }
+            if (resolutionError != null) {
+              pollingJob?.cancel()
+              withContext(Dispatchers.Main.immediate) {
+                playerManager.reportStreamResolutionError(
+                  video = effectiveStartVideo,
+                  queue = effectiveQueue,
+                  startIndex = startIndex,
+                  title = if (parsedYouTube != null) "YouTube Stream Unavailable" else "Stream Unavailable",
+                  message = resolutionError,
+                  isRetryable = true,
+                )
+              }
+              return@launch
+            }
+
+            val resolvedStreamOverrides =
+              if (resolvedStream != null) mapOf(effectiveStartVideo.id to resolvedStream)
+              else emptyMap()
+
+            val localSubtitles =
+              if (effectiveStartVideo.sourceType == VideoSourceType.NETWORK_STREAM) {
+                emptyList()
+              } else {
+                externalSubtitleDiscovery.loadSubtitlesForVideo(effectiveStartVideo)
+              }
+            val discoveredSubtitles =
+              (localSubtitles + resolvedStream?.subtitleTracks.orEmpty())
+                .distinctBy { it.subtitleUri }
+
+            val parsedCuesMap = mutableMapOf<String, List<TimedTextCue>>()
+            localSubtitles.forEach { attachment ->
+              if (
+                attachment.mimeType == MimeTypes.APPLICATION_SUBRIP ||
+                  attachment.mimeType == MimeTypes.TEXT_VTT
+              ) {
+                val cues =
+                  externalSubtitleDiscovery.readParsedSrtOrVttCues(
+                    attachment.subtitleUri,
+                    attachment.mimeType,
+                  )
+                if (cues.isNotEmpty()) {
+                  parsedCuesMap[attachment.subtitleUri] = cues
+                }
+              }
+            }
+            val effectivePreferSw =
+              forceSoftwareDecoder ||
+                currentSettings.preferSoftwareDecoder ||
+                effectiveStartVideo.sourceType == VideoSourceType.NETWORK_STREAM
+            withContext(Dispatchers.Main.immediate) {
+              playerManager.cacheParsedExternalSubtitles(
+                videoId = effectiveStartVideo.id,
+                attachments = discoveredSubtitles,
+                parsedByUri = parsedCuesMap,
+              )
+
+              playerManager.playQueue(
+                videos = effectiveQueue,
+                startIndex = startIndex,
+                resumeSavedPosition = currentSettings.resumePlayback || urlStartMs > 0L,
+                initialSpeed = currentSettings.defaultPlaybackSpeed,
+                aspectMode = currentSettings.defaultAspectMode,
+                subtitlesEnabled = currentSettings.subtitlesEnabled,
+                preferredAudioLanguage = currentSettings.preferredAudioLanguage,
+                initialExternalSubtitles =
+                  if (discoveredSubtitles.isNotEmpty()) {
+                    mapOf(effectiveStartVideo.id to discoveredSubtitles)
+                  } else {
+                    emptyMap()
+                  },
+                preferSoftwareDecoder = effectivePreferSw,
+                streamOverrides = resolvedStreamOverrides,
+              )
+            }
+            startPolling()
+          } else {
+            val missingPlaceholder =
+              com.example.domain.model.VideoItem(
+                id = videoId,
+                uri = "",
+                title = "Stream Unavailable",
+                folderName = "Network",
+                durationMs = 0L,
+                width = 0,
+                height = 0,
+                sizeBytes = 0L,
+                mimeType = "video/mp4",
+                sourceType = VideoSourceType.NETWORK_STREAM,
+                dateAddedMs = 0L,
+              )
+            withContext(Dispatchers.Main.immediate) {
+              playerManager.reportStreamResolutionError(
+                video = missingPlaceholder,
+                queue = listOf(missingPlaceholder),
+                startIndex = 0,
+                title = "Video Not Found",
+                message = "This video or stream entry is no longer available.",
+                isRetryable = false,
+              )
+            }
           }
-
-        val resolutionError = resolvedStream?.resolutionError
-        if (resolutionError != null) {
-          pollingJob?.cancel()
+        } catch (ce: CancellationException) {
+          throw ce
+        } catch (e: Exception) {
+          val fallbackVideo =
+            playerManager.state.value.currentVideo
+              ?: com.example.domain.model.VideoItem(
+                id = videoId,
+                uri = "",
+                title = "Stream Unavailable",
+                folderName = "Network",
+                durationMs = 0L,
+                width = 0,
+                height = 0,
+                sizeBytes = 0L,
+                mimeType = "video/mp4",
+                sourceType = VideoSourceType.NETWORK_STREAM,
+                dateAddedMs = 0L,
+              )
           withContext(Dispatchers.Main.immediate) {
             playerManager.reportStreamResolutionError(
-              video = effectiveStartVideo,
-              queue = effectiveQueue,
-              startIndex = startIndex,
-              title = if (parsedYouTube != null) "YouTube Stream Unavailable" else "Stream Unavailable",
-              message = resolutionError,
+              video = fallbackVideo,
+              queue = listOf(fallbackVideo),
+              startIndex = 0,
+              title = "Stream Unavailable",
+              message = e.localizedMessage ?: "Failed to prepare stream for playback.",
               isRetryable = true,
             )
           }
+        } finally {
           isLoadingSource.value = false
-          return@launch
-        }
-
-        val resolvedStreamOverrides =
-          if (resolvedStream != null) mapOf(effectiveStartVideo.id to resolvedStream)
-          else emptyMap()
-
-        val localSubtitles =
-          if (effectiveStartVideo.sourceType == VideoSourceType.NETWORK_STREAM) {
-            emptyList()
-          } else {
-            externalSubtitleDiscovery.loadSubtitlesForVideo(effectiveStartVideo)
-          }
-        val discoveredSubtitles =
-          (localSubtitles + resolvedStream?.subtitleTracks.orEmpty())
-            .distinctBy { it.subtitleUri }
-
-        val parsedCuesMap = mutableMapOf<String, List<TimedTextCue>>()
-        localSubtitles.forEach { attachment ->
-          if (
-            attachment.mimeType == MimeTypes.APPLICATION_SUBRIP ||
-              attachment.mimeType == MimeTypes.TEXT_VTT
-          ) {
-            val cues =
-              externalSubtitleDiscovery.readParsedSrtOrVttCues(
-                attachment.subtitleUri,
-                attachment.mimeType,
-              )
-            if (cues.isNotEmpty()) {
-              parsedCuesMap[attachment.subtitleUri] = cues
-            }
-          }
-        }
-        val effectivePreferSw = forceSoftwareDecoder || currentSettings.preferSoftwareDecoder
-        withContext(Dispatchers.Main.immediate) {
-          playerManager.cacheParsedExternalSubtitles(
-            videoId = effectiveStartVideo.id,
-            attachments = discoveredSubtitles,
-            parsedByUri = parsedCuesMap,
-          )
-
-          playerManager.playQueue(
-            videos = effectiveQueue,
-            startIndex = startIndex,
-            resumeSavedPosition = currentSettings.resumePlayback || urlStartMs > 0L,
-            initialSpeed = currentSettings.defaultPlaybackSpeed,
-            aspectMode = currentSettings.defaultAspectMode,
-            subtitlesEnabled = currentSettings.subtitlesEnabled,
-            preferredAudioLanguage = currentSettings.preferredAudioLanguage,
-            initialExternalSubtitles =
-              if (discoveredSubtitles.isNotEmpty()) {
-                mapOf(effectiveStartVideo.id to discoveredSubtitles)
-              } else {
-                emptyMap()
-              },
-            preferSoftwareDecoder = effectivePreferSw,
-            streamOverrides = resolvedStreamOverrides,
-          )
         }
       }
-      isLoadingSource.value = false
-      startPolling()
-    }
   }
 
   private fun startPolling() {
@@ -522,15 +646,22 @@ constructor(
 
   fun retry() {
     val activeVideo = playerManager.state.value.currentVideo
+    val isNetworkStream = activeVideo?.sourceType == VideoSourceType.NETWORK_STREAM
     val isYouTubeStream = activeVideo != null && YouTubeUrlParser.isYouTubeUrl(activeVideo.uri)
     val needsReResolution =
-      isYouTubeStream &&
+      isNetworkStream &&
         (playerManager.currentPlayer?.mediaItemCount == 0 ||
-          playerManager.state.value.playerError != null)
+          (isYouTubeStream && playerManager.state.value.playerError != null))
     val vid = lastRequestVideoId ?: activeVideo?.id
     if (needsReResolution && vid != null) {
       loadedKey = null
-      loadAndPlay(vid, lastRequestPlaylistId, lastRequestForceSw)
+      loadAndPlay(
+        videoId = vid,
+        playlistId = lastRequestPlaylistId,
+        forceSoftwareDecoder = lastRequestForceSw || playerManager.isPreferringSoftwareDecoder(),
+        forceReResolve = true,
+        preferProxyFallback = isYouTubeStream,
+      )
     } else {
       playerManager.retry()
     }
@@ -730,6 +861,7 @@ constructor(
   }
 
   override fun onCleared() {
+    loadJob?.cancel()
     pollingJob?.cancel()
     super.onCleared()
   }

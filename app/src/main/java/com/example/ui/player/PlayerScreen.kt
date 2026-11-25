@@ -807,7 +807,7 @@ fun PlayerScreen(
 
     val isBufferingNow =
       if (ytState != null) ytState.isBuffering && !ytState.isReady && ytState.errorMessage == null
-      else (playback.isBuffering || uiState.isLoadingSource) && playback.playerError == null
+      else uiState.isLoadingSource || (playback.isBuffering && playback.playerError == null)
 
     if (isBufferingNow) {
       if (isInPipMode) {
@@ -1115,7 +1115,7 @@ fun PlayerScreen(
 
     // Fatal playback / decoder error overlay
     val playerError = playback.playerError
-    if (!isYouTubeMode && playerError != null && !isInPipMode) {
+    if (!isYouTubeMode && !uiState.isLoadingSource && playerError != null && !isInPipMode) {
       Surface(
         modifier =
           Modifier.align(Alignment.Center)

@@ -204,10 +204,22 @@ constructor(
   private val streamAudioUriOverrides = mutableMapOf<String, String>()
   private val streamAudioMimeOverrides = mutableMapOf<String, String>()
   private val streamFallbackQueues = mutableMapOf<String, ArrayDeque<ResolvedNetworkStream>>()
+  private val failedStreamUrlsByVideo = mutableMapOf<String, MutableSet<String>>()
   private val attemptedStreamMimeFallbacks = mutableMapOf<String, MutableSet<String>>()
   private val parsedCuesBySubtitleUri = LinkedHashMap<String, List<TimedTextCue>>(8, 0.75f, true)
   private val delayedCueQueue = DelayedCueQueue()
   private var pendingSelectExternalSubtitleUri: String? = null
+
+  fun getFailedStreamUrls(videoId: String): Set<String> =
+    failedStreamUrlsByVideo[videoId]?.toSet().orEmpty()
+
+  fun clearFailedStreamUrls(videoId: String) {
+    failedStreamUrlsByVideo.remove(videoId)
+  }
+
+  internal fun dispatchPlayerErrorForTest(error: PlaybackException) {
+    playerListener.onPlayerError(error)
+  }
 
   private val playerListener =
     object : Player.Listener {
@@ -497,9 +509,16 @@ constructor(
             currentVideo.sourceType == VideoSourceType.NETWORK_STREAM &&
             currentId != null
         ) {
+          val failedSet = failedStreamUrlsByVideo.getOrPut(currentId) { mutableSetOf() }
+          streamUriOverrides[currentId]?.takeIf { it.isNotBlank() }?.let { failedSet.add(it) }
+          streamAudioUriOverrides[currentId]?.takeIf { it.isNotBlank() }?.let { failedSet.add(it) }
+
           val fallbackQueue = streamFallbackQueues[currentId]
           val nextStream = if (!fallbackQueue.isNullOrEmpty()) fallbackQueue.removeFirst() else null
           if (nextStream != null && nextStream.resolvedUrl.isNotBlank()) {
+            if (streamUriOverrides.size <= 1) {
+              AuraStreamHeaderRegistry.clear()
+            }
             applyResolvedStreamOverride(currentId, nextStream)
             updatePlaybackState {
               it.copy(
@@ -528,15 +547,15 @@ constructor(
             !streamAudioUriOverrides.containsKey(currentId)
         ) {
           val tried = attemptedStreamMimeFallbacks.getOrPut(currentId) { mutableSetOf() }
-          val activeOverride = streamMimeOverrides[currentId]
-          if (activeOverride != null) tried.add(activeOverride)
+          val validated =
+            NetworkStreamUrlValidator.validate(streamUriOverrides[currentId] ?: currentVideo.uri)
+          val currentEffectiveMime =
+            streamMimeOverrides[currentId]
+              ?: (validated as? StreamUrlValidationResult.Valid)?.protocol?.media3MimeType
+          if (currentEffectiveMime != null) tried.add(currentEffectiveMime)
           val nextManifestMime =
             listOf(MimeTypes.APPLICATION_M3U8, MimeTypes.APPLICATION_MPD).firstOrNull { candidate ->
-              candidate !in tried &&
-                when (val validated = NetworkStreamUrlValidator.validate(streamUriOverrides[currentId] ?: currentVideo.uri)) {
-                  is StreamUrlValidationResult.Valid -> validated.protocol.media3MimeType != candidate || activeOverride != candidate
-                  else -> activeOverride != candidate
-                }
+              candidate !in tried && candidate != currentEffectiveMime
             }
           if (nextManifestMime != null) {
             tried.add(nextManifestMime)
@@ -551,6 +570,7 @@ constructor(
         }
 
         val softwareAvailable = codecSelector.hasSoftwareDecoder(mime, fourCc)
+        val isYouTubeStream = currentVideo != null && YouTubeUrlParser.isYouTubeUrl(currentVideo.uri)
         val diagnostics =
           PlaybackErrorClassifier.classify(
             error = error,
@@ -559,6 +579,7 @@ constructor(
             softwareDecoderAvailable = softwareAvailable,
             videoCodecs = fourCc,
             containerMimeType = containerMime,
+            isYouTubeStream = isYouTubeStream,
           )
 
         if (
@@ -1577,10 +1598,12 @@ constructor(
 
     _state.update {
       it.copy(
+        isBuffering = true,
         playerError = null,
         errorTitle = null,
         canRetryWithSoftwareDecoder = false,
         unsupportedTrackWarning = null,
+        isHardwareDecoder = !codecSelector.preferSoftwareOnly,
         decoderMode =
           if (codecSelector.preferSoftwareOnly) DecoderMode.SOFTWARE_FALLBACK
           else DecoderMode.HARDWARE_PREFERRED,
@@ -1621,6 +1644,7 @@ constructor(
       streamAudioUriOverrides.clear()
       streamAudioMimeOverrides.clear()
       streamFallbackQueues.clear()
+      failedStreamUrlsByVideo.clear()
       attemptedStreamMimeFallbacks.clear()
       AuraStreamHeaderRegistry.clear()
     }
