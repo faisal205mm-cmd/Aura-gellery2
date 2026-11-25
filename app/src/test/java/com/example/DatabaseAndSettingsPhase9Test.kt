@@ -33,11 +33,13 @@ import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -393,7 +395,8 @@ class DatabaseAndSettingsPhase9Test {
       val dsFile = File(context.filesDir, "datastore_test_${System.nanoTime()}.preferences_pb")
       tempFiles += dsFile
 
-      val scope1 = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+      val job1 = SupervisorJob()
+      val scope1 = CoroutineScope(job1 + Dispatchers.IO)
       try {
         val ds1 = PreferenceDataStoreFactory.create(scope = scope1) { dsFile }
         val repo1 = SettingsRepositoryImpl(ds1, ErrorHandler())
@@ -414,11 +417,12 @@ class DatabaseAndSettingsPhase9Test {
         repo1.setDefaultSortOption(VideoSortOption.SIZE_DESC)
         repo1.setPreferSoftwareDecoder(false)
       } finally {
-        scope1.cancel()
+        withContext(NonCancellable) { job1.cancelAndJoin() }
       }
 
       // Recreate DataStore pointing at same file to verify persistence after app restart
-      val scope2 = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+      val job2 = SupervisorJob()
+      val scope2 = CoroutineScope(job2 + Dispatchers.IO)
       try {
         val ds2 = PreferenceDataStoreFactory.create(scope = scope2) { dsFile }
         val repo2 = SettingsRepositoryImpl(ds2, ErrorHandler())
@@ -448,7 +452,7 @@ class DatabaseAndSettingsPhase9Test {
         assertNull(cleared.preferredAudioLanguage)
         assertTrue(cleared.preferSoftwareDecoder)
       } finally {
-        scope2.cancel()
+        withContext(NonCancellable) { job2.cancelAndJoin() }
       }
     }
 }

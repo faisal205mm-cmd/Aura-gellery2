@@ -1716,9 +1716,7 @@ constructor(
   ) {
     val mediaItems = buildMediaItems(videos)
     val mediaSourceFactory = exoPlayerFactory.createMediaSourceFactory()
-    val hasCompanionAudio =
-      mediaSourceFactory != null &&
-        videos.any { !streamAudioUriOverrides[it.id].isNullOrBlank() }
+    val hasCompanionAudio = videos.any { !streamAudioUriOverrides[it.id].isNullOrBlank() }
 
     if (hasCompanionAudio && mediaSourceFactory != null) {
       val mediaSources =

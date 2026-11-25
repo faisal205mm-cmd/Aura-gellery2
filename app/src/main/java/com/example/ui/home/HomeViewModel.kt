@@ -310,15 +310,15 @@ constructor(
             }
 
           val resolvedTitle = resolvedStream?.resolvedTitle?.trim()?.takeIf { it.isNotBlank() }
-          val shouldRenameTitle = resolvedTitle != null && startVideo.title.startsWith("YouTube (")
-          if (shouldRenameTitle && resolvedTitle != null) {
-            videoRepository.renameVideo(startVideo.id, resolvedTitle)
+          val renameTarget = resolvedTitle?.takeIf { startVideo.title.startsWith("YouTube (") }
+          if (renameTarget != null) {
+            videoRepository.renameVideo(startVideo.id, renameTarget)
           }
 
           val urlStartMs = (parsedYouTube?.startSeconds ?: 0L).coerceAtLeast(0L) * 1_000L
           val effectiveStartVideo =
             startVideo.copy(
-              title = if (shouldRenameTitle && resolvedTitle != null) resolvedTitle else startVideo.title,
+              title = renameTarget ?: startVideo.title,
               folderName =
                 if (parsedYouTube != null && !resolvedStream?.resolvedAuthor.isNullOrBlank()) {
                   "YouTube • ${resolvedStream?.resolvedAuthor}"
@@ -842,7 +842,7 @@ constructor(
   fun onYouTubeProgress(positionMs: Long, durationMs: Long, title: String?) {
     val cleanTitle = title?.trim()?.takeIf { it.isNotBlank() }
     val currentBefore = youTubePlayback.value ?: return
-    val shouldRenameRepo = cleanTitle != null && currentBefore.videoItem.title.startsWith("YouTube (")
+    val renameTarget = cleanTitle?.takeIf { currentBefore.videoItem.title.startsWith("YouTube (") }
 
     youTubePlayback.update { current ->
       if (current == null) return@update null
@@ -865,8 +865,8 @@ constructor(
       )
     }
 
-    if (shouldRenameRepo && cleanTitle != null) {
-      viewModelScope.launch { videoRepository.renameVideo(currentBefore.videoItem.id, cleanTitle) }
+    if (renameTarget != null) {
+      viewModelScope.launch { videoRepository.renameVideo(currentBefore.videoItem.id, renameTarget) }
     }
 
     val now = System.currentTimeMillis()
