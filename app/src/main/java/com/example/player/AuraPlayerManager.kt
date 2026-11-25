@@ -21,6 +21,7 @@ import androidx.media3.exoplayer.DecoderCounters
 import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.source.MergingMediaSource
 import com.example.domain.model.AspectResizeMode
 import com.example.domain.model.AudioTrackOption
 import com.example.domain.model.ExternalSubtitleAttachment
@@ -200,6 +201,8 @@ constructor(
   private val externalSubtitlesByVideo = mutableMapOf<String, List<ExternalSubtitleAttachment>>()
   private val streamUriOverrides = mutableMapOf<String, String>()
   private val streamMimeOverrides = mutableMapOf<String, String>()
+  private val streamAudioUriOverrides = mutableMapOf<String, String>()
+  private val streamAudioMimeOverrides = mutableMapOf<String, String>()
   private val attemptedStreamMimeFallbacks = mutableMapOf<String, MutableSet<String>>()
   private val parsedCuesBySubtitleUri = LinkedHashMap<String, List<TimedTextCue>>(8, 0.75f, true)
   private val delayedCueQueue = DelayedCueQueue()
@@ -487,7 +490,9 @@ constructor(
           isStreamParsingError &&
             currentVideo != null &&
             currentVideo.sourceType == VideoSourceType.NETWORK_STREAM &&
-            currentId != null
+            currentId != null &&
+            !YouTubeUrlParser.isYouTubeUrl(currentVideo.uri) &&
+            !streamAudioUriOverrides.containsKey(currentId)
         ) {
           val tried = attemptedStreamMimeFallbacks.getOrPut(currentId) { mutableSetOf() }
           val activeOverride = streamMimeOverrides[currentId]
@@ -822,13 +827,30 @@ constructor(
 
     streamUriOverrides.clear()
     streamMimeOverrides.clear()
+    streamAudioUriOverrides.clear()
+    streamAudioMimeOverrides.clear()
     attemptedStreamMimeFallbacks.clear()
+    AuraStreamHeaderRegistry.clear()
     streamOverrides.forEach { (id, resolved) ->
       if (resolved.resolvedUrl.isNotBlank()) {
         streamUriOverrides[id] = resolved.resolvedUrl
       }
       if (!resolved.media3MimeType.isNullOrBlank()) {
         streamMimeOverrides[id] = resolved.media3MimeType
+      }
+      if (!resolved.companionAudioUrl.isNullOrBlank()) {
+        streamAudioUriOverrides[id] = resolved.companionAudioUrl
+      }
+      if (!resolved.companionAudioMimeType.isNullOrBlank()) {
+        streamAudioMimeOverrides[id] = resolved.companionAudioMimeType
+      }
+      if (resolved.requestHeaders.isNotEmpty()) {
+        val urls =
+          listOfNotNull(
+            resolved.resolvedUrl.takeIf { it.isNotBlank() },
+            resolved.companionAudioUrl?.takeIf { it.isNotBlank() },
+          )
+        AuraStreamHeaderRegistry.registerStreamHeaders(urls, resolved.requestHeaders)
       }
     }
 
@@ -840,7 +862,6 @@ constructor(
 
     val player = acquirePlayer()
     applyInitialTrackPreferences(player, subtitlesEnabled, preferredAudioLanguage)
-    val mediaItems = buildMediaItems(videos)
     val startPosition =
       if (
         resumeSavedPosition &&
@@ -883,7 +904,7 @@ constructor(
         durationMs = startVideo.durationMs,
         bufferedPositionMs = 0L,
         bufferedPercentage = 0,
-        isCurrentItemLive = false,
+        isCurrentItemLive = streamOverrides[startVideo.id]?.isLive ?: false,
         videoWidth = startVideo.width,
         videoHeight = startVideo.height,
         videoCodecMime = null,
@@ -923,11 +944,47 @@ constructor(
       )
     }
 
-    player.setMediaItems(mediaItems, clampedIndex, startPosition)
+    setQueueOnPlayer(player, videos, clampedIndex, startPosition)
     player.setPlaybackSpeed(initialSpeed)
     player.prepare()
     player.playWhenReady = true
     sessionBridge.ensureSessionActive()
+  }
+
+  fun reportStreamResolutionError(
+    video: VideoItem,
+    queue: List<VideoItem>,
+    startIndex: Int,
+    title: String,
+    message: String,
+    isRetryable: Boolean = true,
+  ) {
+    val safeQueue = queue.ifEmpty { listOf(video) }
+    val clampedIndex = startIndex.coerceIn(0, safeQueue.lastIndex)
+    val appError =
+      AppError.Playback(
+        message = message,
+        errorCode = PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+        isRetryable = isRetryable,
+      )
+    updatePlaybackState {
+      it.copy(
+        queue = safeQueue,
+        currentIndex = clampedIndex,
+        currentVideo = video,
+        durationMs = video.durationMs,
+        isPlaying = false,
+        isBuffering = false,
+        playerError = appError,
+        errorTitle = title,
+        canRetryWithSoftwareDecoder = false,
+        streamProtocolBadge = resolveProtocolBadge(video),
+      )
+    }
+    errorHandler.report(
+      error = appError,
+      onRetry = if (isRetryable) ::retry else null,
+    )
   }
 
   fun attachExternalSubtitle(
@@ -970,8 +1027,7 @@ constructor(
       _state.update { it.copy(externalSubtitles = updated) }
     }
 
-    val mediaItems = buildMediaItems(_state.value.queue)
-    player.setMediaItems(mediaItems, currentIdx, resumePos)
+    setQueueOnPlayer(player, _state.value.queue, currentIdx, resumePos)
     player.prepare()
     player.playWhenReady = wasPlaying
   }
@@ -1500,7 +1556,6 @@ constructor(
     if (snapshot.queue.isEmpty()) return
     val clampedIndex = snapshot.currentIndex.coerceIn(0, snapshot.queue.lastIndex)
     val player = acquirePlayer()
-    val mediaItems = buildMediaItems(snapshot.queue)
 
     _state.update {
       it.copy(
@@ -1514,10 +1569,13 @@ constructor(
       )
     }
 
-    player.setMediaItems(
-      mediaItems,
-      clampedIndex,
-      if (snapshot.isCurrentItemLive && resumePosMs <= 0L) C.TIME_UNSET else resumePosMs.coerceAtLeast(0L),
+    setQueueOnPlayer(
+      player = player,
+      videos = snapshot.queue,
+      startIndex = clampedIndex,
+      startPositionMs =
+        if (snapshot.isCurrentItemLive && resumePosMs <= 0L) C.TIME_UNSET
+        else resumePosMs.coerceAtLeast(0L),
     )
     player.setPlaybackSpeed(snapshot.playbackSpeed)
     player.prepare()
@@ -1540,6 +1598,12 @@ constructor(
     if (!preserveState) {
       parsedCuesBySubtitleUri.clear()
       externalSubtitlesByVideo.clear()
+      streamUriOverrides.clear()
+      streamMimeOverrides.clear()
+      streamAudioUriOverrides.clear()
+      streamAudioMimeOverrides.clear()
+      attemptedStreamMimeFallbacks.clear()
+      AuraStreamHeaderRegistry.clear()
     }
     updatePlaybackState {
       if (preserveState) {
@@ -1627,9 +1691,57 @@ constructor(
 
   private fun resolveProtocolBadge(video: VideoItem?): String? {
     if (video == null || video.sourceType != VideoSourceType.NETWORK_STREAM) return null
+    if (video.mimeType == "video/youtube" || YouTubeUrlParser.isYouTubeUrl(video.uri)) {
+      val overrideUri = streamUriOverrides[video.id]
+      val overrideMime = streamMimeOverrides[video.id]
+      val subBadge =
+        when {
+          overrideMime == MimeTypes.APPLICATION_M3U8 || overrideUri?.contains(".m3u8", true) == true -> "HLS"
+          overrideMime == MimeTypes.APPLICATION_MPD || overrideUri?.contains(".mpd", true) == true -> "DASH"
+          !streamAudioUriOverrides[video.id].isNullOrBlank() -> "HD"
+          else -> null
+        }
+      return if (subBadge != null) "YouTube • $subBadge" else "YouTube"
+    }
     val effectiveUri = streamUriOverrides[video.id] ?: video.uri
     val effectiveMime = streamMimeOverrides[video.id] ?: video.mimeType
     return NetworkStreamUrlValidator.detectProtocolBadge(effectiveUri, effectiveMime)
+  }
+
+  private fun setQueueOnPlayer(
+    player: ExoPlayer,
+    videos: List<VideoItem>,
+    startIndex: Int,
+    startPositionMs: Long,
+  ) {
+    val mediaItems = buildMediaItems(videos)
+    val mediaSourceFactory = exoPlayerFactory.createMediaSourceFactory()
+    val hasCompanionAudio =
+      mediaSourceFactory != null &&
+        videos.any { !streamAudioUriOverrides[it.id].isNullOrBlank() }
+
+    if (hasCompanionAudio && mediaSourceFactory != null) {
+      val mediaSources =
+        videos.mapIndexed { index, video ->
+          val videoItem = mediaItems[index]
+          val videoSource = mediaSourceFactory.createMediaSource(videoItem)
+          val audioUri = streamAudioUriOverrides[video.id]
+          if (audioUri.isNullOrBlank()) {
+            videoSource
+          } else {
+            val audioItemBuilder =
+              MediaItem.Builder()
+                .setMediaId("${video.id}__audio")
+                .setUri(Uri.parse(audioUri))
+            streamAudioMimeOverrides[video.id]?.let { audioItemBuilder.setMimeType(it) }
+            val audioSource = mediaSourceFactory.createMediaSource(audioItemBuilder.build())
+            MergingMediaSource(true, true, videoSource, audioSource)
+          }
+        }
+      player.setMediaSources(mediaSources, startIndex, startPositionMs)
+    } else {
+      player.setMediaItems(mediaItems, startIndex, startPositionMs)
+    }
   }
 
   internal fun buildMediaItems(videos: List<VideoItem>): List<MediaItem> =

@@ -34,6 +34,7 @@ import com.example.media.MediaMetadataExtractor
 import com.example.media.MediaStoreVideoDataSource
 import com.example.player.AuraMediaCodecSelector
 import com.example.player.AuraPlayerManager
+import com.example.player.AuraStreamHeaderRegistry
 import com.example.player.DecoderMode
 import com.example.player.ExternalSubtitleDiscovery
 import com.example.player.NetworkStreamResolver
@@ -44,9 +45,12 @@ import com.example.player.ResolvedNetworkStream
 import com.example.player.StreamProtocol
 import com.example.player.StreamUrlValidationResult
 import com.example.player.TrackInspector
+import com.example.player.YouTubeStreamResolver
 import com.example.player.YouTubeUrlParser
 import com.example.ui.player.PlayerViewModel
 import com.example.ui.stream.NetworkStreamViewModel
+import org.json.JSONArray
+import org.json.JSONObject
 import com.example.utils.AppResult
 import com.example.utils.ErrorHandler
 import java.io.BufferedReader
@@ -560,9 +564,142 @@ class NetworkStreamingEngineTest {
     assertEquals("YouTube (ShortVid123)", item.title)
   }
 
+  @Test
+  fun `AuraStreamHeaderRegistry matches exact URLs and adaptive YouTube hosts without affecting regular HTTP`() {
+    AuraStreamHeaderRegistry.clear()
+    try {
+      val headers = mapOf("User-Agent" to "com.google.ios.youtube/19.45.4", "Origin" to "https://www.youtube.com")
+      AuraStreamHeaderRegistry.registerStreamHeaders(
+        urls = listOf("https://rr1---sn-abc.googlevideo.com/videoplayback?id=1"),
+        headers = headers,
+      )
+
+      // Subdomain adaptive segments inherit exact client headers
+      val segmentHeaders =
+        AuraStreamHeaderRegistry.headersForUri("https://rr5---sn-xyz.googlevideo.com/videoplayback?id=2")
+      assertEquals("com.google.ios.youtube/19.45.4", segmentHeaders["User-Agent"])
+
+      // Regular HTTP stream URLs remain clean
+      assertTrue(AuraStreamHeaderRegistry.headersForUri("https://cdn.example.com/movie.mp4").isEmpty())
+    } finally {
+      AuraStreamHeaderRegistry.clear()
+    }
+  }
+
+  @Test
+  fun `YouTubeStreamResolver parses adaptive pairs, HLS manifests, captions, and skips unreachable 403 URLs`() {
+    val playerJson =
+      JSONObject().apply {
+        put("playabilityStatus", JSONObject().apply { put("status", "OK") })
+        put(
+          "videoDetails",
+          JSONObject().apply {
+            put("title", "Aura Native Stream Test")
+            put("author", "Aura Creator")
+            put("lengthSeconds", "185")
+            put("isLiveContent", false)
+          },
+        )
+        put(
+          "streamingData",
+          JSONObject().apply {
+            put("hlsManifestUrl", "https://manifest.googlevideo.com/api/manifest/hls_variant/master.m3u8")
+            put(
+              "formats",
+              JSONArray().apply {
+                put(
+                  JSONObject().apply {
+                    put("itag", 18)
+                    put("url", "https://rr1.googlevideo.com/progressive360.mp4")
+                    put("mimeType", "video/mp4; codecs=\"avc1.42001E, mp4a.40.2\"")
+                    put("width", 640)
+                    put("height", 360)
+                    put("bitrate", 650000)
+                    put("audioChannels", 2)
+                  },
+                )
+              },
+            )
+            put(
+              "adaptiveFormats",
+              JSONArray().apply {
+                put(
+                  JSONObject().apply {
+                    put("itag", 137)
+                    put("url", "https://rr1.googlevideo.com/video1080.mp4")
+                    put("mimeType", "video/mp4; codecs=\"avc1.640028\"")
+                    put("width", 1920)
+                    put("height", 1080)
+                    put("bitrate", 3200000)
+                  },
+                )
+                put(
+                  JSONObject().apply {
+                    put("itag", 140)
+                    put("url", "https://rr1.googlevideo.com/audio128.m4a")
+                    put("mimeType", "audio/mp4; codecs=\"mp4a.40.2\"")
+                    put("bitrate", 128000)
+                    put("audioChannels", 2)
+                  },
+                )
+              },
+            )
+          },
+        )
+        put(
+          "captions",
+          JSONObject().apply {
+            put(
+              "playerCaptionsTracklistRenderer",
+              JSONObject().apply {
+                put(
+                  "captionTracks",
+                  JSONArray().apply {
+                    put(
+                      JSONObject().apply {
+                        put("baseUrl", "https://www.youtube.com/api/timedtext?v=Test123&lang=en")
+                        put("languageCode", "en")
+                        put("name", JSONObject().apply { put("simpleText", "English") })
+                      },
+                    )
+                  },
+                )
+              },
+            )
+          },
+        )
+      }
+
+    val parsed = YouTubeStreamResolver.parsePlayerResponseJson("Test123", playerJson)
+    assertEquals("Aura Native Stream Test", parsed.title)
+    assertEquals("Aura Creator", parsed.author)
+    assertEquals(185_000L, parsed.durationMs)
+    assertFalse(parsed.isLive)
+    assertEquals(1, parsed.captionTracks.size)
+    assertEquals(MimeTypes.TEXT_VTT, parsed.captionTracks[0].mimeType)
+    assertTrue(parsed.captionTracks[0].subtitleUri.contains("fmt=vtt"))
+
+    // Simulator rejects HLS manifest (e.g. 403), accepts 1080p adaptive video + AAC audio pair
+    val headers = mapOf("User-Agent" to "YouTubeTestClient/1.0")
+    val picked =
+      YouTubeStreamResolver.pickFirstReachableStream(
+        originalUrl = "https://youtube.com/watch?v=Test123",
+        parsed = parsed,
+        headers = headers,
+      ) { url, _, _ ->
+        !url.contains("hls_variant")
+      }
+
+    assertNotNull(picked)
+    assertEquals("https://rr1.googlevideo.com/video1080.mp4", picked?.resolvedUrl)
+    assertEquals("https://rr1.googlevideo.com/audio128.m4a", picked?.companionAudioUrl)
+    assertEquals(185_000L, picked?.resolvedDurationMs)
+    assertEquals("YouTubeTestClient/1.0", picked?.requestHeaders?.get("User-Agent"))
+  }
+
   @OptIn(ExperimentalCoroutinesApi::class)
   @Test
-  fun `PlayerViewModel loads YouTube stream into YouTubePlaybackState handles embed fallback and persists progress`() =
+  fun `PlayerViewModel loads YouTube stream into native ExoPlayer with SW decoder identically to HTTP URLs`() =
     runBlocking {
       Dispatchers.setMain(Dispatchers.Unconfined)
       try {
@@ -596,6 +733,30 @@ class NetworkStreamingEngineTest {
           )
         )
 
+        NetworkStreamResolver.resolverOverrideForTest = { originalUrl ->
+          ResolvedNetworkStream(
+            originalUrl = originalUrl,
+            resolvedUrl = "https://manifest.googlevideo.com/api/manifest/hls_variant/master.m3u8",
+            media3MimeType = MimeTypes.APPLICATION_M3U8,
+            containerMimeType = MimeTypes.APPLICATION_M3U8,
+            requestHeaders = mapOf("User-Agent" to "com.google.ios.youtube/19.45.4"),
+            resolvedTitle = "YouTube Native ExoPlayer Title",
+            resolvedAuthor = "Google Developers",
+            resolvedDurationMs = 240_000L,
+            subtitleTracks =
+              listOf(
+                com.example.domain.model.ExternalSubtitleAttachment(
+                  videoId = youtubeVideo.id,
+                  subtitleUri = "https://www.youtube.com/api/timedtext?v=M7lc1UVf-VE&fmt=vtt",
+                  displayName = "English (YouTube CC)",
+                  mimeType = MimeTypes.TEXT_VTT,
+                  language = "en",
+                  isAutoDiscovered = true,
+                )
+              ),
+          )
+        }
+
         val playlistRepo =
           PlaylistRepositoryImpl(
             playlistDao = database.playlistDao(),
@@ -616,28 +777,34 @@ class NetworkStreamingEngineTest {
           )
         val collectJob = launch(Dispatchers.Unconfined) { vm.uiState.collect() }
 
-        vm.loadAndPlay(youtubeVideo.id, playlistId = null)
-        val loaded = withTimeout(3_000L) { vm.uiState.first { it.youTubePlayback != null } }
-        assertEquals("M7lc1UVf-VE", loaded.youTubePlayback?.videoRef?.videoId)
-        assertEquals(20_000L, loaded.youTubePlayback?.currentPositionMs)
-        assertFalse(loaded.isLoadingSource)
-
-        vm.onYouTubeReady()
-        vm.onYouTubeProgress(positionMs = 42_000L, durationMs = 240_000L, title = "YouTube API Demo")
-        val updated =
+        vm.loadAndPlay(youtubeVideo.id, playlistId = null, forceSoftwareDecoder = true)
+        val loaded =
           withTimeout(3_000L) {
-            vm.uiState.first { it.youTubePlayback?.resolvedTitle == "YouTube API Demo" }
+            vm.uiState.first {
+              !it.isLoadingSource && it.playback.currentVideo?.id == youtubeVideo.id
+            }
           }
-        assertEquals(42_000L, updated.youTubePlayback?.currentPositionMs)
-        assertEquals(240_000L, updated.youTubePlayback?.durationMs)
 
-        // Restricted embed error 150 automatically switches to Mobile Web fallback
-        vm.onYouTubeEmbedError(150)
+        // Plays inside native ExoPlayer (not WebView), with SW decoder and resolved metadata
+        assertNull(loaded.youTubePlayback)
+        assertNull(loaded.playback.playerError)
+        assertEquals("YouTube Native ExoPlayer Title", loaded.playback.currentVideo?.title)
+        assertEquals("YouTube • Google Developers", loaded.playback.currentVideo?.folderName)
+        assertEquals(240_000L, loaded.playback.durationMs)
+        assertEquals(20_000L, loaded.playback.currentPositionMs)
+        assertEquals(DecoderMode.SOFTWARE_FALLBACK, loaded.playback.decoderMode)
+        assertEquals("YouTube • HLS", loaded.playback.streamProtocolBadge)
+        assertEquals(1, loaded.playback.externalSubtitles.size)
+        assertEquals(
+          "com.google.ios.youtube/19.45.4",
+          AuraStreamHeaderRegistry.headersForUri("https://rr2.googlevideo.com/seg.ts")["User-Agent"],
+        )
+
+        // Manual fallback remains available if user explicitly triggers it
+        vm.openYouTubeWebFallback()
         val fallbackState =
-          withTimeout(3_000L) {
-            vm.uiState.first { it.youTubePlayback?.fallbackToMobileWeb == true }
-          }
-        assertNull(fallbackState.youTubePlayback?.errorMessage)
+          withTimeout(3_000L) { vm.uiState.first { it.youTubePlayback != null } }
+        assertTrue(fallbackState.youTubePlayback?.fallbackToMobileWeb == true)
 
         vm.onLeavePlayer(preservePlayer = false)
         val cleared = withTimeout(3_000L) { vm.uiState.first { it.youTubePlayback == null } }
@@ -645,6 +812,90 @@ class NetworkStreamingEngineTest {
 
         collectJob.cancel()
       } finally {
+        NetworkStreamResolver.resolverOverrideForTest = null
+        AuraStreamHeaderRegistry.clear()
+        Dispatchers.resetMain()
+      }
+    }
+
+  @OptIn(ExperimentalCoroutinesApi::class)
+  @Test
+  fun `PlayerViewModel surfaces resolution error without forcing WebView when YouTube extraction fails`() =
+    runBlocking {
+      Dispatchers.setMain(Dispatchers.Unconfined)
+      try {
+        val restrictedYt =
+          VideoItem(
+            id = "yt_vid_err",
+            uri = "https://www.youtube.com/watch?v=PrivateVid1",
+            title = "YouTube (PrivateVid1)",
+            folderName = "YouTube",
+            durationMs = 0L,
+            width = 0,
+            height = 0,
+            sizeBytes = 0L,
+            mimeType = "video/youtube",
+            sourceType = VideoSourceType.NETWORK_STREAM,
+            dateAddedMs = 1000L,
+          )
+        database.videoDao().upsertVideo(
+          com.example.database.entity.VideoEntity(
+            id = restrictedYt.id,
+            uri = restrictedYt.uri,
+            title = restrictedYt.title,
+            folderName = restrictedYt.folderName,
+            durationMs = restrictedYt.durationMs,
+            width = restrictedYt.width,
+            height = restrictedYt.height,
+            sizeBytes = restrictedYt.sizeBytes,
+            mimeType = restrictedYt.mimeType,
+            sourceType = restrictedYt.sourceType.name,
+            dateAddedMs = restrictedYt.dateAddedMs,
+          )
+        )
+
+        NetworkStreamResolver.resolverOverrideForTest = { originalUrl ->
+          ResolvedNetworkStream(
+            originalUrl = originalUrl,
+            resolvedUrl = originalUrl,
+            media3MimeType = null,
+            containerMimeType = "video/youtube",
+            resolutionError = "This video is private or unavailable.",
+          )
+        }
+
+        val playlistRepo =
+          PlaylistRepositoryImpl(
+            playlistDao = database.playlistDao(),
+            errorHandler = ErrorHandler(),
+            ioDispatcher = Dispatchers.Unconfined,
+          )
+        val vm =
+          PlayerViewModel(
+            playerManager = playerManager,
+            videoRepository = repository,
+            playlistRepository = playlistRepo,
+            settingsRepository = FakeStreamSettingsRepository(),
+            externalSubtitleDiscovery =
+              ExternalSubtitleDiscovery(context, database.externalSubtitleDao()),
+            savePlaybackProgressUseCase = SavePlaybackProgressUseCase(repository),
+            toggleFavoriteUseCase = ToggleFavoriteUseCase(repository),
+          )
+        val collectJob = launch(Dispatchers.Unconfined) { vm.uiState.collect() }
+
+        vm.loadAndPlay(restrictedYt.id, playlistId = null)
+        val failed =
+          withTimeout(3_000L) {
+            vm.uiState.first { !it.isLoadingSource && it.playback.playerError != null }
+          }
+
+        assertNull(failed.youTubePlayback)
+        assertEquals("YouTube Stream Unavailable", failed.playback.errorTitle)
+        assertEquals("This video is private or unavailable.", failed.playback.playerError?.message)
+
+        collectJob.cancel()
+      } finally {
+        NetworkStreamResolver.resolverOverrideForTest = null
         Dispatchers.resetMain()
       }
     }

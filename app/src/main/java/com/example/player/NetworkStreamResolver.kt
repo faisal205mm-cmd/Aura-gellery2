@@ -1,6 +1,7 @@
 package com.example.player
 
 import androidx.media3.common.MimeTypes
+import com.example.domain.model.ExternalSubtitleAttachment
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -12,6 +13,15 @@ data class ResolvedNetworkStream(
   val resolvedUrl: String,
   val media3MimeType: String?,
   val containerMimeType: String?,
+  val companionAudioUrl: String? = null,
+  val companionAudioMimeType: String? = null,
+  val requestHeaders: Map<String, String> = emptyMap(),
+  val resolvedTitle: String? = null,
+  val resolvedAuthor: String? = null,
+  val resolvedDurationMs: Long = 0L,
+  val isLive: Boolean = false,
+  val subtitleTracks: List<ExternalSubtitleAttachment> = emptyList(),
+  val resolutionError: String? = null,
 )
 
 /**
@@ -51,8 +61,12 @@ object NetworkStreamResolver {
       setOf(RegexOption.IGNORE_CASE),
     )
 
+  @Volatile
+  internal var resolverOverrideForTest: (suspend (String) -> ResolvedNetworkStream)? = null
+
   suspend fun resolve(rawUrl: String): ResolvedNetworkStream =
     withContext(Dispatchers.IO) {
+      resolverOverrideForTest?.let { return@withContext it(rawUrl) }
       val validated = NetworkStreamUrlValidator.validate(rawUrl)
       val normalized =
         (validated as? StreamUrlValidationResult.Valid)?.normalizedUrl ?: rawUrl.trim()
@@ -60,6 +74,10 @@ object NetworkStreamResolver {
       val initialMedia3Mime = initialProtocol?.media3MimeType
       val initialContainerMime =
         (validated as? StreamUrlValidationResult.Valid)?.inferredContainerMime
+
+      if (initialProtocol == StreamProtocol.YOUTUBE || YouTubeUrlParser.parse(normalized) != null) {
+        return@withContext YouTubeStreamResolver.resolve(normalized)
+      }
 
       val lower = normalized.lowercase()
       val hasExplicitAdaptiveExtension =

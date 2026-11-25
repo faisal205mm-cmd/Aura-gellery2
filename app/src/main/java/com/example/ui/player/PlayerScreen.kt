@@ -141,6 +141,7 @@ import com.example.player.PipController
 import com.example.player.PlaybackErrorClassifier
 import com.example.player.TrackInspector
 import com.example.player.VideoSurfaceMode
+import com.example.player.YouTubeUrlParser
 import com.example.ui.components.VideoInfoSheet
 import com.example.ui.theme.CinemaHudScrim
 import com.example.ui.theme.CinemaPlayerBackdrop
@@ -1167,6 +1168,14 @@ fun PlayerScreen(
               ) {
                 Text("Retry Playback")
               }
+            }
+          }
+          if (playback.currentVideo?.let { YouTubeUrlParser.isYouTubeUrl(it.uri) } == true) {
+            FilledTonalButton(
+              onClick = viewModel::openYouTubeWebFallback,
+              modifier = Modifier.height(48.dp).testTag("player_youtube_web_fallback_button"),
+            ) {
+              Text("Open Web Fallback")
             }
           }
         }

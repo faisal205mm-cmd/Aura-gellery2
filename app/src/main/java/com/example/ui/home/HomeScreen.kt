@@ -95,6 +95,7 @@ import com.example.player.AuraPlayerManager
 import com.example.player.DecoderMode
 import com.example.player.PlaybackErrorClassifier
 import com.example.player.VideoSurfaceMode
+import com.example.player.YouTubeUrlParser
 import com.example.ui.HomePlaybackRequest
 import com.example.ui.player.AuraVideoPlayerSurface
 import com.example.ui.player.AuraYouTubePlayerView
@@ -486,6 +487,14 @@ fun HomeScreen(
                   modifier = Modifier.heightIn(min = 48.dp).testTag("home_player_error_close_button"),
                 ) {
                   Text("Close")
+                }
+              }
+              if (YouTubeUrlParser.isYouTubeUrl(activeVideo.uri)) {
+                FilledTonalButton(
+                  onClick = viewModel::openYouTubeWebFallback,
+                  modifier = Modifier.heightIn(min = 48.dp).testTag("home_youtube_web_fallback_button"),
+                ) {
+                  Text("Web Fallback")
                 }
               }
             }

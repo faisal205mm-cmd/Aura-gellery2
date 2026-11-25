@@ -309,15 +309,9 @@ fun NetworkStreamScreen(
                     modifier = Modifier.size(20.dp),
                   )
                   Spacer(modifier = Modifier.width(8.dp))
-                  val isYtUrl =
-                    (uiState.validation as? StreamUrlValidationResult.Valid)?.protocol ==
-                      com.example.player.StreamProtocol.YOUTUBE
                   Text(
-                    when {
-                      isYtUrl -> "Play YouTube Video"
-                      uiState.useSoftwareDecoder -> "Play Stream (SW Decoder)"
-                      else -> "Play Stream"
-                    }
+                    if (uiState.useSoftwareDecoder) "Play Stream (SW Decoder)"
+                    else "Play Stream"
                   )
                 }
               }

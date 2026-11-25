@@ -7,12 +7,12 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.RenderersFactory
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.util.EventLogger
 import com.example.media.MediaSessionCoordinator
@@ -27,6 +27,9 @@ import javax.inject.Singleton
 
 interface ExoPlayerFactory {
   fun create(): ExoPlayer
+
+  @OptIn(UnstableApi::class)
+  fun createMediaSourceFactory(): MediaSource.Factory? = null
 }
 
 @Module
@@ -107,22 +110,22 @@ object PlayerModule {
     capabilityReport: ResolutionSupportReport,
   ): ExoPlayerFactory {
     return object : ExoPlayerFactory {
+      @OptIn(UnstableApi::class)
+      override fun createMediaSourceFactory(): MediaSource.Factory {
+        val httpDataSourceFactory =
+          AuraHeaderAwareHttpDataSourceFactory(
+            defaultUserAgent = STREAM_USER_AGENT,
+            connectTimeoutMs = CONNECT_TIMEOUT_MS,
+            readTimeoutMs = READ_TIMEOUT_MS,
+          )
+        val dataSourceFactory = DefaultDataSource.Factory(context, httpDataSourceFactory)
+        val extractorsFactory = AuraExtractorsFactory()
+        return DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
+      }
+
       override fun create(): ExoPlayer {
         val renderersFactory = createRenderersFactory(context, codecSelector)
-
-        val httpDataSourceFactory =
-          DefaultHttpDataSource.Factory()
-            .setUserAgent(STREAM_USER_AGENT)
-            .setConnectTimeoutMs(CONNECT_TIMEOUT_MS)
-            .setReadTimeoutMs(READ_TIMEOUT_MS)
-            .setAllowCrossProtocolRedirects(true)
-
-        val dataSourceFactory = DefaultDataSource.Factory(context, httpDataSourceFactory)
-
-        val extractorsFactory = AuraExtractorsFactory()
-
-        val mediaSourceFactory =
-          DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
+        val mediaSourceFactory = createMediaSourceFactory()
 
         // Memory-tiered LoadControl: fast startup buffer (750ms-1000ms) & strict RAM ceiling
         val loadControl =
