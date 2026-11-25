@@ -697,11 +697,24 @@ class NetworkStreamingEngineTest {
     assertEquals("YouTubeTestClient/1.0", picked?.requestHeaders?.get("User-Agent"))
   }
 
-  @OptIn(ExperimentalCoroutinesApi::class)
+  private suspend fun awaitPlayerUiState(
+    vm: PlayerViewModel,
+    predicate: (com.example.ui.player.PlayerUiState) -> Boolean,
+  ): com.example.ui.player.PlayerUiState {
+    val deadlineMs = System.currentTimeMillis() + 5_000L
+    while (System.currentTimeMillis() < deadlineMs) {
+      shadowOf(Looper.getMainLooper()).idle()
+      val snapshot = vm.uiState.value
+      if (predicate(snapshot)) return snapshot
+      kotlinx.coroutines.delay(25L)
+    }
+    shadowOf(Looper.getMainLooper()).idle()
+    return vm.uiState.value
+  }
+
   @Test
   fun `PlayerViewModel loads YouTube stream into native ExoPlayer with SW decoder identically to HTTP URLs`() =
     runBlocking {
-      Dispatchers.setMain(Dispatchers.Unconfined)
       try {
         val youtubeVideo =
           VideoItem(
@@ -775,14 +788,11 @@ class NetworkStreamingEngineTest {
             savePlaybackProgressUseCase = SavePlaybackProgressUseCase(repository),
             toggleFavoriteUseCase = ToggleFavoriteUseCase(repository),
           )
-        val collectJob = launch(Dispatchers.Unconfined) { vm.uiState.collect() }
 
         vm.loadAndPlay(youtubeVideo.id, playlistId = null, forceSoftwareDecoder = true)
         val loaded =
-          withTimeout(3_000L) {
-            vm.uiState.first {
-              !it.isLoadingSource && it.playback.currentVideo?.id == youtubeVideo.id
-            }
+          awaitPlayerUiState(vm) {
+            !it.isLoadingSource && it.playback.currentVideo?.id == youtubeVideo.id
           }
 
         // Plays inside native ExoPlayer (not WebView), with SW decoder and resolved metadata
@@ -802,27 +812,21 @@ class NetworkStreamingEngineTest {
 
         // Manual fallback remains available if user explicitly triggers it
         vm.openYouTubeWebFallback()
-        val fallbackState =
-          withTimeout(3_000L) { vm.uiState.first { it.youTubePlayback != null } }
+        val fallbackState = awaitPlayerUiState(vm) { it.youTubePlayback != null }
         assertTrue(fallbackState.youTubePlayback?.fallbackToMobileWeb == true)
 
         vm.onLeavePlayer(preservePlayer = false)
-        val cleared = withTimeout(3_000L) { vm.uiState.first { it.youTubePlayback == null } }
+        val cleared = awaitPlayerUiState(vm) { it.youTubePlayback == null }
         assertNull(cleared.youTubePlayback)
-
-        collectJob.cancel()
       } finally {
         NetworkStreamResolver.resolverOverrideForTest = null
         AuraStreamHeaderRegistry.clear()
-        Dispatchers.resetMain()
       }
     }
 
-  @OptIn(ExperimentalCoroutinesApi::class)
   @Test
   fun `PlayerViewModel surfaces resolution error without forcing WebView when YouTube extraction fails`() =
     runBlocking {
-      Dispatchers.setMain(Dispatchers.Unconfined)
       try {
         val restrictedYt =
           VideoItem(
@@ -881,22 +885,18 @@ class NetworkStreamingEngineTest {
             savePlaybackProgressUseCase = SavePlaybackProgressUseCase(repository),
             toggleFavoriteUseCase = ToggleFavoriteUseCase(repository),
           )
-        val collectJob = launch(Dispatchers.Unconfined) { vm.uiState.collect() }
 
         vm.loadAndPlay(restrictedYt.id, playlistId = null)
         val failed =
-          withTimeout(3_000L) {
-            vm.uiState.first { !it.isLoadingSource && it.playback.playerError != null }
+          awaitPlayerUiState(vm) {
+            !it.isLoadingSource && it.playback.playerError != null
           }
 
         assertNull(failed.youTubePlayback)
         assertEquals("YouTube Stream Unavailable", failed.playback.errorTitle)
         assertEquals("This video is private or unavailable.", failed.playback.playerError?.message)
-
-        collectJob.cancel()
       } finally {
         NetworkStreamResolver.resolverOverrideForTest = null
-        Dispatchers.resetMain()
       }
     }
 

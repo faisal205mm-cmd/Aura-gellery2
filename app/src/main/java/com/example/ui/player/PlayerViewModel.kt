@@ -30,6 +30,7 @@ import com.example.player.YouTubePlaybackState
 import com.example.player.YouTubeUrlParser
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -41,6 +42,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class PlayerUiState(
   val playback: PlayerPlaybackState = PlayerPlaybackState(),
@@ -207,14 +209,16 @@ constructor(
         val resolutionError = resolvedStream?.resolutionError
         if (resolutionError != null) {
           pollingJob?.cancel()
-          playerManager.reportStreamResolutionError(
-            video = effectiveStartVideo,
-            queue = effectiveQueue,
-            startIndex = startIndex,
-            title = if (parsedYouTube != null) "YouTube Stream Unavailable" else "Stream Unavailable",
-            message = resolutionError,
-            isRetryable = true,
-          )
+          withContext(Dispatchers.Main.immediate) {
+            playerManager.reportStreamResolutionError(
+              video = effectiveStartVideo,
+              queue = effectiveQueue,
+              startIndex = startIndex,
+              title = if (parsedYouTube != null) "YouTube Stream Unavailable" else "Stream Unavailable",
+              message = resolutionError,
+              isRetryable = true,
+            )
+          }
           isLoadingSource.value = false
           return@launch
         }
@@ -249,30 +253,32 @@ constructor(
             }
           }
         }
-        playerManager.cacheParsedExternalSubtitles(
-          videoId = effectiveStartVideo.id,
-          attachments = discoveredSubtitles,
-          parsedByUri = parsedCuesMap,
-        )
-
         val effectivePreferSw = forceSoftwareDecoder || currentSettings.preferSoftwareDecoder
-        playerManager.playQueue(
-          videos = effectiveQueue,
-          startIndex = startIndex,
-          resumeSavedPosition = currentSettings.resumePlayback || urlStartMs > 0L,
-          initialSpeed = currentSettings.defaultPlaybackSpeed,
-          aspectMode = currentSettings.defaultAspectMode,
-          subtitlesEnabled = currentSettings.subtitlesEnabled,
-          preferredAudioLanguage = currentSettings.preferredAudioLanguage,
-          initialExternalSubtitles =
-            if (discoveredSubtitles.isNotEmpty()) {
-              mapOf(effectiveStartVideo.id to discoveredSubtitles)
-            } else {
-              emptyMap()
-            },
-          preferSoftwareDecoder = effectivePreferSw,
-          streamOverrides = resolvedStreamOverrides,
-        )
+        withContext(Dispatchers.Main.immediate) {
+          playerManager.cacheParsedExternalSubtitles(
+            videoId = effectiveStartVideo.id,
+            attachments = discoveredSubtitles,
+            parsedByUri = parsedCuesMap,
+          )
+
+          playerManager.playQueue(
+            videos = effectiveQueue,
+            startIndex = startIndex,
+            resumeSavedPosition = currentSettings.resumePlayback || urlStartMs > 0L,
+            initialSpeed = currentSettings.defaultPlaybackSpeed,
+            aspectMode = currentSettings.defaultAspectMode,
+            subtitlesEnabled = currentSettings.subtitlesEnabled,
+            preferredAudioLanguage = currentSettings.preferredAudioLanguage,
+            initialExternalSubtitles =
+              if (discoveredSubtitles.isNotEmpty()) {
+                mapOf(effectiveStartVideo.id to discoveredSubtitles)
+              } else {
+                emptyMap()
+              },
+            preferSoftwareDecoder = effectivePreferSw,
+            streamOverrides = resolvedStreamOverrides,
+          )
+        }
       }
       isLoadingSource.value = false
       startPolling()
