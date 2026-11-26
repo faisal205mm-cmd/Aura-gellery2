@@ -170,8 +170,7 @@ fun PlayerScreen(
   val subtitleCues by viewModel.subtitleCues.collectAsStateWithLifecycle()
   val playback = uiState.playback
   val ytState = uiState.youTubePlayback
-  val webState = uiState.webPlayback
-  val isYouTubeMode = ytState != null || webState != null
+  val isYouTubeMode = ytState != null
 
   val context = LocalContext.current
   val view = LocalView.current
@@ -757,15 +756,6 @@ fun PlayerScreen(
           onEmbedError = viewModel::onYouTubeEmbedError,
           onWebError = viewModel::onYouTubeWebError,
         )
-      } else if (webState != null) {
-        AuraWebVideoPlayerView(
-          pageUrl = webState.pageUrl,
-          reloadToken = webState.reloadToken,
-          isInPipMode = isInPipMode,
-          modifier = frameModifier,
-          onReady = viewModel::onWebVideoReady,
-          onWebError = viewModel::onWebVideoError,
-        )
       } else {
         AuraVideoPlayerSurface(
           player = activePlayer,
@@ -816,11 +806,8 @@ fun PlayerScreen(
     }
 
     val isBufferingNow =
-      when {
-        ytState != null -> ytState.isBuffering && !ytState.isReady && ytState.errorMessage == null
-        webState != null -> webState.isBuffering && !webState.isReady && webState.errorMessage == null
-        else -> uiState.isLoadingSource || (playback.isBuffering && playback.playerError == null)
-      }
+      if (ytState != null) ytState.isBuffering && !ytState.isReady && ytState.errorMessage == null
+      else uiState.isLoadingSource || (playback.isBuffering && playback.playerError == null)
 
     if (isBufferingNow) {
       if (isInPipMode) {
@@ -836,7 +823,6 @@ fun PlayerScreen(
             ytState != null ->
               if (ytState.fallbackToMobileWeb) "Loading YouTube Web Player…"
               else "Loading YouTube video…"
-            webState != null -> "Loading Web Video Player…"
             uiState.isLoadingSource -> "Preparing source…"
             isNetwork && playback.bufferedPercentage in 1..99 ->
               "Buffering stream (${playback.bufferedPercentage}%)"
@@ -1127,187 +1113,9 @@ fun PlayerScreen(
       }
     }
 
-    // Generic website WebView error card
-    val genericWebError = webState?.errorMessage
-    if (webState != null && genericWebError != null && !isInPipMode) {
-      Surface(
-        modifier =
-          Modifier.align(Alignment.Center)
-            .padding(24.dp)
-            .widthIn(max = 440.dp)
-            .testTag("player_error_card"),
-        shape = MaterialTheme.shapes.large,
-        color = Color(0xEB151520),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)),
-      ) {
-        Column(
-          modifier = Modifier.padding(24.dp),
-          horizontalAlignment = Alignment.CenterHorizontally,
-          verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-          Icon(
-            imageVector = Icons.Rounded.ErrorOutline,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.error,
-            modifier = Modifier.size(40.dp),
-          )
-          Text(
-            text = "Web Video Notice",
-            style = MaterialTheme.typography.titleLarge,
-            color = Color.White,
-            textAlign = TextAlign.Center,
-          )
-          Text(
-            text = genericWebError,
-            style = MaterialTheme.typography.bodyMedium,
-            color = Color.White.copy(alpha = 0.84f),
-            textAlign = TextAlign.Center,
-          )
-          Row(
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-          ) {
-            FilledTonalButton(
-              onClick = viewModel::retryNativeFromWebPlayer,
-              modifier = Modifier.height(48.dp),
-            ) {
-              Text("Try SW Native")
-            }
-            Button(
-              onClick = viewModel::retryWebPlayback,
-              modifier = Modifier.height(48.dp).testTag("player_retry_button"),
-            ) {
-              Text("Reload")
-            }
-          }
-          FilledTonalButton(
-            onClick = { openExternalBrowserUrl(context, webState.pageUrl) },
-            modifier = Modifier.height(48.dp),
-          ) {
-            Icon(
-              imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-              contentDescription = null,
-              modifier = Modifier.size(18.dp),
-            )
-            Spacer(modifier = Modifier.width(6.dp))
-            Text("Open in Browser")
-          }
-        }
-      }
-    }
-
-    // Compact top overlay bar for Generic Web Video mode
-    if (webState != null && !isInPipMode) {
-      Row(
-        modifier =
-          Modifier.align(Alignment.TopCenter)
-            .fillMaxWidth()
-            .background(
-              Brush.verticalGradient(
-                colors = listOf(Color.Black.copy(alpha = 0.78f), Color.Transparent)
-              )
-            )
-            .safeDrawingPadding()
-            .padding(horizontal = 8.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-      ) {
-        IconButton(
-          onClick = {
-            viewModel.onLeavePlayer(preservePlayer = preservePlayerOnBack)
-            onNavigateBack()
-          },
-          modifier = Modifier.minimumInteractiveComponentSize().testTag("player_back_button"),
-        ) {
-          Icon(
-            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-            contentDescription = "Back to gallery",
-            tint = Color.White,
-          )
-        }
-
-        Column(modifier = Modifier.weight(1f).padding(horizontal = 6.dp)) {
-          Text(
-            text = webState.resolvedTitle ?: webState.videoItem.title,
-            style = MaterialTheme.typography.titleMedium,
-            color = Color.White,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-          )
-          Text(
-            text = listOfNotNull("Web Player", webState.videoItem.folderName).joinToString(" • "),
-            style = MaterialTheme.typography.bodySmall,
-            color = Color.White.copy(alpha = 0.78f),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-          )
-        }
-
-        IconButton(
-          onClick = viewModel::retryNativeFromWebPlayer,
-          modifier = Modifier.minimumInteractiveComponentSize().testTag("web_try_native_sw_button"),
-        ) {
-          Icon(
-            imageVector = Icons.Rounded.Public,
-            contentDescription = "Try native SW player",
-            tint = Color.White,
-          )
-        }
-
-        IconButton(
-          onClick = viewModel::retryWebPlayback,
-          modifier = Modifier.minimumInteractiveComponentSize().testTag("web_reload_button"),
-        ) {
-          Icon(
-            imageVector = Icons.Rounded.Refresh,
-            contentDescription = "Reload page",
-            tint = Color.White,
-          )
-        }
-
-        IconButton(
-          onClick = { openExternalBrowserUrl(context, webState.pageUrl) },
-          modifier = Modifier.minimumInteractiveComponentSize().testTag("web_external_browser_button"),
-        ) {
-          Icon(
-            imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
-            contentDescription = "Open in browser",
-            tint = Color.White,
-          )
-        }
-
-        IconButton(
-          onClick = viewModel::toggleCurrentFavorite,
-          modifier = Modifier.minimumInteractiveComponentSize().testTag("player_favorite_button"),
-        ) {
-          val isFav = webState.videoItem.isFavorite
-          Icon(
-            imageVector = if (isFav) Icons.Rounded.Favorite else Icons.Outlined.FavoriteBorder,
-            contentDescription = "Toggle favorite",
-            tint = if (isFav) MaterialTheme.colorScheme.secondary else Color.White,
-          )
-        }
-
-        IconButton(
-          onClick = { showInfoSheet = true },
-          modifier = Modifier.minimumInteractiveComponentSize().testTag("player_info_button"),
-        ) {
-          Icon(
-            imageVector = Icons.Outlined.Info,
-            contentDescription = "Video info",
-            tint = Color.White,
-          )
-        }
-      }
-    }
-
     // Fatal playback / decoder error overlay
     val playerError = playback.playerError
     if (!isYouTubeMode && !uiState.isLoadingSource && playerError != null && !isInPipMode) {
-      val currentStreamVideo = playback.currentVideo
-      val isNetworkStream = currentStreamVideo?.sourceType == VideoSourceType.NETWORK_STREAM
-      val isYouTubeUri = currentStreamVideo?.let { YouTubeUrlParser.isYouTubeUrl(it.uri) } == true
-      val isHttpWebUri =
-        currentStreamVideo?.uri?.startsWith("http", ignoreCase = true) == true
       Surface(
         modifier =
           Modifier.align(Alignment.Center)
@@ -1353,7 +1161,7 @@ fun PlayerScreen(
                 Text("Try Software Decoder")
               }
             }
-            if (playerError.isRetryable || isNetworkStream) {
+            if (playerError.isRetryable) {
               Button(
                 onClick = viewModel::retry,
                 modifier = Modifier.height(48.dp).testTag("player_retry_button"),
@@ -1362,19 +1170,12 @@ fun PlayerScreen(
               }
             }
           }
-          if (isYouTubeUri) {
+          if (playback.currentVideo?.let { YouTubeUrlParser.isYouTubeUrl(it.uri) } == true) {
             FilledTonalButton(
               onClick = viewModel::openYouTubeWebFallback,
               modifier = Modifier.height(48.dp).testTag("player_youtube_web_fallback_button"),
             ) {
               Text("Open Web Fallback")
-            }
-          } else if (isNetworkStream && isHttpWebUri) {
-            FilledTonalButton(
-              onClick = { viewModel.openWebPlayerFallback(currentStreamVideo) },
-              modifier = Modifier.height(48.dp).testTag("player_web_fallback_button"),
-            ) {
-              Text("Open Web Player")
             }
           }
         }
@@ -1910,16 +1711,11 @@ fun PlayerScreen(
     }
   }
 
-  val activeVideo = ytState?.videoItem ?: webState?.videoItem ?: playback.currentVideo
+  val activeVideo = ytState?.videoItem ?: playback.currentVideo
   if (showInfoSheet && activeVideo != null && !isInPipMode) {
     VideoInfoSheet(
       video = activeVideo,
-      activeDecoderName =
-        when {
-          ytState != null -> "YouTube WebView Player"
-          webState != null -> "Web Video Player"
-          else -> playback.activeDecoderName
-        },
+      activeDecoderName = if (ytState != null) "YouTube WebView Player" else playback.activeDecoderName,
       isHardwareDecoder = playback.isHardwareDecoder,
       videoCodecMime = playback.videoCodecMime,
       videoCodecFourCc = playback.videoCodecFourCc,

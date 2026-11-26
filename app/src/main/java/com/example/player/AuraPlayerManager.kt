@@ -547,23 +547,15 @@ constructor(
             !streamAudioUriOverrides.containsKey(currentId)
         ) {
           val tried = attemptedStreamMimeFallbacks.getOrPut(currentId) { mutableSetOf() }
-          val effectiveUrl = streamUriOverrides[currentId] ?: currentVideo.uri
-          val validated = NetworkStreamUrlValidator.validate(effectiveUrl)
+          val validated =
+            NetworkStreamUrlValidator.validate(streamUriOverrides[currentId] ?: currentVideo.uri)
           val currentEffectiveMime =
             streamMimeOverrides[currentId]
               ?: (validated as? StreamUrlValidationResult.Valid)?.protocol?.media3MimeType
           if (currentEffectiveMime != null) tried.add(currentEffectiveMime)
-          val effectivePathLower = effectiveUrl.lowercase().substringBefore('?').substringBefore('#')
-          val hasExplicitProgressiveExt =
-            listOf(".mp4", ".m4v", ".mkv", ".webm", ".mov", ".avi", ".flv", ".wmv", ".3gp")
-              .any { effectivePathLower.endsWith(it) }
           val nextManifestMime =
-            if (!hasExplicitProgressiveExt && tried.size < 2) {
-              listOf(MimeTypes.APPLICATION_M3U8, MimeTypes.APPLICATION_MPD).firstOrNull { candidate ->
-                candidate !in tried && candidate != currentEffectiveMime
-              }
-            } else {
-              null
+            listOf(MimeTypes.APPLICATION_M3U8, MimeTypes.APPLICATION_MPD).firstOrNull { candidate ->
+              candidate !in tried && candidate != currentEffectiveMime
             }
           if (nextManifestMime != null) {
             tried.add(nextManifestMime)
@@ -574,8 +566,6 @@ constructor(
             updatePlaybackState { it.copy(streamProtocolBadge = badge) }
             rebuildAndPrepareCurrentQueue(resumePosMs = snapshot.currentPositionMs)
             return
-          } else {
-            streamMimeOverrides.remove(currentId)
           }
         }
 
@@ -1771,10 +1761,7 @@ constructor(
         )
       val includeManifestHost =
         resolved.media3MimeType == MimeTypes.APPLICATION_M3U8 ||
-          resolved.media3MimeType == MimeTypes.APPLICATION_MPD ||
-          resolved.requestHeaders.keys.any {
-            it.equals("Referer", ignoreCase = true) || it.equals("Cookie", ignoreCase = true)
-          }
+          resolved.media3MimeType == MimeTypes.APPLICATION_MPD
       AuraStreamHeaderRegistry.registerStreamHeaders(
         urls = urls,
         headers = resolved.requestHeaders,

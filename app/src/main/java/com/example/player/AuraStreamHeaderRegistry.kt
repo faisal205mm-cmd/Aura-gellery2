@@ -20,9 +20,6 @@ object AuraStreamHeaderRegistry {
   private val headersByExactUrl = ConcurrentHashMap<String, Map<String, String>>()
   private val headersByHostSuffix = ConcurrentHashMap<String, Map<String, String>>()
 
-  @Volatile
-  var cookiesProvider: ((String) -> String?)? = null
-
   fun registerStreamHeaders(
     urls: List<String>,
     headers: Map<String, String>,
@@ -58,11 +55,6 @@ object AuraStreamHeaderRegistry {
       }
     }
     return emptyMap()
-  }
-
-  fun cookiesForUri(uri: String): String? {
-    if (uri.isBlank()) return null
-    return runCatching { cookiesProvider?.invoke(uri)?.trim()?.takeIf { it.isNotBlank() } }.getOrNull()
   }
 
   fun clear() {
@@ -122,8 +114,7 @@ private class AuraHeaderAwareHttpDataSource(
   }
 
   override fun open(dataSpec: DataSpec): Long {
-    val uriString = dataSpec.uri.toString()
-    val registryHeaders = AuraStreamHeaderRegistry.headersForUri(uriString)
+    val registryHeaders = AuraStreamHeaderRegistry.headersForUri(dataSpec.uri.toString())
     val resolvedUserAgent =
       registryHeaders.entries
         .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
@@ -136,20 +127,8 @@ private class AuraHeaderAwareHttpDataSource(
         .setReadTimeoutMs(readTimeoutMs)
         .setAllowCrossProtocolRedirects(true)
 
-    val extraHeaders = LinkedHashMap<String, String>()
-    registryHeaders.forEach { (k, v) ->
-      if (!k.equals("User-Agent", ignoreCase = true)) {
-        extraHeaders[k] = v
-      }
-    }
-    if (extraHeaders.keys.none { it.equals("Cookie", ignoreCase = true) }) {
-      AuraStreamHeaderRegistry.cookiesForUri(uriString)?.let { cookie ->
-        extraHeaders["Cookie"] = cookie
-      }
-    }
-    if (extraHeaders.keys.none { it.equals("Accept", ignoreCase = true) }) {
-      extraHeaders["Accept"] = "*/*"
-    }
+    val extraHeaders =
+      registryHeaders.filterKeys { !it.equals("User-Agent", ignoreCase = true) }
     if (extraHeaders.isNotEmpty()) {
       factory.setDefaultRequestProperties(extraHeaders)
     }
