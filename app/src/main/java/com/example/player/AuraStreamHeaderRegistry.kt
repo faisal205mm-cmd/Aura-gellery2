@@ -49,6 +49,7 @@ object AuraStreamHeaderRegistry {
     if (uri.isBlank()) return emptyMap()
     headersByExactUrl[uri]?.let { return it }
     val host = extractHost(uri) ?: return emptyMap()
+    headersByHostSuffix[host]?.let { return it }
     for ((suffix, headers) in headersByHostSuffix.entries) {
       if (host == suffix || host.endsWith(".$suffix")) {
         return headers

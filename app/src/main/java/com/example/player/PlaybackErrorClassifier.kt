@@ -27,6 +27,7 @@ object PlaybackErrorClassifier {
     videoCodecs: String? = null,
     containerMimeType: String? = null,
     isYouTubeStream: Boolean = false,
+    strictSoftwareMode: Boolean = false,
   ): PlaybackErrorDiagnostics {
     val codecLabel = formatCodecLabel(videoMimeType, videoCodecs)
     val containerLabel =
@@ -40,7 +41,7 @@ object PlaybackErrorClassifier {
       PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
       PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
       PlaybackException.ERROR_CODE_DECODING_FAILED -> {
-        if (!usingSoftwareFallback && softwareDecoderAvailable) {
+        if (!usingSoftwareFallback && softwareDecoderAvailable && !strictSoftwareMode) {
           val msg =
             "Hardware decoder failed for $codecLabel on this device. Retry playback using the software decoder."
           PlaybackErrorDiagnostics(
@@ -52,10 +53,14 @@ object PlaybackErrorClassifier {
         } else {
           val containerSuffix = containerLabel?.let { " inside $it" }.orEmpty()
           val msg =
-            "No compatible hardware or software decoder is available on this device for $codecLabel$containerSuffix."
+            if (strictSoftwareMode) {
+              "Software decoder could not initialize or decode $codecLabel$containerSuffix in strict SW mode."
+            } else {
+              "No compatible hardware or software decoder is available on this device for $codecLabel$containerSuffix."
+            }
           PlaybackErrorDiagnostics(
             appError = AppError.Playback(msg, error.errorCode, error, isRetryable = false),
-            title = "Unsupported Video Codec",
+            title = if (strictSoftwareMode) "Software Decoder Error" else "Unsupported Video Codec",
             canRetryWithSoftwareDecoder = false,
             isUnsupportedCodec = true,
           )
@@ -66,7 +71,12 @@ object PlaybackErrorClassifier {
       PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES -> {
         val isFormatUnsupportedOnly =
           error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED
-        if (isFormatUnsupportedOnly && !usingSoftwareFallback && softwareDecoderAvailable) {
+        if (
+          isFormatUnsupportedOnly &&
+            !usingSoftwareFallback &&
+            softwareDecoderAvailable &&
+            !strictSoftwareMode
+        ) {
           val msg =
             "Hardware decoder could not decode $codecLabel. Retry playback using the device software decoder."
           PlaybackErrorDiagnostics(
@@ -78,10 +88,14 @@ object PlaybackErrorClassifier {
         } else {
           val containerSuffix = containerLabel?.let { " in $it" }.orEmpty()
           val msg =
-            "$codecLabel$containerSuffix is not supported by this device's media decoders or exceeds hardware capabilities."
+            if (strictSoftwareMode) {
+              "$codecLabel$containerSuffix is not supported by the active software decoder."
+            } else {
+              "$codecLabel$containerSuffix is not supported by this device's media decoders or exceeds hardware capabilities."
+            }
           PlaybackErrorDiagnostics(
             appError = AppError.Playback(msg, error.errorCode, error, isRetryable = false),
-            title = "Unsupported Codec or Profile",
+            title = if (strictSoftwareMode) "Unsupported Format for Software Decoder" else "Unsupported Codec or Profile",
             canRetryWithSoftwareDecoder = false,
             isUnsupportedCodec = true,
           )
@@ -150,7 +164,7 @@ object PlaybackErrorClassifier {
         val msg =
           when {
             isYouTubeAccessDenied ->
-              "YouTube denied or expired this stream link (HTTP $statusCode). Tap Retry Playback to switch to another stream source or open Web Fallback."
+              "YouTube stream link expired or was rejected (HTTP $statusCode). Tap Retry Playback to fetch a fresh stream source."
             statusCode == 401 || statusCode == 403 ->
               "Server denied access to this stream (HTTP $statusCode)."
             statusCode == 404 -> "Stream not found on server (HTTP 404). Check that the URL is active."

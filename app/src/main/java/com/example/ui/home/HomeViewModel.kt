@@ -130,7 +130,7 @@ constructor(
   private var geminiJob: Job? = null
   private var activeGeminiVideoId: String? = null
   private var lastHomeRequest: HomePlaybackRequest? = null
-  private val autoRecoveredYouTubeIds = mutableSetOf<String>()
+  private val autoRecoveredStreamIds = mutableSetOf<String>()
   private var lastPersistedAtMs: Long = 0L
   private var lastPersistedVideoId: String? = null
   private var lastPersistedPositionMs: Long = -1L
@@ -220,12 +220,12 @@ constructor(
         if (!hasSession || loading) return@collect
         val err = playbackState.playerError ?: return@collect
         val currentVideo = playbackState.currentVideo ?: return@collect
+        val isYouTubeStream = YouTubeUrlParser.isYouTubeUrl(currentVideo.uri)
         if (
           currentVideo.sourceType == VideoSourceType.NETWORK_STREAM &&
-            YouTubeUrlParser.isYouTubeUrl(currentVideo.uri) &&
             youTubePlayback.value == null &&
             isAutoRecoverableStreamError(err.errorCode) &&
-            autoRecoveredYouTubeIds.add(currentVideo.id)
+            autoRecoveredStreamIds.add(currentVideo.id)
         ) {
           val req =
             lastHomeRequest?.takeIf { it.videoId == currentVideo.id }
@@ -233,7 +233,7 @@ constructor(
           loadVideoForHome(
             request = req,
             forceReResolve = true,
-            preferProxyFallback = true,
+            preferProxyFallback = isYouTubeStream,
           )
         }
       }
@@ -242,6 +242,7 @@ constructor(
 
   private fun isAutoRecoverableStreamError(errorCode: Int?): Boolean =
     errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
+      errorCode == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND ||
       errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
       errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
       errorCode == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE ||
@@ -320,7 +321,7 @@ constructor(
           return@launch
         }
         if (!forceReResolve) {
-          autoRecoveredYouTubeIds.remove(request.videoId)
+          autoRecoveredStreamIds.remove(request.videoId)
           playerManager.clearFailedStreamUrls(request.videoId)
         }
 
@@ -406,7 +407,11 @@ constructor(
           val resolutionError =
             resolvedStream?.resolutionError
               ?: if (repeatedFailedUrl) {
-                "YouTube denied access to all available stream endpoints (HTTP 403). Tap Retry or open Web Fallback."
+                if (parsedYouTube != null) {
+                  "YouTube rejected or expired all discovered stream endpoints for this video. Tap Retry to try again."
+                } else {
+                  "All discovered stream URLs for this link failed to play. Tap Retry to try again."
+                }
               } else {
                 null
               }
@@ -462,6 +467,9 @@ constructor(
               parsedByUri = parsedCuesMap,
             )
 
+            val effectivePreferSw =
+              currentSettings.preferSoftwareDecoder ||
+                effectiveStartVideo.sourceType == VideoSourceType.NETWORK_STREAM
             playerManager.playQueue(
               videos = effectiveQueue,
               startIndex = startIndex,
@@ -476,10 +484,10 @@ constructor(
                 } else {
                   emptyMap()
                 },
-              preferSoftwareDecoder =
-                currentSettings.preferSoftwareDecoder ||
-                  effectiveStartVideo.sourceType == VideoSourceType.NETWORK_STREAM,
+              preferSoftwareDecoder = effectivePreferSw,
               streamOverrides = resolvedStreamOverrides,
+              strictSoftwareDecoder =
+                effectivePreferSw && effectiveStartVideo.sourceType == VideoSourceType.NETWORK_STREAM,
             )
           }
           startPolling()
@@ -817,10 +825,11 @@ constructor(
     val activeVideo = playerManager.state.value.currentVideo ?: uiState.value.activeVideo
     val isNetworkStream = activeVideo?.sourceType == VideoSourceType.NETWORK_STREAM
     val isYouTubeStream = activeVideo != null && YouTubeUrlParser.isYouTubeUrl(activeVideo.uri)
+    val err = playerManager.state.value.playerError
     val needsReResolution =
       isNetworkStream &&
         (playerManager.currentPlayer?.mediaItemCount == 0 ||
-          (isYouTubeStream && playerManager.state.value.playerError != null))
+          (err != null && (isYouTubeStream || isAutoRecoverableStreamError(err.errorCode))))
     val req = lastHomeRequest
     if (needsReResolution && req != null) {
       loadVideoForHome(

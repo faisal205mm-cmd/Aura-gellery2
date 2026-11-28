@@ -5,6 +5,7 @@ import com.example.domain.model.ExternalSubtitleAttachment
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -41,6 +42,15 @@ object YouTubeStreamResolver {
     OkHttpClient.Builder()
       .connectTimeout(3_000L, TimeUnit.MILLISECONDS)
       .readTimeout(3_000L, TimeUnit.MILLISECONDS)
+      .followRedirects(true)
+      .followSslRedirects(true)
+      .build()
+  }
+
+  private val proxyClient: OkHttpClient by lazy {
+    OkHttpClient.Builder()
+      .connectTimeout(5_000L, TimeUnit.MILLISECONDS)
+      .readTimeout(6_500L, TimeUnit.MILLISECONDS)
       .followRedirects(true)
       .followSslRedirects(true)
       .build()
@@ -88,6 +98,7 @@ object YouTubeStreamResolver {
 
   private val clientProfiles =
     listOf(
+      // 0: Native Oculus/Android VR — no browser Origin/Referer headers (prevents client mismatch & bot-check 403)
       InnertubeClientProfile(
         name = "ANDROID_VR",
         version = "1.60.19",
@@ -99,9 +110,8 @@ object YouTubeStreamResolver {
         osName = "Android",
         osVersion = "12L",
         androidSdkVersion = 32,
-        clientScreen = "WATCH",
-        originHeader = "https://www.youtube.com",
       ),
+      // 1: Newer ANDROID_VR fallback
       InnertubeClientProfile(
         name = "ANDROID_VR",
         version = "1.62.27",
@@ -113,9 +123,8 @@ object YouTubeStreamResolver {
         osName = "Android",
         osVersion = "12L",
         androidSdkVersion = 32,
-        clientScreen = "WATCH",
-        originHeader = "https://www.youtube.com",
       ),
+      // 2: Smart TV HTML5 client
       InnertubeClientProfile(
         name = "TVHTML5",
         version = "7.20250312.16.00",
@@ -125,6 +134,7 @@ object YouTubeStreamResolver {
         originHeader = "https://www.youtube.com",
         refererHeader = "https://www.youtube.com/",
       ),
+      // 3: Web Embedded Player (frequently playable without login on embeddable videos)
       InnertubeClientProfile(
         name = "WEB_EMBEDDED_PLAYER",
         version = "1.20250310.01.00",
@@ -135,6 +145,7 @@ object YouTubeStreamResolver {
         originHeader = "https://www.youtube.com",
         refererHeader = "https://www.youtube.com/",
       ),
+      // 4: TV Embedded Player
       InnertubeClientProfile(
         name = "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
         version = "2.0",
@@ -145,6 +156,7 @@ object YouTubeStreamResolver {
         originHeader = "https://www.youtube.com",
         refererHeader = "https://www.youtube.com/",
       ),
+      // 5: Native iOS client (no browser Origin/Referer)
       InnertubeClientProfile(
         name = "IOS",
         version = "20.10.4",
@@ -156,6 +168,7 @@ object YouTubeStreamResolver {
         osName = "iPhone",
         osVersion = "18.3.1.22D72",
       ),
+      // 6: Native Android client
       InnertubeClientProfile(
         name = "ANDROID",
         version = "19.44.38",
@@ -165,6 +178,27 @@ object YouTubeStreamResolver {
         osVersion = "14",
         androidSdkVersion = 34,
       ),
+      // 7: Android Testsuite (often avoids bot-check on Shorts & public VODs)
+      InnertubeClientProfile(
+        name = "ANDROID_TESTSUITE",
+        version = "1.9",
+        clientIdHeader = "30",
+        userAgent = "com.google.android.youtube/1.9 (Linux; U; Android 14) gzip",
+        osName = "Android",
+        osVersion = "14",
+        androidSdkVersion = 34,
+      ),
+      // 8: Mobile Web client
+      InnertubeClientProfile(
+        name = "MWEB",
+        version = "2.20250311.03.00",
+        clientIdHeader = "2",
+        userAgent = NetworkStreamResolver.BROWSER_USER_AGENT,
+        clientScreen = "WATCH",
+        originHeader = "https://m.youtube.com",
+        refererHeader = "https://m.youtube.com/",
+      ),
+      // 9: Android Creator fallback
       InnertubeClientProfile(
         name = "ANDROID_CREATOR",
         version = "24.47.100",
@@ -178,6 +212,14 @@ object YouTubeStreamResolver {
 
   @Volatile private var cachedVisitorData: String? = null
   @Volatile private var cachedVisitorDataExpiresAtMs: Long = 0L
+  @Volatile private var cachedApiKey: String? = null
+  private val cipherOpsCache = java.util.concurrent.ConcurrentHashMap<String, List<CipherOp>>()
+
+  internal sealed interface CipherOp {
+    data object Reverse : CipherOp
+    data class Splice(val count: Int) : CipherOp
+    data class Swap(val index: Int) : CipherOp
+  }
 
   private val pipedFallbacks =
     listOf(
@@ -185,6 +227,8 @@ object YouTubeStreamResolver {
       "https://pipedapi.adminforge.de",
       "https://api.piped.private.coffee",
       "https://pipedapi.darkness.services",
+      "https://pipedapi.leptons.xyz",
+      "https://pipedapi.nosebs.ru",
       "https://pipedapi-libre.kavin.rocks",
       "https://api.piped.projectsegfau.lt",
     )
@@ -195,6 +239,10 @@ object YouTubeStreamResolver {
       "https://yewtu.be",
       "https://invidious.nerdvpn.de",
       "https://invidious.privacyredirect.com",
+      "https://inv.tux.pizza",
+      "https://iv.datura.network",
+      "https://invidious.fdn.fr",
+      "https://invidious.jing.rocks",
     )
 
   internal data class ParsedFormat(
@@ -234,6 +282,7 @@ object YouTubeStreamResolver {
     val visitorData: String?,
     val apiKey: String?,
     val signatureTimestamp: Int?,
+    val playerJsUrl: String?,
     val playerResponse: JSONObject?,
   )
 
@@ -266,8 +315,14 @@ object YouTubeStreamResolver {
         if (bestCaptions.isEmpty() && parsed.captionTracks.isNotEmpty()) {
           bestCaptions = parsed.captionTracks
         }
-        if (!parsed.playabilityReason.isNullOrBlank()) {
-          lastErrorReason = parsed.playabilityReason
+        val reason = parsed.playabilityReason?.trim()
+        if (!reason.isNullOrBlank()) {
+          val isBotWallReason =
+            reason.contains("sign in", ignoreCase = true) ||
+              reason.contains("bot", ignoreCase = true)
+          if (lastErrorReason == null || !isBotWallReason) {
+            lastErrorReason = reason
+          }
         }
       }
 
@@ -283,54 +338,59 @@ object YouTubeStreamResolver {
         )?.let { return@withContext it }
       }
 
-      val initialVisitorData = getOrFetchVisitorData(clientProfiles.first())
+      val initialVisitorData =
+        getOrFetchVisitorData(clientProfiles.first(), cachedApiKey)
+          ?: fetchSwJsDataVisitorData()
 
-      // Phase 1: Try PO-token-free ANDROID_VR client with valid visitorData first (fast JSON)
+      // Phase 1: Try clean native ANDROID_VR & ANDROID_TESTSUITE concurrently (fast JSON, no Origin mismatch)
       if (!preferProxyFallback) {
-        for (profile in clientProfiles.take(1)) {
-          val json =
-            fetchInnertubePlayer(
-              videoId = ref.videoId,
-              profile = profile,
-              visitorData = initialVisitorData,
-              apiKey = null,
-              signatureTimestamp = null,
-            )
-          if (json != null) {
-            val parsed = parsePlayerResponseJson(ref.videoId, json)
-            captureMetadata(parsed)
-            pickFirstReachableStream(
-              originalUrl = rawUrl,
-              parsed = parsed,
-              headers = profile.exoPlayerHeaders(),
-              skipUrls = skipUrls,
-            )?.let { return@withContext it }
-          }
-        }
+        val phase1Profiles = listOf(clientProfiles[0], clientProfiles[1], clientProfiles[7])
+        resolveInnertubeBatchConcurrently(
+          originalUrl = rawUrl,
+          videoId = ref.videoId,
+          profiles = phase1Profiles,
+          visitorData = initialVisitorData,
+          apiKey = cachedApiKey,
+          signatureTimestamp = null,
+          signatureOps = emptyList(),
+          skipUrls = skipUrls,
+          onMetadata = ::captureMetadata,
+        )?.let { return@withContext it }
       }
 
-      // Phase 2: Fetch watch/embed page for visitorData + API key + signatureTimestamp + ytInitialPlayerResponse
-      val watchContext = fetchWatchPageContext(ref.videoId)
-      val embedContext =
-        if (watchContext?.apiKey == null || watchContext.signatureTimestamp == null) {
-          fetchEmbedPageContext(ref.videoId)
-        } else {
-          null
+      // Phase 2: Concurrently fetch /embed/ and /watch HTML for apiKey, visitorData, sts, playerJsUrl & inline JSON
+      val (watchContext, embedContext) =
+        coroutineScope {
+          val embedDeferred = async(Dispatchers.IO) { fetchEmbedPageContext(ref.videoId) }
+          val watchDeferred = async(Dispatchers.IO) { fetchWatchPageContext(ref.videoId) }
+          watchDeferred.await() to embedDeferred.await()
         }
-      val effectiveVisitorData =
-        watchContext?.visitorData ?: embedContext?.visitorData ?: initialVisitorData
-      val effectiveApiKey = watchContext?.apiKey ?: embedContext?.apiKey
-      val effectiveSts = watchContext?.signatureTimestamp ?: embedContext?.signatureTimestamp
 
-      if (watchContext?.playerResponse != null) {
-        val parsed = parsePlayerResponseJson(ref.videoId, watchContext.playerResponse)
+      val effectiveApiKey =
+        (watchContext?.apiKey ?: embedContext?.apiKey ?: cachedApiKey)?.also { cachedApiKey = it }
+      val effectiveVisitorData =
+        watchContext?.visitorData
+          ?: embedContext?.visitorData
+          ?: initialVisitorData
+          ?: getOrFetchVisitorData(clientProfiles.first(), effectiveApiKey)
+      val effectiveSts = watchContext?.signatureTimestamp ?: embedContext?.signatureTimestamp
+      val effectivePlayerJsUrl = watchContext?.playerJsUrl ?: embedContext?.playerJsUrl
+      val signatureOps =
+        if (!effectivePlayerJsUrl.isNullOrBlank()) {
+          getOrFetchSignatureOps(effectivePlayerJsUrl)
+        } else {
+          emptyList()
+        }
+
+      val webHeaders =
+        mapOf(
+          "User-Agent" to NetworkStreamResolver.BROWSER_USER_AGENT,
+          "Origin" to "https://www.youtube.com",
+          "Referer" to "https://www.youtube.com/",
+        )
+      listOfNotNull(embedContext?.playerResponse, watchContext?.playerResponse).forEach { inlineJson ->
+        val parsed = parsePlayerResponseJson(ref.videoId, inlineJson, signatureOps)
         captureMetadata(parsed)
-        val webHeaders =
-          mapOf(
-            "User-Agent" to NetworkStreamResolver.BROWSER_USER_AGENT,
-            "Origin" to "https://www.youtube.com",
-            "Referer" to "https://www.youtube.com/",
-          )
         pickFirstReachableStream(
           originalUrl = rawUrl,
           parsed = parsed,
@@ -339,40 +399,47 @@ object YouTubeStreamResolver {
         )?.let { return@withContext it }
       }
 
-      // Phase 3: Try TV, Web Embed, alternate ANDROID_VR, and mobile Innertube clients with visitorData, apiKey & sts
-      val phase3Profiles =
+      // Phase 3: Concurrent Innertube client batches with visitorData, apiKey, sts & signatureCipher decoding
+      val phase3BatchA =
         listOf(
-          clientProfiles[2], // TVHTML5
           clientProfiles[3], // WEB_EMBEDDED_PLAYER
-          clientProfiles[1], // ANDROID_VR (1.62.27)
+          clientProfiles[2], // TVHTML5
           clientProfiles[4], // TVHTML5_SIMPLY_EMBEDDED_PLAYER
-          clientProfiles[0], // ANDROID_VR (1.60.19) with sts/visitorData
+          clientProfiles[0], // ANDROID_VR (1.60.19) with apiKey & visitorData
+        )
+      resolveInnertubeBatchConcurrently(
+        originalUrl = rawUrl,
+        videoId = ref.videoId,
+        profiles = phase3BatchA,
+        visitorData = effectiveVisitorData,
+        apiKey = effectiveApiKey,
+        signatureTimestamp = effectiveSts,
+        signatureOps = signatureOps,
+        skipUrls = skipUrls,
+        onMetadata = ::captureMetadata,
+      )?.let { return@withContext it }
+
+      val phase3BatchB =
+        listOf(
+          clientProfiles[8], // MWEB
           clientProfiles[5], // IOS
           clientProfiles[6], // ANDROID
-          clientProfiles[7], // ANDROID_CREATOR
+          clientProfiles[1], // ANDROID_VR (1.62.27)
+          clientProfiles[9], // ANDROID_CREATOR
         )
-      for (profile in phase3Profiles) {
-        val json =
-          fetchInnertubePlayer(
-            videoId = ref.videoId,
-            profile = profile,
-            visitorData = effectiveVisitorData,
-            apiKey = effectiveApiKey,
-            signatureTimestamp = effectiveSts,
-          )
-        if (json != null) {
-          val parsed = parsePlayerResponseJson(ref.videoId, json)
-          captureMetadata(parsed)
-          pickFirstReachableStream(
-            originalUrl = rawUrl,
-            parsed = parsed,
-            headers = profile.exoPlayerHeaders(),
-            skipUrls = skipUrls,
-          )?.let { return@withContext it }
-        }
-      }
+      resolveInnertubeBatchConcurrently(
+        originalUrl = rawUrl,
+        videoId = ref.videoId,
+        profiles = phase3BatchB,
+        visitorData = effectiveVisitorData,
+        apiKey = effectiveApiKey,
+        signatureTimestamp = effectiveSts,
+        signatureOps = signatureOps,
+        skipUrls = skipUrls,
+        onMetadata = ::captureMetadata,
+      )?.let { return@withContext it }
 
-      // Phase 4: Concurrent Piped & Invidious public stream proxy fallbacks if YouTube blocked direct clients
+      // Phase 4: Concurrent Invidious (?local=true) & Piped proxy fallbacks (bypasses YouTube IP bot checks)
       if (!preferProxyFallback) {
         resolveViaProxyFallbacksConcurrently(
           originalUrl = rawUrl,
@@ -394,6 +461,16 @@ object YouTubeStreamResolver {
         }
       }
 
+      val friendlyError =
+        when {
+          lastErrorReason?.contains("sign in", ignoreCase = true) == true ||
+            lastErrorReason?.contains("bot", ignoreCase = true) == true ->
+            "YouTube temporarily restricted direct stream extraction from this network/IP (\"$lastErrorReason\"). Retry Playback or check if the video is age/member-restricted."
+          !lastErrorReason.isNullOrBlank() -> lastErrorReason
+          else ->
+            "Could not extract a direct playable stream for this YouTube video. Check your connection or try again."
+        }
+
       ResolvedNetworkStream(
         originalUrl = rawUrl,
         resolvedUrl = ref.canonicalWatchUrl,
@@ -403,13 +480,87 @@ object YouTubeStreamResolver {
         resolvedAuthor = bestAuthor,
         resolvedDurationMs = bestDurationMs,
         subtitleTracks = bestCaptions,
-        resolutionError =
-          lastErrorReason
-            ?: "Could not extract a direct playable stream for this YouTube video. Check your connection or try again.",
+        resolutionError = friendlyError,
       )
     }
 
-  private fun getOrFetchVisitorData(profile: InnertubeClientProfile): String? {
+  private suspend fun resolveInnertubeBatchConcurrently(
+    originalUrl: String,
+    videoId: String,
+    profiles: List<InnertubeClientProfile>,
+    visitorData: String?,
+    apiKey: String?,
+    signatureTimestamp: Int?,
+    signatureOps: List<CipherOp>,
+    skipUrls: Set<String>,
+    onMetadata: (ParsedYouTubePlayerResponse) -> Unit,
+  ): ResolvedNetworkStream? =
+    withTimeoutOrNull(8_500L) {
+      coroutineScope {
+        val deferreds =
+          profiles.map { profile ->
+            async(Dispatchers.IO) {
+              val json =
+                fetchInnertubePlayer(
+                  videoId = videoId,
+                  profile = profile,
+                  visitorData = visitorData,
+                  apiKey = apiKey,
+                  signatureTimestamp = signatureTimestamp,
+                ) ?: return@async null
+              val parsed = parsePlayerResponseJson(videoId, json, signatureOps)
+              onMetadata(parsed)
+              pickFirstReachableStream(
+                originalUrl = originalUrl,
+                parsed = parsed,
+                headers = profile.exoPlayerHeaders(),
+                skipUrls = skipUrls,
+              )
+            }
+          }
+        for (deferred in deferreds) {
+          val resolved = runCatching { deferred.await() }.getOrNull()
+          if (resolved != null) {
+            deferreds.forEach { it.cancel() }
+            return@coroutineScope resolved
+          }
+        }
+        null
+      }
+    }
+
+  private fun fetchSwJsDataVisitorData(): String? {
+    val now = System.currentTimeMillis()
+    val existing = cachedVisitorData
+    if (!existing.isNullOrBlank() && now < cachedVisitorDataExpiresAtMs) {
+      return existing
+    }
+    val req =
+      Request.Builder()
+        .url("https://www.youtube.com/sw.js_data")
+        .get()
+        .header("User-Agent", NetworkStreamResolver.BROWSER_USER_AGENT)
+        .header("Accept", "*/*")
+        .build()
+    return runCatching {
+      verifyClient.newCall(req).execute().use { resp ->
+        if (!resp.isSuccessful) return@runCatching null
+        val body = resp.body?.string()?.takeIf { it.isNotBlank() } ?: return@runCatching null
+        val vd =
+          Regex("""(Cg[A-Za-z0-9%_-]{12,})""").find(body)?.groupValues?.getOrNull(1)
+        if (!vd.isNullOrBlank()) {
+          cachedVisitorData = vd
+          cachedVisitorDataExpiresAtMs = now + 600_000L
+        }
+        vd
+      }
+    }.getOrNull()
+  }
+
+  private fun getOrFetchVisitorData(
+    profile: InnertubeClientProfile,
+    apiKey: String? = cachedApiKey,
+  ): String? {
     val now = System.currentTimeMillis()
     val existing = cachedVisitorData
     if (!existing.isNullOrBlank() && now < cachedVisitorDataExpiresAtMs) {
@@ -433,9 +584,10 @@ object YouTubeStreamResolver {
           },
         )
       }
+    val keyQuery = if (!apiKey.isNullOrBlank()) "&key=$apiKey" else ""
     val req =
       Request.Builder()
-        .url("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false")
+        .url("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false$keyQuery")
         .post(payload.toString().toRequestBody(jsonMediaType))
         .header("User-Agent", profile.userAgent)
         .header("X-YouTube-Client-Name", profile.clientIdHeader)
@@ -550,11 +702,15 @@ object YouTubeStreamResolver {
           Regex(""""INNERTUBE_API_KEY"\s*:\s*"([^"]+)"""").find(html)?.groupValues?.getOrNull(1)
         val sts =
           Regex(""""(?:STS|sts)"\s*:\s*(\d+)""").find(html)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        val jsUrl =
+          Regex(""""jsUrl"\s*:\s*"([^"]+)"""").find(html)?.groupValues?.getOrNull(1)
+            ?.replace("\\/", "/")
         val playerJson = extractBalancedJsonAfter(html, "ytInitialPlayerResponse")
         WatchPageContext(
           visitorData = visitorData,
           apiKey = apiKey,
           signatureTimestamp = sts,
+          playerJsUrl = jsUrl,
           playerResponse = playerJson,
         )
       }
@@ -564,31 +720,174 @@ object YouTubeStreamResolver {
   private fun fetchEmbedPageContext(videoId: String): WatchPageContext? {
     val request =
       Request.Builder()
-        .url("https://www.youtube.com/embed/$videoId")
+        .url("https://www.youtube.com/embed/$videoId?html5=1")
         .get()
         .header("User-Agent", NetworkStreamResolver.BROWSER_USER_AGENT)
         .header("Accept-Language", "en-US,en;q=0.9")
         .header("Referer", "https://www.youtube.com/")
+        .header("Cookie", "CONSENT=YES+cb.20210328-17-p0.en+FX+999")
         .build()
 
     return runCatching {
-      verifyClient.newCall(request).execute().use { resp ->
+      apiClient.newCall(request).execute().use { resp ->
         if (!resp.isSuccessful) return@runCatching null
         val html = resp.body?.string()?.takeIf { it.isNotBlank() } ?: return@runCatching null
         val visitorData =
           Regex(""""visitorData"\s*:\s*"([^"]+)"""").find(html)?.groupValues?.getOrNull(1)
+            ?: Regex(""""VISITOR_DATA"\s*:\s*"([^"]+)"""").find(html)?.groupValues?.getOrNull(1)
         val apiKey =
           Regex(""""INNERTUBE_API_KEY"\s*:\s*"([^"]+)"""").find(html)?.groupValues?.getOrNull(1)
         val sts =
           Regex(""""(?:STS|sts)"\s*:\s*(\d+)""").find(html)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        val jsUrl =
+          Regex(""""jsUrl"\s*:\s*"([^"]+)"""").find(html)?.groupValues?.getOrNull(1)
+            ?.replace("\\/", "/")
+            ?: Regex("""src="(/s/player/[^"]+base\.js)"""").find(html)?.groupValues?.getOrNull(1)
+        val embeddedPlayerJson =
+          extractBalancedJsonAfter(html, "ytInitialPlayerResponse")
+            ?: extractEmbeddedPlayerResponse(html)
         WatchPageContext(
           visitorData = visitorData,
           apiKey = apiKey,
           signatureTimestamp = sts,
-          playerResponse = null,
+          playerJsUrl = jsUrl,
+          playerResponse = embeddedPlayerJson,
         )
       }
     }.getOrNull()
+  }
+
+  private fun extractEmbeddedPlayerResponse(html: String): JSONObject? {
+    val raw =
+      Regex(""""embedded_player_response"\s*:\s*"((?:[^"\\]|\\.)+)"""")
+        .find(html)
+        ?.groupValues
+        ?.getOrNull(1) ?: return null
+    val unescaped =
+      raw
+        .replace("\\\"", "\"")
+        .replace("\\/", "/")
+        .replace("\\\\", "\\")
+    return runCatching { JSONObject(unescaped) }.getOrNull()
+  }
+
+  private fun getOrFetchSignatureOps(playerJsPath: String): List<CipherOp> {
+    cipherOpsCache[playerJsPath]?.let { return it }
+    val fullUrl =
+      if (playerJsPath.startsWith("http")) playerJsPath
+      else "https://www.youtube.com${if (playerJsPath.startsWith('/')) "" else "/"}$playerJsPath"
+    val req =
+      Request.Builder()
+        .url(fullUrl)
+        .get()
+        .header("User-Agent", NetworkStreamResolver.BROWSER_USER_AGENT)
+        .build()
+    val js =
+      runCatching {
+        apiClient.newCall(req).execute().use { resp ->
+          if (!resp.isSuccessful) return@use null
+          resp.body?.string()
+        }
+      }.getOrNull() ?: return emptyList()
+    val ops = parseSignatureOpsFromPlayerJs(js)
+    if (ops.isNotEmpty()) {
+      cipherOpsCache[playerJsPath] = ops
+    }
+    return ops
+  }
+
+  internal fun parseSignatureOpsFromPlayerJs(js: String): List<CipherOp> {
+    val funcBodyMatch =
+      Regex("""(?:function(?:\s+[\w$]+)?|=\s*function)\(\s*([A-Za-z0-9_$]+)\s*\)\s*\{\s*\1\s*=\s*\1\.split\(\s*""\s*\)\s*;([^}]+?);\s*return\s+\1\.join\(\s*""\s*\)\s*\}?""")
+        .find(js) ?: return emptyList()
+    val param = Regex.escape(funcBodyMatch.groupValues[1])
+    val body = funcBodyMatch.groupValues[2]
+
+    // Find helper object name: e.g. Xy.ab(a, 12) or Xy.rv(a)
+    val helperName =
+      Regex("""([\w$]+)\.[A-Za-z0-9_$]+\(\s*$param\b""")
+        .find(body)
+        ?.groupValues
+        ?.getOrNull(1) ?: return emptyList()
+    val escapedHelper = Regex.escape(helperName)
+    val helperDef =
+      Regex("""var\s+$escapedHelper\s*=\s*\{([\s\S]{10,800}?)\}\s*;""")
+        .find(js)
+        ?.groupValues
+        ?.getOrNull(1) ?: return emptyList()
+
+    var reverseMethod: String? = null
+    var spliceMethod: String? = null
+    var swapMethod: String? = null
+    Regex("""([A-Za-z0-9_$]+)\s*:\s*function\([^)]*\)\s*\{([^}]+)\}""").findAll(helperDef).forEach { m ->
+      val methodName = m.groupValues[1]
+      val methodBody = m.groupValues[2]
+      when {
+        methodBody.contains(".reverse()") -> reverseMethod = methodName
+        methodBody.contains(".splice(") -> spliceMethod = methodName
+        methodBody.contains("length") && methodBody.contains("[0]") -> swapMethod = methodName
+      }
+    }
+
+    val ops = ArrayList<CipherOp>()
+    Regex("""$escapedHelper\.([A-Za-z0-9_$]+)\(\s*$param(?:\s*,\s*(\d+))?\s*\)""").findAll(body).forEach { step ->
+      val method = step.groupValues[1]
+      val arg = step.groupValues[2].toIntOrNull() ?: 0
+      when (method) {
+        reverseMethod -> ops.add(CipherOp.Reverse)
+        spliceMethod -> ops.add(CipherOp.Splice(arg))
+        swapMethod -> ops.add(CipherOp.Swap(arg))
+      }
+    }
+    return ops
+  }
+
+  internal fun applyCipherOps(signature: String, ops: List<CipherOp>): String {
+    if (signature.isEmpty() || ops.isEmpty()) return signature
+    val chars = signature.toMutableList()
+    for (op in ops) {
+      when (op) {
+        CipherOp.Reverse -> chars.reverse()
+        is CipherOp.Splice -> {
+          val count = op.count.coerceIn(0, chars.size)
+          repeat(count) { if (chars.isNotEmpty()) chars.removeAt(0) }
+        }
+        is CipherOp.Swap -> {
+          if (chars.isNotEmpty()) {
+            val idx = ((op.index % chars.size) + chars.size) % chars.size
+            val tmp = chars[0]
+            chars[0] = chars[idx]
+            chars[idx] = tmp
+          }
+        }
+      }
+    }
+    return chars.joinToString("")
+  }
+
+  internal fun decodeSignatureCipher(
+    cipherQuery: String,
+    ops: List<CipherOp>,
+  ): String? {
+    if (cipherQuery.isBlank() || ops.isEmpty()) return null
+    val params = LinkedHashMap<String, String>()
+    cipherQuery.split('&').forEach { pair ->
+      val eq = pair.indexOf('=')
+      if (eq > 0) {
+        val k = pair.substring(0, eq)
+        val v =
+          runCatching { java.net.URLDecoder.decode(pair.substring(eq + 1), "UTF-8") }
+            .getOrDefault(pair.substring(eq + 1))
+        params[k] = v
+      }
+    }
+    val baseUrl = params["url"]?.takeIf { it.startsWith("http") } ?: return null
+    val rawSig = params["s"]?.takeIf { it.isNotEmpty() } ?: return null
+    val sigParam = params["sp"]?.takeIf { it.isNotBlank() } ?: "signature"
+    val decodedSig = applyCipherOps(rawSig, ops)
+    val sep = if (baseUrl.contains('?')) '&' else '?'
+    val encodedSig = java.net.URLEncoder.encode(decodedSig, "UTF-8")
+    return "$baseUrl$sep$sigParam=$encodedSig"
   }
 
   internal fun extractBalancedJsonAfter(source: String, marker: String): JSONObject? {
@@ -630,6 +929,7 @@ object YouTubeStreamResolver {
   internal fun parsePlayerResponseJson(
     videoId: String,
     root: JSONObject,
+    signatureOps: List<CipherOp> = emptyList(),
   ): ParsedYouTubePlayerResponse {
     val playabilityObj = root.optJSONObject("playabilityStatus")
     val status = playabilityObj?.optString("status")?.trim().orEmpty().ifEmpty { "UNKNOWN" }
@@ -670,8 +970,8 @@ object YouTubeStreamResolver {
 
     val hlsUrl = streamingData.optString("hlsManifestUrl").trim().takeIf { it.isNotBlank() }
     val dashUrl = streamingData.optString("dashManifestUrl").trim().takeIf { it.isNotBlank() }
-    val progressiveFormats = parseFormatsArray(streamingData.optJSONArray("formats"))
-    val adaptiveFormats = parseFormatsArray(streamingData.optJSONArray("adaptiveFormats"))
+    val progressiveFormats = parseFormatsArray(streamingData.optJSONArray("formats"), signatureOps)
+    val adaptiveFormats = parseFormatsArray(streamingData.optJSONArray("adaptiveFormats"), signatureOps)
 
     val candidates = buildList {
       // For live streams, HLS manifest is always best
@@ -798,12 +1098,21 @@ object YouTubeStreamResolver {
     )
   }
 
-  private fun parseFormatsArray(array: JSONArray?): List<ParsedFormat> {
+  private fun parseFormatsArray(
+    array: JSONArray?,
+    signatureOps: List<CipherOp> = emptyList(),
+  ): List<ParsedFormat> {
     if (array == null || array.length() == 0) return emptyList()
     val result = ArrayList<ParsedFormat>(array.length())
     for (i in 0 until array.length()) {
       val item = array.optJSONObject(i) ?: continue
-      val url = item.optString("url").trim().takeIf { it.startsWith("http") } ?: continue
+      val directUrl = item.optString("url").trim().takeIf { it.startsWith("http") }
+      val cipherRaw =
+        item.optString("signatureCipher").trim().ifEmpty { item.optString("cipher").trim() }
+      val url =
+        directUrl
+          ?: decodeSignatureCipher(cipherRaw, signatureOps)?.takeIf { it.startsWith("http") }
+          ?: continue
       val rawMime = item.optString("mimeType").trim()
       val baseMime = rawMime.substringBefore(';').trim().lowercase()
       val codecs =
@@ -939,97 +1248,79 @@ object YouTubeStreamResolver {
     depth: Int = 0,
     client: OkHttpClient = verifyClient,
   ): Boolean {
-    // Perform an un-ranged GET matching ExoPlayer's DefaultHttpDataSource initial request
-    // so servers that allow Range/HEAD probes but return 403 on full GET or segments are caught here.
+    // Perform an un-ranged GET for manifests/non-googlevideo media, or a Range 0..2047 GET for
+    // googlevideo.com endpoints so both initial access and Range seekability are checked in 1 round-trip.
+    val isGoogleVideoMedia = !isManifest && depth == 0 && url.contains("googlevideo.com", ignoreCase = true)
     val builder = Request.Builder().url(url).get()
-    headers.forEach { (k, v) -> builder.header(k, v) }
-    val initialOk =
-      runCatching {
-        client.newCall(builder.build()).execute().use { resp ->
-          if (!resp.isSuccessful) return@use false
-          val contentType = resp.header("Content-Type")?.lowercase().orEmpty()
-          if (contentType.contains("text/html") || contentType.contains("application/xhtml")) {
-            return@use false
-          }
-
-          if (!isManifest) {
-            val peekBytes =
-              resp.body?.source()?.let { src ->
-                src.request(256L)
-                val buf = src.buffer.clone()
-                val count = minOf(buf.size, 256L).toInt()
-                if (count > 0) buf.readByteArray(count.toLong()) else ByteArray(0)
-              } ?: ByteArray(0)
-            if (peekBytes.isNotEmpty()) {
-              val preview = peekBytes.decodeToString(0, minOf(peekBytes.size, 256)).trimStart().lowercase()
-              if (preview.startsWith("<!doctype html") || preview.startsWith("<html")) {
-                return@use false
-              }
-            }
-            return@use true
-          }
-
-          val manifestText =
-            resp.body?.source()?.let { src ->
-              src.request(131_072L)
-              val buf = src.buffer.clone()
-              val count = minOf(buf.size, 131_072L).toInt()
-              if (count > 0) buf.readUtf8(count.toLong()) else ""
-            }.orEmpty()
-
-          val trimmed = manifestText.trimStart('\uFEFF', ' ', '\t', '\r', '\n')
-          val isHls = contentType.contains("mpegurl") || trimmed.startsWith("#EXTM3U")
-          if (isHls) {
-            if (!trimmed.startsWith("#EXTM3U")) return@use false
-            return@use verifyHlsManifestTargets(
-              manifestUrl = resp.request.url.toString(),
-              manifestText = manifestText,
-              headers = headers,
-              depth = depth,
-              client = client,
-            )
-          }
-
-          val isDash = contentType.contains("dash") || manifestText.contains("<MPD", ignoreCase = true)
-          if (isDash) {
-            val rawBaseMediaUrl =
-              Regex("""<BaseURL[^>]*>\s*([^<\s]+)\s*</BaseURL>""", RegexOption.IGNORE_CASE)
-                .find(manifestText)
-                ?.groupValues
-                ?.getOrNull(1)
-                ?.replace("&amp;", "&")
-            val resolvedBaseMediaUrl =
-              rawBaseMediaUrl?.let { resolveRelativeUrl(resp.request.url.toString(), it) }
-            return@use if (resolvedBaseMediaUrl != null && depth < 2) {
-              verifyStreamReachable(resolvedBaseMediaUrl, headers, isManifest = false, depth = depth + 1, client = client)
-            } else {
-              true
-            }
-          }
-          false
-        }
-      }.getOrDefault(false)
-
-    if (!initialOk) return false
-
-    // Long YouTube videos on googlevideo.com perform Range requests during container seeking/merging;
-    // verify Range GET is not 403-blocked so ExoPlayer does not fail mid-load after initial 256B succeeds.
-    if (!isManifest && depth == 0 && url.contains("googlevideo.com", ignoreCase = true)) {
-      val rangeReq =
-        Request.Builder().url(url).get().header("Range", "bytes=0-2047").apply {
-          headers.forEach { (k, v) -> header(k, v) }
-        }.build()
-      val rangeOk =
-        runCatching {
-          client.newCall(rangeReq).execute().use { resp ->
-            val ct = resp.header("Content-Type")?.lowercase().orEmpty()
-            resp.isSuccessful && !ct.contains("text/html") && !ct.contains("application/xhtml")
-          }
-        }.getOrDefault(false)
-      if (!rangeOk) return false
+    if (isGoogleVideoMedia) {
+      builder.header("Range", "bytes=0-2047")
     }
+    headers.forEach { (k, v) -> builder.header(k, v) }
+    return runCatching {
+      client.newCall(builder.build()).execute().use { resp ->
+        if (!resp.isSuccessful) return@use false
+        val contentType = resp.header("Content-Type")?.lowercase().orEmpty()
+        if (contentType.contains("text/html") || contentType.contains("application/xhtml")) {
+          return@use false
+        }
 
-    return true
+        if (!isManifest) {
+          val peekBytes =
+            resp.body?.source()?.let { src ->
+              src.request(256L)
+              val buf = src.buffer.clone()
+              val count = minOf(buf.size, 256L).toInt()
+              if (count > 0) buf.readByteArray(count.toLong()) else ByteArray(0)
+            } ?: ByteArray(0)
+          if (peekBytes.isNotEmpty()) {
+            val preview = peekBytes.decodeToString(0, minOf(peekBytes.size, 256)).trimStart().lowercase()
+            if (preview.startsWith("<!doctype html") || preview.startsWith("<html")) {
+              return@use false
+            }
+          }
+          return@use true
+        }
+
+        val manifestText =
+          resp.body?.source()?.let { src ->
+            src.request(131_072L)
+            val buf = src.buffer.clone()
+            val count = minOf(buf.size, 131_072L).toInt()
+            if (count > 0) buf.readUtf8(count.toLong()) else ""
+          }.orEmpty()
+
+        val trimmed = manifestText.trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+        val isHls = contentType.contains("mpegurl") || trimmed.startsWith("#EXTM3U")
+        if (isHls) {
+          if (!trimmed.startsWith("#EXTM3U")) return@use false
+          return@use verifyHlsManifestTargets(
+            manifestUrl = resp.request.url.toString(),
+            manifestText = manifestText,
+            headers = headers,
+            depth = depth,
+            client = client,
+          )
+        }
+
+        val isDash = contentType.contains("dash") || manifestText.contains("<MPD", ignoreCase = true)
+        if (isDash) {
+          val rawBaseMediaUrl =
+            Regex("""<BaseURL[^>]*>\s*([^<\s]+)\s*</BaseURL>""", RegexOption.IGNORE_CASE)
+              .find(manifestText)
+              ?.groupValues
+              ?.getOrNull(1)
+              ?.replace("&amp;", "&")
+          val resolvedBaseMediaUrl =
+            rawBaseMediaUrl?.let { resolveRelativeUrl(resp.request.url.toString(), it) }
+          return@use if (resolvedBaseMediaUrl != null && depth < 2) {
+            verifyStreamReachable(resolvedBaseMediaUrl, headers, isManifest = false, depth = depth + 1, client = client)
+          } else {
+            true
+          }
+        }
+        false
+      }
+    }.getOrDefault(false)
   }
 
   private fun verifyHlsManifestTargets(
@@ -1162,7 +1453,7 @@ object YouTubeStreamResolver {
     fallbackCaptions: List<ExternalSubtitleAttachment>,
     skipUrls: Set<String>,
   ): ResolvedNetworkStream? =
-    withTimeoutOrNull(7_500L) {
+    withTimeoutOrNull(11_000L) {
       coroutineScope {
         val winner = CompletableDeferred<ResolvedNetworkStream?>()
         val pipedJobs =
@@ -1319,7 +1610,7 @@ object YouTubeStreamResolver {
           .get()
           .header("User-Agent", NetworkStreamResolver.BROWSER_USER_AGENT)
           .build()
-      verifyClient.newCall(req).execute().use { resp ->
+      proxyClient.newCall(req).execute().use { resp ->
         if (!resp.isSuccessful) return@use null
         val body = resp.body?.string()?.takeIf { it.isNotBlank() } ?: return@use null
         val json = JSONObject(body)
@@ -1413,7 +1704,7 @@ object YouTubeStreamResolver {
           .get()
           .header("User-Agent", NetworkStreamResolver.BROWSER_USER_AGENT)
           .build()
-      verifyClient.newCall(req).execute().use { resp ->
+      proxyClient.newCall(req).execute().use { resp ->
         if (!resp.isSuccessful) return@use null
         val body = resp.body?.string()?.takeIf { it.isNotBlank() } ?: return@use null
         val json = JSONObject(body)
@@ -1488,6 +1779,13 @@ object YouTubeStreamResolver {
               fs.optString("type").substringBefore(';').trim().takeIf { it.isNotBlank() }
                 ?: "video/mp4"
             muxedEntries.add((u to mime) to res)
+          }
+        }
+        // Always include local=true Invidious proxy stream endpoints as fallback so IP-bound googlevideo URLs bypass bot checks
+        listOf(22 to 720, 18 to 360).forEach { (itag, height) ->
+          val localEndpoint = "$base/latest_version?id=$videoId&itag=$itag&local=true"
+          if (localEndpoint !in skipUrls && muxedEntries.none { it.first.first == localEndpoint }) {
+            muxedEntries.add((localEndpoint to "video/mp4") to height)
           }
         }
         val sortedMuxed = muxedEntries.sortedByDescending { it.second }.map { it.first }

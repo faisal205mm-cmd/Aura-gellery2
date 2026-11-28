@@ -109,12 +109,12 @@ object NetworkStreamUrlValidator {
     val pathLower = uri.path.orEmpty().lowercase()
     val fullLower = trimmed.lowercase()
 
-    // Reject obviously non-media static document/image/asset URLs (note: .php/.asp/etc. can stream media!)
+    // Reject obviously non-media static document/image/asset URLs (note: .html/.htm/.php/.asp may host HTML5 video players)
     val rejectedExtensions =
-      listOf(".html", ".htm", ".pdf", ".jpg", ".jpeg", ".png", ".gif", ".txt", ".zip", ".css", ".js")
+      listOf(".pdf", ".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".ico", ".txt", ".zip", ".css", ".js")
     if (rejectedExtensions.any { pathLower.endsWith(it) }) {
       return StreamUrlValidationResult.Invalid(
-        "This URL points to a static webpage or image rather than a media stream or playlist (.m3u8 / .mpd / .mp4)."
+        "This URL points to a static document, image, or asset rather than a playable video stream or webpage."
       )
     }
 

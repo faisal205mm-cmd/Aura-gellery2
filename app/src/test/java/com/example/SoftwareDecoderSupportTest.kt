@@ -14,9 +14,17 @@ import androidx.media3.exoplayer.metadata.MetadataOutput
 import androidx.media3.exoplayer.text.TextOutput
 import androidx.media3.exoplayer.video.VideoRendererEventListener
 import androidx.test.core.app.ApplicationProvider
+import com.example.domain.model.AspectResizeMode
 import com.example.domain.model.PlaybackSettings
+import com.example.domain.model.VideoItem
+import com.example.domain.model.VideoSourceType
 import com.example.player.AuraMediaCodecSelector
+import com.example.player.AuraPlayerManager
+import com.example.player.DecoderMode
+import com.example.player.PlaybackErrorClassifier
 import com.example.player.PlayerModule
+import com.example.utils.ErrorHandler
+import androidx.media3.common.PlaybackException
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegAudioRenderer
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegLibrary
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegVideoRenderer
@@ -140,6 +148,78 @@ class SoftwareDecoderSupportTest {
       assertTrue(player.rendererCount > 0)
     } finally {
       player.release()
+    }
+  }
+
+  @Test
+  fun `Strict software decoder mode excludes hardware codecs and enables strict mode on network streams`() {
+    codecSelector.preferSoftwareOnly = true
+    codecSelector.strictSoftwareOnly = true
+
+    listOf(
+      MimeTypes.VIDEO_H264,
+      MimeTypes.VIDEO_H265,
+      MimeTypes.VIDEO_VP9,
+      MimeTypes.VIDEO_MP4V,
+      MimeTypes.VIDEO_AV1,
+    ).forEach { mime ->
+      val infos = codecSelector.getDecoderInfos(mime, requiresSecureDecoder = false, requiresTunnelingDecoder = false)
+      assertTrue(
+        "Expected zero hardware codecs for $mime in strict SW mode",
+        infos.none { !AuraMediaCodecSelector.isSoftwareCodec(it) },
+      )
+    }
+
+    val factory = PlayerModule.provideExoPlayerFactory(context, codecSelector)
+    val manager = AuraPlayerManager(factory, codecSelector, ErrorHandler())
+    try {
+      val streamItem =
+        VideoItem(
+          id = "strict_sw_stream",
+          uri = "https://cdn.example.com/sample.mp4",
+          title = "Sample Stream",
+          folderName = "cdn.example.com",
+          durationMs = 0L,
+          width = 0,
+          height = 0,
+          sizeBytes = 0L,
+          mimeType = "video/mp4",
+          sourceType = VideoSourceType.NETWORK_STREAM,
+          dateAddedMs = 100L,
+        )
+      manager.playQueue(
+        videos = listOf(streamItem),
+        startIndex = 0,
+        resumeSavedPosition = false,
+        initialSpeed = 1.0f,
+        aspectMode = AspectResizeMode.FIT,
+        preferSoftwareDecoder = true,
+        strictSoftwareDecoder = true,
+      )
+      assertTrue(manager.isPreferringSoftwareDecoder())
+      assertTrue(manager.isStrictSoftwareDecoder())
+      assertEquals(DecoderMode.SOFTWARE_FALLBACK, manager.state.value.decoderMode)
+      assertFalse(manager.state.value.isHardwareDecoder)
+
+      val strictErr =
+        PlaybackException(
+          "SW init failed",
+          null,
+          PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+        )
+      val diag =
+        PlaybackErrorClassifier.classify(
+          error = strictErr,
+          videoMimeType = MimeTypes.VIDEO_H265,
+          usingSoftwareFallback = true,
+          softwareDecoderAvailable = true,
+          strictSoftwareMode = true,
+        )
+      assertEquals("Software Decoder Error", diag.title)
+      assertFalse(diag.canRetryWithSoftwareDecoder)
+      assertTrue(diag.isUnsupportedCodec)
+    } finally {
+      manager.releasePlayer()
     }
   }
 }

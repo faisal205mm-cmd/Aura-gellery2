@@ -161,7 +161,9 @@ class NetworkStreamingEngineTest {
     assertTrue(NetworkStreamUrlValidator.validate("https://example.com/has space.mp4") is StreamUrlValidationResult.Invalid)
     assertTrue(NetworkStreamUrlValidator.validate("ftp://example.com/video.mp4") is StreamUrlValidationResult.Invalid)
     assertTrue(NetworkStreamUrlValidator.validate("rtmp://live.example.com/app/key") is StreamUrlValidationResult.Invalid)
-    assertTrue(NetworkStreamUrlValidator.validate("https://example.com/index.html") is StreamUrlValidationResult.Invalid)
+    assertTrue(NetworkStreamUrlValidator.validate("https://example.com/document.pdf") is StreamUrlValidationResult.Invalid)
+    assertTrue(NetworkStreamUrlValidator.validate("https://example.com/poster.jpg") is StreamUrlValidationResult.Invalid)
+    assertTrue(NetworkStreamUrlValidator.validate("https://example.com/index.html") is StreamUrlValidationResult.Valid)
 
     assertEquals("HLS", NetworkStreamUrlValidator.detectProtocolBadge("https://a.test/out.m3u8"))
     assertEquals("DASH", NetworkStreamUrlValidator.detectProtocolBadge("https://a.test/out.mpd"))
@@ -1759,6 +1761,163 @@ class NetworkStreamingEngineTest {
       parsed.candidates.first().companionAudioUrl,
     )
   }
+
+  @Test
+  fun `YouTubeStreamResolver parses player JS cipher ops and decrypts signatureCipher formats`() {
+    val samplePlayerJs =
+      """
+      var Xy={
+        rv:function(a){a.reverse()},
+        sp:function(a,b){a.splice(0,b)},
+        sw:function(a,b){var c=a[0];a[0]=a[b%a.length];a[b%a.length]=c}
+      };
+      var dec=function(a){a=a.split("");Xy.sw(a,2);Xy.rv(a);Xy.sp(a,1);return a.join("")};
+      """.trimIndent()
+
+    val ops = YouTubeStreamResolver.parseSignatureOpsFromPlayerJs(samplePlayerJs)
+    assertEquals(3, ops.size)
+
+    // Input "ABCDEF":
+    // 1. swap(2) -> "CBADEF"
+    // 2. reverse -> "FEDABC"
+    // 3. splice(1) -> "EDABC"
+    val encryptedSig = "ABCDEF"
+    val cipherPayload = "s=$encryptedSig&sp=sig&url=https%3A%2F%2Frr1.googlevideo.com%2Fvideoplayback%3Fitag%3D18"
+    val decryptedUrl = YouTubeStreamResolver.decodeSignatureCipher(cipherPayload, ops)
+    assertEquals("https://rr1.googlevideo.com/videoplayback?itag=18&sig=EDABC", decryptedUrl)
+
+    val cipherJson =
+      JSONObject().apply {
+        put("playabilityStatus", JSONObject().put("status", "OK"))
+        put(
+          "videoDetails",
+          JSONObject().put("title", "Cipher Long Video").put("lengthSeconds", "1800"),
+        )
+        put(
+          "streamingData",
+          JSONObject().put(
+            "formats",
+            JSONArray().put(
+              JSONObject()
+                .put("itag", 18)
+                .put("signatureCipher", cipherPayload)
+                .put("mimeType", """video/mp4; codecs="avc1.42001E, mp4a.40.2"""")
+                .put("width", 640)
+                .put("height", 360)
+                .put("bitrate", 600_000)
+                .put("audioChannels", 2),
+            ),
+          ),
+        )
+      }
+
+    val parsedWithOps = YouTubeStreamResolver.parsePlayerResponseJson("LongCipher1", cipherJson, ops)
+    assertEquals(1, parsedWithOps.candidates.size)
+    assertEquals(
+      "https://rr1.googlevideo.com/videoplayback?itag=18&sig=EDABC",
+      parsedWithOps.candidates.first().videoUrl,
+    )
+  }
+
+  @Test
+  fun `NetworkStreamResolver resolves redirected DASH, WebM magic bytes, large HTML5 page, and 403 error`() =
+    runBlocking {
+      val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+      val port = server.localPort
+      val acceptThread =
+        thread(start = true, isDaemon = true) {
+          while (!server.isClosed) {
+            val socket = runCatching { server.accept() }.getOrNull() ?: break
+            runCatching {
+              socket.use { s ->
+                val reader = BufferedReader(InputStreamReader(s.getInputStream()))
+                val requestLine = reader.readLine().orEmpty()
+                while (true) {
+                  val line = reader.readLine() ?: break
+                  if (line.isEmpty()) break
+                }
+                val path = requestLine.split(" ").getOrNull(1).orEmpty()
+                val out = s.getOutputStream()
+                when {
+                  path == "/dash-redir" -> {
+                    out.write(
+                      "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:$port/vod/stream.mpd\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .toByteArray()
+                    )
+                  }
+                  path == "/vod/stream.mpd" -> {
+                    val mpd = "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\"><Period/></MPD>"
+                    out.write(
+                      "HTTP/1.1 200 OK\r\nContent-Type: application/dash+xml\r\nContent-Length: ${mpd.length}\r\nConnection: close\r\n\r\n$mpd"
+                        .toByteArray()
+                    )
+                  }
+                  path == "/webm-bin" -> {
+                    // EBML header + "webm" doctype served as generic application/octet-stream
+                    val ebml = byteArrayOf(0x1A, 0x45, 0xDF.toByte(), 0xA3.toByte()) +
+                      "....webm....".toByteArray(Charsets.US_ASCII)
+                    out.write(
+                      "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: ${ebml.size}\r\nConnection: close\r\n\r\n"
+                        .toByteArray()
+                    )
+                    out.write(ebml)
+                  }
+                  path == "/large-page.html" -> {
+                    // Place <video> beyond 24 KB to verify extended HTML probe peek
+                    val padding = "<!-- " + "x".repeat(24_000) + " -->"
+                    val html =
+                      "<html><body>$padding<video><source src=\"http://127.0.0.1:$port/webm-bin\"></video></body></html>"
+                    out.write(
+                      "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: sess=ok42; Path=/\r\nContent-Length: ${html.length}\r\nConnection: close\r\n\r\n$html"
+                        .toByteArray()
+                    )
+                  }
+                  path == "/empty.html" -> {
+                    val html = "<html><body><p>Article text only, no video</p></body></html>"
+                    out.write(
+                      "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: ${html.length}\r\nConnection: close\r\n\r\n$html"
+                        .toByteArray()
+                    )
+                  }
+                  path == "/denied.html" -> {
+                    out.write("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                  }
+                  else -> {
+                    out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                  }
+                }
+                out.flush()
+              }
+            }
+          }
+        }
+
+      try {
+        val dashResolved = NetworkStreamResolver.resolve("http://127.0.0.1:$port/dash-redir")
+        assertEquals("http://127.0.0.1:$port/vod/stream.mpd", dashResolved.resolvedUrl)
+        assertEquals(MimeTypes.APPLICATION_MPD, dashResolved.media3MimeType)
+
+        val webmResolved = NetworkStreamResolver.resolve("http://127.0.0.1:$port/webm-bin")
+        assertEquals("video/webm", webmResolved.containerMimeType)
+
+        val htmlResolved = NetworkStreamResolver.resolve("http://127.0.0.1:$port/large-page.html")
+        assertNull(htmlResolved.resolutionError)
+        assertEquals("http://127.0.0.1:$port/webm-bin", htmlResolved.resolvedUrl)
+        assertEquals("video/webm", htmlResolved.containerMimeType)
+        assertTrue(htmlResolved.requestHeaders["Cookie"]?.contains("sess=ok42") == true)
+        assertEquals("http://127.0.0.1:$port/large-page.html", htmlResolved.requestHeaders["Referer"])
+
+        val emptyHtml = NetworkStreamResolver.resolve("http://127.0.0.1:$port/empty.html")
+        assertNotNull(emptyHtml.resolutionError)
+
+        val deniedHtml = NetworkStreamResolver.resolve("http://127.0.0.1:$port/denied.html")
+        assertNotNull(deniedHtml.resolutionError)
+        assertTrue(deniedHtml.resolutionError?.contains("403") == true)
+      } finally {
+        server.close()
+        acceptThread.join(1_000L)
+      }
+    }
 
   private class FakeStreamSettingsRepository : SettingsRepository {
     private val flow = MutableStateFlow(PlaybackSettings())

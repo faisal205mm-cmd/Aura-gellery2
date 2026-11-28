@@ -74,7 +74,7 @@ constructor(
   private var lastRequestVideoId: String? = null
   private var lastRequestPlaylistId: Long? = null
   private var lastRequestForceSw: Boolean = false
-  private val autoRecoveredYouTubeIds = mutableSetOf<String>()
+  private val autoRecoveredStreamIds = mutableSetOf<String>()
   private var pollingJob: Job? = null
   private var loadJob: Job? = null
   private var lastPersistedAtMs: Long = 0L
@@ -118,12 +118,12 @@ constructor(
         if (loading) return@collect
         val err = playbackState.playerError ?: return@collect
         val currentVideo = playbackState.currentVideo ?: return@collect
+        val isYouTubeStream = YouTubeUrlParser.isYouTubeUrl(currentVideo.uri)
         if (
           currentVideo.sourceType == VideoSourceType.NETWORK_STREAM &&
-            YouTubeUrlParser.isYouTubeUrl(currentVideo.uri) &&
             youTubePlayback.value == null &&
             isAutoRecoverableStreamError(err.errorCode) &&
-            autoRecoveredYouTubeIds.add(currentVideo.id)
+            autoRecoveredStreamIds.add(currentVideo.id)
         ) {
           val vid = lastRequestVideoId ?: currentVideo.id
           loadAndPlay(
@@ -131,7 +131,7 @@ constructor(
             playlistId = lastRequestPlaylistId,
             forceSoftwareDecoder = lastRequestForceSw || playerManager.isPreferringSoftwareDecoder(),
             forceReResolve = true,
-            preferProxyFallback = true,
+            preferProxyFallback = isYouTubeStream,
           )
         }
       }
@@ -140,6 +140,7 @@ constructor(
 
   private fun isAutoRecoverableStreamError(errorCode: Int?): Boolean =
     errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
+      errorCode == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND ||
       errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
       errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
       errorCode == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE ||
@@ -190,7 +191,7 @@ constructor(
       return
     }
     if (!forceReResolve) {
-      autoRecoveredYouTubeIds.remove(videoId)
+      autoRecoveredStreamIds.remove(videoId)
       playerManager.clearFailedStreamUrls(videoId)
     }
     loadedKey = requestKey
@@ -273,7 +274,11 @@ constructor(
             val resolutionError =
               resolvedStream?.resolutionError
                 ?: if (repeatedFailedUrl) {
-                  "YouTube denied access to all available stream endpoints (HTTP 403). Tap Retry Playback or open Web Fallback."
+                  if (parsedYouTube != null) {
+                    "YouTube rejected or expired all discovered stream endpoints for this video. Tap Retry Playback to try again."
+                  } else {
+                    "All discovered stream URLs for this link failed to play. Tap Retry Playback to try again."
+                  }
                 } else {
                   null
                 }
@@ -349,6 +354,8 @@ constructor(
                   },
                 preferSoftwareDecoder = effectivePreferSw,
                 streamOverrides = resolvedStreamOverrides,
+                strictSoftwareDecoder =
+                  effectivePreferSw && effectiveStartVideo.sourceType == VideoSourceType.NETWORK_STREAM,
               )
             }
             startPolling()
@@ -651,10 +658,11 @@ constructor(
     val activeVideo = playerManager.state.value.currentVideo
     val isNetworkStream = activeVideo?.sourceType == VideoSourceType.NETWORK_STREAM
     val isYouTubeStream = activeVideo != null && YouTubeUrlParser.isYouTubeUrl(activeVideo.uri)
+    val err = playerManager.state.value.playerError
     val needsReResolution =
       isNetworkStream &&
         (playerManager.currentPlayer?.mediaItemCount == 0 ||
-          (isYouTubeStream && playerManager.state.value.playerError != null))
+          (err != null && (isYouTubeStream || isAutoRecoverableStreamError(err.errorCode))))
     val vid = lastRequestVideoId ?: activeVideo?.id
     if (needsReResolution && vid != null) {
       loadedKey = null

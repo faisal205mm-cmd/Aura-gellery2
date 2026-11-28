@@ -499,6 +499,7 @@ constructor(
             error.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED ||
             error.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED ||
             error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
+            error.errorCode == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND ||
             error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
             error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
             error.errorCode == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE ||
@@ -581,6 +582,7 @@ constructor(
             videoCodecs = fourCc,
             containerMimeType = containerMime,
             isYouTubeStream = isYouTubeStream,
+            strictSoftwareMode = codecSelector.preferSoftwareOnly && codecSelector.strictSoftwareOnly,
           )
 
         if (
@@ -658,22 +660,30 @@ constructor(
         initializationDurationMs: Long,
       ) {
         val isHardware = AuraMediaCodecSelector.isHardwareDecoderName(decoderName)
+        val isFfmpeg = AuraMediaCodecSelector.isFfmpegDecoderName(decoderName)
+        val resolvedMode =
+          if (isHardware) {
+            DecoderMode.HARDWARE_PREFERRED
+          } else {
+            DecoderMode.SOFTWARE_FALLBACK
+          }
         updatePlaybackState {
           it.copy(
             activeDecoderName = decoderName,
             isHardwareDecoder = isHardware,
-            decoderMode =
-              if (isHardware && !codecSelector.preferSoftwareOnly) {
-                DecoderMode.HARDWARE_PREFERRED
-              } else {
-                DecoderMode.SOFTWARE_FALLBACK
-              },
+            decoderMode = resolvedMode,
             videoDiagnostics =
               it.videoDiagnostics.copy(
                 decoderInitialized = true,
                 decoderInitDurationMs = initializationDurationMs.coerceAtLeast(0L),
                 lastDecoderException = null,
               ),
+          )
+        }
+        runCatching {
+          Log.i(
+            DIAG_LOG_TAG,
+            "DECODER_INIT name=$decoderName isHardware=$isHardware isFfmpeg=$isFfmpeg strictSw=${codecSelector.strictSoftwareOnly} initMs=$initializationDurationMs",
           )
         }
         logDiagnosticSnapshot("decoderInitialized:$decoderName")
@@ -859,6 +869,9 @@ constructor(
 
   fun isPreferringSoftwareDecoder(): Boolean = codecSelector.preferSoftwareOnly
 
+  fun isStrictSoftwareDecoder(): Boolean =
+    codecSelector.preferSoftwareOnly && codecSelector.strictSoftwareOnly
+
   fun playQueue(
     videos: List<VideoItem>,
     startIndex: Int,
@@ -870,6 +883,7 @@ constructor(
     initialExternalSubtitles: Map<String, List<ExternalSubtitleAttachment>> = emptyMap(),
     preferSoftwareDecoder: Boolean = true,
     streamOverrides: Map<String, ResolvedNetworkStream> = emptyMap(),
+    strictSoftwareDecoder: Boolean = false,
   ) {
     if (videos.isEmpty()) return
 
@@ -894,9 +908,13 @@ constructor(
       }
     }
 
-    codecSelector.strictSoftwareOnly = false
-    if (codecSelector.preferSoftwareOnly != preferSoftwareDecoder) {
-      codecSelector.preferSoftwareOnly = preferSoftwareDecoder
+    val effectiveStrictSw = preferSoftwareDecoder && strictSoftwareDecoder
+    val needRecreateForDecoderMode =
+      codecSelector.preferSoftwareOnly != preferSoftwareDecoder ||
+        codecSelector.strictSoftwareOnly != effectiveStrictSw
+    codecSelector.preferSoftwareOnly = preferSoftwareDecoder
+    codecSelector.strictSoftwareOnly = effectiveStrictSw
+    if (needRecreateForDecoderMode) {
       releasePlayerInternal(preserveState = true)
     }
 
@@ -1762,7 +1780,8 @@ constructor(
         )
       val includeManifestHost =
         resolved.media3MimeType == MimeTypes.APPLICATION_M3U8 ||
-          resolved.media3MimeType == MimeTypes.APPLICATION_MPD
+          resolved.media3MimeType == MimeTypes.APPLICATION_MPD ||
+          resolved.requestHeaders.isNotEmpty()
       AuraStreamHeaderRegistry.registerStreamHeaders(
         urls = urls,
         headers = resolved.requestHeaders,
