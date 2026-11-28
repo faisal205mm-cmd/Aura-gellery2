@@ -58,6 +58,11 @@ import java.io.InputStreamReader
 import java.net.InetAddress
 import java.net.ServerSocket
 import kotlin.concurrent.thread
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -1493,6 +1498,267 @@ class NetworkStreamingEngineTest {
         NetworkStreamResolver.resolverOverrideForTest = null
       }
     }
+
+  @Test
+  fun `YouTubeStreamResolver verifyStreamReachable rejects HLS master when variant succeeds but audio playlist returns 403`() {
+    val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+    val port = server.localPort
+    val acceptThread =
+      thread(start = true, isDaemon = true) {
+        while (!server.isClosed) {
+          val socket = runCatching { server.accept() }.getOrNull() ?: break
+          runCatching {
+            socket.use { s ->
+              val reader = BufferedReader(InputStreamReader(s.getInputStream()))
+              val requestLine = reader.readLine().orEmpty()
+              while (true) {
+                val line = reader.readLine() ?: break
+                if (line.isEmpty()) break
+              }
+              val path = requestLine.split(" ").getOrNull(1).orEmpty()
+              val out = s.getOutputStream()
+              when (path) {
+                "/master-audio-403.m3u8" -> {
+                  val body =
+                    "#EXTM3U\n" +
+                      "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a1\",NAME=\"eng\",DEFAULT=YES,URI=\"/audio-403.m3u8\"\n" +
+                      "#EXT-X-STREAM-INF:BANDWIDTH=2000000,AUDIO=\"a1\"\n/video-200.m3u8\n"
+                  out.write(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+                      .toByteArray()
+                  )
+                }
+                "/video-200.m3u8" -> {
+                  val body = "#EXTM3U\n#EXTINF:5.0,\n/video-seg.ts\n"
+                  out.write(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+                      .toByteArray()
+                  )
+                }
+                "/video-seg.ts" -> {
+                  val bytes = ByteArray(188) { 0x47.toByte() }
+                  out.write(
+                    "HTTP/1.1 200 OK\r\nContent-Type: video/mp2t\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+                      .toByteArray()
+                  )
+                  out.write(bytes)
+                }
+                "/audio-403.m3u8" -> {
+                  out.write("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                }
+                else -> {
+                  out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                }
+              }
+              out.flush()
+            }
+          }
+        }
+      }
+
+    try {
+      assertFalse(
+        YouTubeStreamResolver.verifyStreamReachable(
+          url = "http://127.0.0.1:$port/master-audio-403.m3u8",
+          headers = emptyMap(),
+          isManifest = true,
+        )
+      )
+    } finally {
+      server.close()
+      acceptThread.join(1_000L)
+    }
+  }
+
+  @Test
+  fun `YouTubeStreamResolver verifyStreamReachable rejects googlevideo url when Range probe returns 403 and accepts on 206`() {
+    var rangeStatusCode = 403
+    val fakeClient =
+      OkHttpClient.Builder()
+        .addInterceptor { chain ->
+          val req = chain.request()
+          val isRangeRequest = req.header("Range") != null
+          val code = if (isRangeRequest) rangeStatusCode else 200
+          val message =
+            when (code) {
+              206 -> "Partial Content"
+              403 -> "Forbidden"
+              else -> "OK"
+            }
+          val bodyBytes = if (code in 200..299) ByteArray(128) { 0x01 } else ByteArray(0)
+          Response.Builder()
+            .request(req)
+            .protocol(Protocol.HTTP_1_1)
+            .code(code)
+            .message(message)
+            .header("Content-Type", "video/mp4")
+            .body(bodyBytes.toResponseBody("video/mp4".toMediaType()))
+            .build()
+        }
+        .build()
+
+    val googleVideoUrl = "https://rr1---sn-test.googlevideo.com/videoplayback?id=longvideo123&itag=18"
+    assertFalse(
+      YouTubeStreamResolver.verifyStreamReachable(
+        url = googleVideoUrl,
+        headers = emptyMap(),
+        isManifest = false,
+        client = fakeClient,
+      )
+    )
+
+    rangeStatusCode = 206
+    assertTrue(
+      YouTubeStreamResolver.verifyStreamReachable(
+        url = googleVideoUrl,
+        headers = emptyMap(),
+        isManifest = false,
+        client = fakeClient,
+      )
+    )
+  }
+
+  @Test
+  fun `YouTubeStreamResolver pickFirstReachableStream preserves progressive fallback when HLS and adaptive fill top slots`() {
+    val root =
+      JSONObject().apply {
+        put("playabilityStatus", JSONObject().put("status", "OK"))
+        put(
+          "videoDetails",
+          JSONObject()
+            .put("title", "Long Documentary")
+            .put("author", "Aura")
+            .put("lengthSeconds", "3600")
+            .put("isLive", false),
+        )
+        put(
+          "streamingData",
+          JSONObject().apply {
+            put("hlsManifestUrl", "https://manifest.example.com/long.m3u8")
+            put(
+              "adaptiveFormats",
+              JSONArray().apply {
+                put(
+                  JSONObject()
+                    .put("itag", 137)
+                    .put("url", "https://cdn.example.com/video1080.mp4")
+                    .put("mimeType", """video/mp4; codecs="avc1.640028"""")
+                    .put("width", 1920)
+                    .put("height", 1080)
+                    .put("bitrate", 4_000_000)
+                )
+                put(
+                  JSONObject()
+                    .put("itag", 136)
+                    .put("url", "https://cdn.example.com/video720.mp4")
+                    .put("mimeType", """video/mp4; codecs="avc1.4d401f"""")
+                    .put("width", 1280)
+                    .put("height", 720)
+                    .put("bitrate", 2_000_000)
+                )
+                put(
+                  JSONObject()
+                    .put("itag", 140)
+                    .put("url", "https://cdn.example.com/audio140.m4a")
+                    .put("mimeType", """audio/mp4; codecs="mp4a.40.2"""")
+                    .put("audioChannels", 2)
+                    .put("bitrate", 128_000)
+                )
+              },
+            )
+            put(
+              "formats",
+              JSONArray().apply {
+                put(
+                  JSONObject()
+                    .put("itag", 18)
+                    .put("url", "https://cdn.example.com/progressive360.mp4")
+                    .put("mimeType", """video/mp4; codecs="avc1.42001E, mp4a.40.2"""")
+                    .put("width", 640)
+                    .put("height", 360)
+                    .put("audioChannels", 2)
+                    .put("bitrate", 500_000)
+                )
+              },
+            )
+          },
+        )
+      }
+
+    val parsed = YouTubeStreamResolver.parsePlayerResponseJson("dQw4w9WgXcQ", root)
+    val resolved =
+      YouTubeStreamResolver.pickFirstReachableStream(
+        originalUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        parsed = parsed,
+        headers = emptyMap(),
+        verifier = { _, _, _ -> true },
+      )
+
+    assertNotNull(resolved)
+    assertEquals("https://manifest.example.com/long.m3u8", resolved!!.resolvedUrl)
+    val allUrls = listOf(resolved.resolvedUrl) + resolved.fallbackStreams.map { it.resolvedUrl }
+    assertTrue(
+      "Expected progressive itag 18 fallback to be retained",
+      allUrls.contains("https://cdn.example.com/progressive360.mp4"),
+    )
+  }
+
+  @Test
+  fun `YouTubeStreamResolver parsePlayerResponseJson prefers standard stereo mp4a audio over surround ec3`() {
+    val root =
+      JSONObject().apply {
+        put("playabilityStatus", JSONObject().put("status", "OK"))
+        put(
+          "videoDetails",
+          JSONObject()
+            .put("title", "Long Music Concert")
+            .put("lengthSeconds", "2400")
+            .put("isLive", false),
+        )
+        put(
+          "streamingData",
+          JSONObject().apply {
+            put(
+              "adaptiveFormats",
+              JSONArray().apply {
+                put(
+                  JSONObject()
+                    .put("itag", 136)
+                    .put("url", "https://cdn.example.com/video720.mp4")
+                    .put("mimeType", """video/mp4; codecs="avc1.4d401f"""")
+                    .put("width", 1280)
+                    .put("height", 720)
+                    .put("bitrate", 2_000_000)
+                )
+                put(
+                  JSONObject()
+                    .put("itag", 328)
+                    .put("url", "https://cdn.example.com/audio_ec3_384k.mp4")
+                    .put("mimeType", """audio/mp4; codecs="ec-3"""")
+                    .put("audioChannels", 6)
+                    .put("bitrate", 384_000)
+                )
+                put(
+                  JSONObject()
+                    .put("itag", 140)
+                    .put("url", "https://cdn.example.com/audio_mp4a_128k.m4a")
+                    .put("mimeType", """audio/mp4; codecs="mp4a.40.2"""")
+                    .put("audioChannels", 2)
+                    .put("bitrate", 128_000)
+                )
+              },
+            )
+          },
+        )
+      }
+
+    val parsed = YouTubeStreamResolver.parsePlayerResponseJson("dQw4w9WgXcQ", root)
+    assertTrue(parsed.candidates.isNotEmpty())
+    assertEquals(
+      "https://cdn.example.com/audio_mp4a_128k.m4a",
+      parsed.candidates.first().companionAudioUrl,
+    )
+  }
 
   private class FakeStreamSettingsRepository : SettingsRepository {
     private val flow = MutableStateFlow(PlaybackSettings())

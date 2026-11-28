@@ -1116,6 +1116,8 @@ fun PlayerScreen(
     // Fatal playback / decoder error overlay
     val playerError = playback.playerError
     if (!isYouTubeMode && !uiState.isLoadingSource && playerError != null && !isInPipMode) {
+      val currentStreamVideo = playback.currentVideo
+      val isYouTubeUri = currentStreamVideo?.let { YouTubeUrlParser.isYouTubeUrl(it.uri) } == true
       Surface(
         modifier =
           Modifier.align(Alignment.Center)
@@ -1170,7 +1172,7 @@ fun PlayerScreen(
               }
             }
           }
-          if (playback.currentVideo?.let { YouTubeUrlParser.isYouTubeUrl(it.uri) } == true) {
+          if (isYouTubeUri) {
             FilledTonalButton(
               onClick = viewModel::openYouTubeWebFallback,
               modifier = Modifier.height(48.dp).testTag("player_youtube_web_fallback_button"),
@@ -1715,7 +1717,8 @@ fun PlayerScreen(
   if (showInfoSheet && activeVideo != null && !isInPipMode) {
     VideoInfoSheet(
       video = activeVideo,
-      activeDecoderName = if (ytState != null) "YouTube WebView Player" else playback.activeDecoderName,
+      activeDecoderName =
+        if (ytState != null) "YouTube WebView Player" else playback.activeDecoderName,
       isHardwareDecoder = playback.isHardwareDecoder,
       videoCodecMime = playback.videoCodecMime,
       videoCodecFourCc = playback.videoCodecFourCc,

@@ -114,7 +114,8 @@ private class AuraHeaderAwareHttpDataSource(
   }
 
   override fun open(dataSpec: DataSpec): Long {
-    val registryHeaders = AuraStreamHeaderRegistry.headersForUri(dataSpec.uri.toString())
+    val uriString = dataSpec.uri.toString()
+    val registryHeaders = AuraStreamHeaderRegistry.headersForUri(uriString)
     val resolvedUserAgent =
       registryHeaders.entries
         .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
@@ -127,8 +128,12 @@ private class AuraHeaderAwareHttpDataSource(
         .setReadTimeoutMs(readTimeoutMs)
         .setAllowCrossProtocolRedirects(true)
 
-    val extraHeaders =
-      registryHeaders.filterKeys { !it.equals("User-Agent", ignoreCase = true) }
+    val extraHeaders = LinkedHashMap<String, String>()
+    registryHeaders.forEach { (k, v) ->
+      if (!k.equals("User-Agent", ignoreCase = true)) {
+        extraHeaders[k] = v
+      }
+    }
     if (extraHeaders.isNotEmpty()) {
       factory.setDefaultRequestProperties(extraHeaders)
     }
