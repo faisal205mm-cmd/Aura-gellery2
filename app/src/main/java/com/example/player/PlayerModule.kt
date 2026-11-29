@@ -146,14 +146,16 @@ object PlayerModule {
 
         // Adaptive streams stay capped to verified device resolution, while non-adaptive local
         // files remain allowed to select their video track even when portrait or oversized.
+        val maxAdaptiveEdge =
+          maxOf(
+            capabilityReport.preferredAdaptiveMaxWidth,
+            capabilityReport.preferredAdaptiveMaxHeight,
+          )
         val trackSelector =
           DefaultTrackSelector(context).apply {
             setParameters(
               buildUponParameters()
-                .setMaxVideoSize(
-                  capabilityReport.preferredAdaptiveMaxWidth,
-                  capabilityReport.preferredAdaptiveMaxHeight,
-                )
+                .setMaxVideoSize(maxAdaptiveEdge, maxAdaptiveEdge)
                 .setExceedVideoConstraintsIfNecessary(true)
                 .setExceedRendererCapabilitiesIfNecessary(true)
                 .setAllowVideoMixedMimeTypeAdaptiveness(true)

@@ -2154,6 +2154,68 @@ class NetworkStreamingEngineTest {
     }
   }
 
+  @Test
+  fun `YouTubeStreamResolver parsePlayerResponseJson keeps 1080x1920 portrait Shorts H264 ahead of AV1`() {
+    val root =
+      JSONObject().apply {
+        put("playabilityStatus", JSONObject().put("status", "OK"))
+        put(
+          "videoDetails",
+          JSONObject()
+            .put("title", "Vertical Short Clip")
+            .put("lengthSeconds", "45")
+            .put("isLive", false),
+        )
+        put(
+          "streamingData",
+          JSONObject().apply {
+            put(
+              "adaptiveFormats",
+              JSONArray().apply {
+                put(
+                  JSONObject()
+                    .put("itag", 401)
+                    .put("url", "https://cdn.example.com/short_av1_1080x1920.mp4")
+                    .put("mimeType", """video/mp4; codecs="av01.0.08M.08"""")
+                    .put("width", 1080)
+                    .put("height", 1920)
+                    .put("bitrate", 3_000_000)
+                )
+                put(
+                  JSONObject()
+                    .put("itag", 137)
+                    .put("url", "https://cdn.example.com/short_avc_1080x1920.mp4")
+                    .put("mimeType", """video/mp4; codecs="avc1.640028"""")
+                    .put("width", 1080)
+                    .put("height", 1920)
+                    .put("bitrate", 2_500_000)
+                )
+                put(
+                  JSONObject()
+                    .put("itag", 140)
+                    .put("url", "https://cdn.example.com/short_audio.m4a")
+                    .put("mimeType", """audio/mp4; codecs="mp4a.40.2"""")
+                    .put("audioChannels", 2)
+                    .put("bitrate", 128_000)
+                )
+              },
+            )
+          },
+        )
+      }
+
+    val parsed = YouTubeStreamResolver.parsePlayerResponseJson("ShortTest01", root)
+    assertTrue(parsed.candidates.isNotEmpty())
+    assertEquals(
+      "https://cdn.example.com/short_avc_1080x1920.mp4",
+      parsed.candidates.first().videoUrl,
+    )
+    assertEquals(
+      "https://cdn.example.com/short_audio.m4a",
+      parsed.candidates.first().companionAudioUrl,
+    )
+  }
+
   private class FakeStreamSettingsRepository : SettingsRepository {
     private val flow = MutableStateFlow(PlaybackSettings())
     override val settings: Flow<PlaybackSettings> = flow

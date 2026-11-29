@@ -368,6 +368,9 @@ object YouTubeStreamResolver {
           skipUrls = skipUrls,
           onMetadata = ::captureMetadata,
         )?.let { return@withContext it }
+        // Invalidate cached visitorData if Phase 1 rejected it so Phase 3 uses fresh session data
+        cachedVisitorData = null
+        cachedVisitorDataExpiresAtMs = 0L
       }
 
       // Phase 2: Concurrently fetch /embed/ and /watch HTML for apiKey, visitorData, sts, playerJsUrl & inline JSON
@@ -383,8 +386,9 @@ object YouTubeStreamResolver {
       val effectiveVisitorData =
         watchContext?.visitorData
           ?: embedContext?.visitorData
-          ?: initialVisitorData
           ?: getOrFetchVisitorData(clientProfiles.first(), effectiveApiKey)
+          ?: fetchSwJsDataVisitorData()
+          ?: initialVisitorData
       val effectiveSts = watchContext?.signatureTimestamp ?: embedContext?.signatureTimestamp
       val effectivePlayerJsUrl = watchContext?.playerJsUrl ?: embedContext?.playerJsUrl
       val signatureOps =
@@ -400,7 +404,7 @@ object YouTubeStreamResolver {
           "Origin" to "https://www.youtube.com",
           "Referer" to "https://www.youtube.com/",
         )
-      listOfNotNull(embedContext?.playerResponse, watchContext?.playerResponse).forEach { inlineJson ->
+      embedContext?.playerResponse?.let { inlineJson ->
         val parsed = parsePlayerResponseJson(ref.videoId, inlineJson, signatureOps)
         captureMetadata(parsed)
         pickFirstReachableStream(
@@ -451,6 +455,18 @@ object YouTubeStreamResolver {
         skipUrls = skipUrls,
         onMetadata = ::captureMetadata,
       )?.let { return@withContext it }
+
+      // Phase 3.5: Try inline /watch playerResponse before external proxy fallbacks
+      watchContext?.playerResponse?.let { inlineJson ->
+        val parsed = parsePlayerResponseJson(ref.videoId, inlineJson, signatureOps)
+        captureMetadata(parsed)
+        pickFirstReachableStream(
+          originalUrl = rawUrl,
+          parsed = parsed,
+          headers = webHeaders,
+          skipUrls = skipUrls,
+        )?.let { return@withContext it }
+      }
 
       // Phase 4: Concurrent Invidious (?local=true) & Piped proxy fallbacks (bypasses YouTube IP bot checks)
       if (!preferProxyFallback) {
@@ -510,9 +526,10 @@ object YouTubeStreamResolver {
   ): ResolvedNetworkStream? =
     withTimeoutOrNull(8_500L) {
       coroutineScope {
-        val deferreds =
+        val winner = CompletableDeferred<ResolvedNetworkStream?>()
+        val jobs =
           profiles.map { profile ->
-            async(Dispatchers.IO) {
+            launch(Dispatchers.IO) {
               val json =
                 fetchInnertubePlayer(
                   videoId = videoId,
@@ -520,25 +537,30 @@ object YouTubeStreamResolver {
                   visitorData = visitorData,
                   apiKey = apiKey,
                   signatureTimestamp = signatureTimestamp,
-                ) ?: return@async null
+                ) ?: return@launch
               val parsed = parsePlayerResponseJson(videoId, json, signatureOps)
               onMetadata(parsed)
-              pickFirstReachableStream(
-                originalUrl = originalUrl,
-                parsed = parsed,
-                headers = profile.exoPlayerHeaders(),
-                skipUrls = skipUrls,
-              )
+              val resolved =
+                pickFirstReachableStream(
+                  originalUrl = originalUrl,
+                  parsed = parsed,
+                  headers = profile.exoPlayerHeaders(),
+                  skipUrls = skipUrls,
+                )
+              if (resolved != null) {
+                winner.complete(resolved)
+              }
             }
           }
-        for (deferred in deferreds) {
-          val resolved = runCatching { deferred.await() }.getOrNull()
-          if (resolved != null) {
-            deferreds.forEach { it.cancel() }
-            return@coroutineScope resolved
+        val watcher =
+          launch {
+            jobs.forEach { it.join() }
+            winner.complete(null)
           }
-        }
-        null
+        val result = winner.await()
+        watcher.cancel()
+        jobs.forEach { it.cancel() }
+        result
       }
     }
 
@@ -1040,10 +1062,15 @@ object YouTubeStreamResolver {
           }
         val preferredVideos =
           videoOnly
-            .filter { it.height in 144..1080 }
+            .filter { format ->
+              val shortEdge =
+                if (format.width > 0 && format.height > 0) minOf(format.width, format.height)
+                else format.height
+              shortEdge in 144..1080
+            }
             .sortedWith(
               compareByDescending<ParsedFormat> { videoCodecRank(it) }
-                .thenByDescending { it.height }
+                .thenByDescending { it.height.coerceAtMost(1920) }
                 .thenByDescending { it.bitrate }
             )
             .ifEmpty {
@@ -1695,7 +1722,7 @@ object YouTubeStreamResolver {
             val codec = vs.optString("codec").lowercase()
             val h = vs.optInt("height", 0)
             if (vs.optBoolean("videoOnly", true)) {
-              if (h !in 144..1080) continue
+              if (h !in 144..1920) continue
               val rank =
                 when {
                   codec.contains("avc") || codec.contains("h264") -> 3
@@ -1801,7 +1828,7 @@ object YouTubeStreamResolver {
                 af.optString("resolution").removeSuffix("p").toIntOrNull()
                   ?: af.optString("size").substringAfter('x', "0").toIntOrNull()
                   ?: 0
-              if (h !in 144..1080) continue
+              if (h !in 144..1920) continue
               val rank =
                 when {
                   rawType.contains("avc1") || rawType.contains("h264") -> 3

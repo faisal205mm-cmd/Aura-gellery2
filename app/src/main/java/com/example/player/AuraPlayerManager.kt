@@ -493,6 +493,14 @@ constructor(
           snapshot.containerMimeType
             ?: itemMime?.takeIf { AviContainerInspector.isContainerMimeType(it) }
 
+        val isStrictSwMode = codecSelector.preferSoftwareOnly && codecSelector.strictSoftwareOnly
+        val isDecoderError =
+          error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
+            error.errorCode == PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED ||
+            error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
+            error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
+            error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES
+
         val isStreamRecoverableError =
           error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
             error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
@@ -503,7 +511,8 @@ constructor(
             error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
             error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
             error.errorCode == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE ||
-            error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED
+            error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED ||
+            (isStrictSwMode && isDecoderError)
 
         if (
           isStreamRecoverableError &&
@@ -518,9 +527,7 @@ constructor(
           val fallbackQueue = streamFallbackQueues[currentId]
           val nextStream = if (!fallbackQueue.isNullOrEmpty()) fallbackQueue.removeFirst() else null
           if (nextStream != null && nextStream.resolvedUrl.isNotBlank()) {
-            if (streamUriOverrides.size <= 1) {
-              AuraStreamHeaderRegistry.clear()
-            }
+            AuraStreamHeaderRegistry.clear()
             applyResolvedStreamOverride(currentId, nextStream)
             updatePlaybackState {
               it.copy(
@@ -595,13 +602,6 @@ constructor(
           retryWithSoftwareDecoder()
           return
         }
-
-        val isDecoderError =
-          error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
-            error.errorCode == PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED ||
-            error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
-            error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
-            error.errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES
 
         if (isDecoderError && codecSelector.preferSoftwareOnly && currentId != null) {
           if (!codecSelector.strictSoftwareOnly && attemptedStrictSwFallbackForMediaId != currentId) {
