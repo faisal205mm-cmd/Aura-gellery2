@@ -29,7 +29,8 @@ object YouTubeStreamResolver {
   private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
   private val apiClient: OkHttpClient by lazy {
-    OkHttpClient.Builder()
+    AuraHttpClientProvider.baseClient
+      .newBuilder()
       .connectTimeout(4_500L, TimeUnit.MILLISECONDS)
       .readTimeout(5_500L, TimeUnit.MILLISECONDS)
       .writeTimeout(4_500L, TimeUnit.MILLISECONDS)
@@ -39,16 +40,18 @@ object YouTubeStreamResolver {
   }
 
   private val verifyClient: OkHttpClient by lazy {
-    OkHttpClient.Builder()
-      .connectTimeout(3_000L, TimeUnit.MILLISECONDS)
-      .readTimeout(3_000L, TimeUnit.MILLISECONDS)
+    AuraHttpClientProvider.baseClient
+      .newBuilder()
+      .connectTimeout(3_500L, TimeUnit.MILLISECONDS)
+      .readTimeout(4_000L, TimeUnit.MILLISECONDS)
       .followRedirects(true)
       .followSslRedirects(true)
       .build()
   }
 
   private val proxyClient: OkHttpClient by lazy {
-    OkHttpClient.Builder()
+    AuraHttpClientProvider.baseClient
+      .newBuilder()
       .connectTimeout(5_000L, TimeUnit.MILLISECONDS)
       .readTimeout(6_500L, TimeUnit.MILLISECONDS)
       .followRedirects(true)
@@ -132,7 +135,7 @@ object YouTubeStreamResolver {
         userAgent = SMART_TV_USER_AGENT,
         clientScreen = "WATCH",
         originHeader = "https://www.youtube.com",
-        refererHeader = "https://www.youtube.com/",
+        refererHeader = "https://www.youtube.com/tv",
       ),
       // 3: Web Embedded Player (frequently playable without login on embeddable videos)
       InnertubeClientProfile(
@@ -156,7 +159,7 @@ object YouTubeStreamResolver {
         originHeader = "https://www.youtube.com",
         refererHeader = "https://www.youtube.com/",
       ),
-      // 5: Native iOS client (no browser Origin/Referer)
+      // 5: Native iOS client (demoted below TVHTML5/EMBED because PO Token can gate some VOD chunks)
       InnertubeClientProfile(
         name = "IOS",
         version = "20.10.4",
@@ -178,15 +181,18 @@ object YouTubeStreamResolver {
         osVersion = "14",
         androidSdkVersion = 34,
       ),
-      // 7: Android Testsuite (often avoids bot-check on Shorts & public VODs)
+      // 7: Android VR Quest 2 fallback (different device/SDK fingerprint)
       InnertubeClientProfile(
-        name = "ANDROID_TESTSUITE",
-        version = "1.9",
-        clientIdHeader = "30",
-        userAgent = "com.google.android.youtube/1.9 (Linux; U; Android 14) gzip",
+        name = "ANDROID_VR",
+        version = "1.47.48",
+        clientIdHeader = "28",
+        userAgent =
+          "com.google.android.apps.youtube.vr.oculus/1.47.48 (Linux; U; Android 10; Quest 2 Build/QQ3A.200805.001) gzip",
+        deviceMake = "Oculus",
+        deviceModel = "Quest 2",
         osName = "Android",
-        osVersion = "14",
-        androidSdkVersion = 34,
+        osVersion = "10",
+        androidSdkVersion = 29,
       ),
       // 8: Mobile Web client
       InnertubeClientProfile(
@@ -326,6 +332,12 @@ object YouTubeStreamResolver {
         }
       }
 
+      if (skipUrls.isNotEmpty()) {
+        // Refresh visitor session when recovering from an HTTP 403 stream failure
+        cachedVisitorData = null
+        cachedVisitorDataExpiresAtMs = 0L
+      }
+
       if (preferProxyFallback) {
         resolveViaProxyFallbacksConcurrently(
           originalUrl = rawUrl,
@@ -342,7 +354,7 @@ object YouTubeStreamResolver {
         getOrFetchVisitorData(clientProfiles.first(), cachedApiKey)
           ?: fetchSwJsDataVisitorData()
 
-      // Phase 1: Try clean native ANDROID_VR & ANDROID_TESTSUITE concurrently (fast JSON, no Origin mismatch)
+      // Phase 1: Try clean native ANDROID_VR profiles concurrently (no Origin mismatch)
       if (!preferProxyFallback) {
         val phase1Profiles = listOf(clientProfiles[0], clientProfiles[1], clientProfiles[7])
         resolveInnertubeBatchConcurrently(
@@ -422,10 +434,11 @@ object YouTubeStreamResolver {
       val phase3BatchB =
         listOf(
           clientProfiles[8], // MWEB
-          clientProfiles[5], // IOS
-          clientProfiles[6], // ANDROID
-          clientProfiles[1], // ANDROID_VR (1.62.27)
+          clientProfiles[7], // ANDROID_VR (1.47.48) with apiKey & visitorData
+          clientProfiles[1], // ANDROID_VR (1.62.27) with apiKey & visitorData
           clientProfiles[9], // ANDROID_CREATOR
+          clientProfiles[5], // IOS (last-resort after TV/VR/MWEB)
+          clientProfiles[6], // ANDROID
         )
       resolveInnertubeBatchConcurrently(
         originalUrl = rawUrl,
@@ -671,6 +684,7 @@ object YouTubeStreamResolver {
       Request.Builder()
         .url(url)
         .post(payload.toString().toRequestBody(jsonMediaType))
+        .header("X-Goog-Api-Format-Version", "2")
     profile.requestHeaders(visitorData).forEach { (k, v) -> builder.header(k, v) }
 
     return runCatching {
@@ -803,15 +817,15 @@ object YouTubeStreamResolver {
     val param = Regex.escape(funcBodyMatch.groupValues[1])
     val body = funcBodyMatch.groupValues[2]
 
-    // Find helper object name: e.g. Xy.ab(a, 12) or Xy.rv(a)
+    // Find helper object name: e.g. Xy.ab(a, 12), Xy.rv(a), or Xy["ab"](a, 12)
     val helperName =
-      Regex("""([\w$]+)\.[A-Za-z0-9_$]+\(\s*$param\b""")
+      Regex("""([\w$]+)(?:\.[A-Za-z0-9_$]+|\["[A-Za-z0-9_$]+"])\s*\(\s*$param\b""")
         .find(body)
         ?.groupValues
         ?.getOrNull(1) ?: return emptyList()
     val escapedHelper = Regex.escape(helperName)
     val helperDef =
-      Regex("""var\s+$escapedHelper\s*=\s*\{([\s\S]{10,800}?)\}\s*;""")
+      Regex("""var\s+$escapedHelper\s*=\s*\{([\s\S]{10,2000}?)\}\s*;""")
         .find(js)
         ?.groupValues
         ?.getOrNull(1) ?: return emptyList()
@@ -830,9 +844,9 @@ object YouTubeStreamResolver {
     }
 
     val ops = ArrayList<CipherOp>()
-    Regex("""$escapedHelper\.([A-Za-z0-9_$]+)\(\s*$param(?:\s*,\s*(\d+))?\s*\)""").findAll(body).forEach { step ->
-      val method = step.groupValues[1]
-      val arg = step.groupValues[2].toIntOrNull() ?: 0
+    Regex("""$escapedHelper(?:\.([A-Za-z0-9_$]+)|\["([A-Za-z0-9_$]+)"])\s*\(\s*$param(?:\s*,\s*(\d+))?\s*\)""").findAll(body).forEach { step ->
+      val method = step.groupValues[1].ifEmpty { step.groupValues[2] }
+      val arg = step.groupValues[3].toIntOrNull() ?: 0
       when (method) {
         reverseMethod -> ops.add(CipherOp.Reverse)
         spliceMethod -> ops.add(CipherOp.Splice(arg))
@@ -1248,79 +1262,118 @@ object YouTubeStreamResolver {
     depth: Int = 0,
     client: OkHttpClient = verifyClient,
   ): Boolean {
-    // Perform an un-ranged GET for manifests/non-googlevideo media, or a Range 0..2047 GET for
-    // googlevideo.com endpoints so both initial access and Range seekability are checked in 1 round-trip.
-    val isGoogleVideoMedia = !isManifest && depth == 0 && url.contains("googlevideo.com", ignoreCase = true)
+    // Use Range 0-2047 for media endpoints so we verify both initial accessibility and seekability
+    // without downloading full files; fall back to un-ranged GET only if a non-googlevideo server rejects Range.
+    val useRangeProbe = !isManifest && depth == 0
     val builder = Request.Builder().url(url).get()
-    if (isGoogleVideoMedia) {
+    if (useRangeProbe) {
       builder.header("Range", "bytes=0-2047")
     }
     headers.forEach { (k, v) -> builder.header(k, v) }
     return runCatching {
-      client.newCall(builder.build()).execute().use { resp ->
-        if (!resp.isSuccessful) return@use false
-        val contentType = resp.header("Content-Type")?.lowercase().orEmpty()
-        if (contentType.contains("text/html") || contentType.contains("application/xhtml")) {
-          return@use false
-        }
+      client.newCall(builder.build()).execute().use { initialResp ->
+        val resp =
+          if (
+            useRangeProbe &&
+              !url.contains("googlevideo.com", ignoreCase = true) &&
+              initialResp.code in setOf(400, 405, 416)
+          ) {
+            initialResp.close()
+            val retryBuilder = Request.Builder().url(url).get()
+            headers.forEach { (k, v) -> retryBuilder.header(k, v) }
+            client.newCall(retryBuilder.build()).execute()
+          } else {
+            initialResp
+          }
+        resp.use { r ->
+          if (!r.isSuccessful) return@use false
+          val finalUrl = r.request.url.toString()
+          val contentType = r.header("Content-Type")?.lowercase().orEmpty()
+          if (contentType.contains("text/html") || contentType.contains("application/xhtml")) {
+            return@use false
+          }
 
-        if (!isManifest) {
-          val peekBytes =
-            resp.body?.source()?.let { src ->
-              src.request(256L)
+          if (!isManifest) {
+            val peekBytes =
+              r.body?.source()?.let { src ->
+                src.request(256L)
+                val buf = src.buffer.clone()
+                val count = minOf(buf.size, 256L).toInt()
+                if (count > 0) buf.readByteArray(count.toLong()) else ByteArray(0)
+              } ?: ByteArray(0)
+            if (peekBytes.isNotEmpty()) {
+              val preview = peekBytes.decodeToString(0, minOf(peekBytes.size, 256)).trimStart().lowercase()
+              if (preview.startsWith("<!doctype html") || preview.startsWith("<html")) {
+                return@use false
+              }
+            }
+            // For googlevideo.com (including proxy redirects to googlevideo.com) when total length > 256 KB,
+            // verify a mid-stream offset (128 KB) too so URLs that only permit init bytes and 403 on media chunks are rejected.
+            val totalSize = parseTotalBytesFromContentRange(r.header("Content-Range"))
+            if (
+              depth == 0 &&
+                finalUrl.contains("googlevideo.com", ignoreCase = true) &&
+                totalSize > 262_144L
+            ) {
+              val chunkProbe = Request.Builder().url(finalUrl).get().header("Range", "bytes=131072-133119")
+              headers.forEach { (k, v) -> chunkProbe.header(k, v) }
+              val chunkOk =
+                runCatching {
+                  client.newCall(chunkProbe.build()).execute().use { cr -> cr.isSuccessful }
+                }.getOrDefault(false)
+              if (!chunkOk) return@use false
+            }
+            return@use true
+          }
+
+          val manifestText =
+            r.body?.source()?.let { src ->
+              src.request(131_072L)
               val buf = src.buffer.clone()
-              val count = minOf(buf.size, 256L).toInt()
-              if (count > 0) buf.readByteArray(count.toLong()) else ByteArray(0)
-            } ?: ByteArray(0)
-          if (peekBytes.isNotEmpty()) {
-            val preview = peekBytes.decodeToString(0, minOf(peekBytes.size, 256)).trimStart().lowercase()
-            if (preview.startsWith("<!doctype html") || preview.startsWith("<html")) {
-              return@use false
+              val count = minOf(buf.size, 131_072L).toInt()
+              if (count > 0) buf.readUtf8(count.toLong()) else ""
+            }.orEmpty()
+
+          val trimmed = manifestText.trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+          val isHls = contentType.contains("mpegurl") || trimmed.startsWith("#EXTM3U")
+          if (isHls) {
+            if (!trimmed.startsWith("#EXTM3U")) return@use false
+            return@use verifyHlsManifestTargets(
+              manifestUrl = finalUrl,
+              manifestText = manifestText,
+              headers = headers,
+              depth = depth,
+              client = client,
+            )
+          }
+
+          val isDash = contentType.contains("dash") || manifestText.contains("<MPD", ignoreCase = true)
+          if (isDash) {
+            val rawBaseMediaUrl =
+              Regex("""<BaseURL[^>]*>\s*([^<\s]+)\s*</BaseURL>""", RegexOption.IGNORE_CASE)
+                .find(manifestText)
+                ?.groupValues
+                ?.getOrNull(1)
+                ?.replace("&amp;", "&")
+            val resolvedBaseMediaUrl =
+              rawBaseMediaUrl?.let { resolveRelativeUrl(finalUrl, it) }
+            return@use if (resolvedBaseMediaUrl != null && depth < 2) {
+              verifyStreamReachable(resolvedBaseMediaUrl, headers, isManifest = false, depth = depth + 1, client = client)
+            } else {
+              true
             }
           }
-          return@use true
+          false
         }
-
-        val manifestText =
-          resp.body?.source()?.let { src ->
-            src.request(131_072L)
-            val buf = src.buffer.clone()
-            val count = minOf(buf.size, 131_072L).toInt()
-            if (count > 0) buf.readUtf8(count.toLong()) else ""
-          }.orEmpty()
-
-        val trimmed = manifestText.trimStart('\uFEFF', ' ', '\t', '\r', '\n')
-        val isHls = contentType.contains("mpegurl") || trimmed.startsWith("#EXTM3U")
-        if (isHls) {
-          if (!trimmed.startsWith("#EXTM3U")) return@use false
-          return@use verifyHlsManifestTargets(
-            manifestUrl = resp.request.url.toString(),
-            manifestText = manifestText,
-            headers = headers,
-            depth = depth,
-            client = client,
-          )
-        }
-
-        val isDash = contentType.contains("dash") || manifestText.contains("<MPD", ignoreCase = true)
-        if (isDash) {
-          val rawBaseMediaUrl =
-            Regex("""<BaseURL[^>]*>\s*([^<\s]+)\s*</BaseURL>""", RegexOption.IGNORE_CASE)
-              .find(manifestText)
-              ?.groupValues
-              ?.getOrNull(1)
-              ?.replace("&amp;", "&")
-          val resolvedBaseMediaUrl =
-            rawBaseMediaUrl?.let { resolveRelativeUrl(resp.request.url.toString(), it) }
-          return@use if (resolvedBaseMediaUrl != null && depth < 2) {
-            verifyStreamReachable(resolvedBaseMediaUrl, headers, isManifest = false, depth = depth + 1, client = client)
-          } else {
-            true
-          }
-        }
-        false
       }
     }.getOrDefault(false)
+  }
+
+  private fun parseTotalBytesFromContentRange(header: String?): Long {
+    if (header.isNullOrBlank()) return -1L
+    val slash = header.lastIndexOf('/')
+    if (slash < 0 || slash + 1 >= header.length) return -1L
+    return header.substring(slash + 1).trim().toLongOrNull() ?: -1L
   }
 
   private fun verifyHlsManifestTargets(
@@ -1426,19 +1479,24 @@ object YouTubeStreamResolver {
       }
     }
 
-    // Media playlist: verify first actual segment line (if #EXT-X-MAP was present without segments, allow it)
-    val firstSegment = lines.firstOrNull { !it.startsWith("#") }
-    if (firstSegment == null) {
+    // Media playlist: verify first and (if present) second segment so HLS playlists that allow sq=0 but 403 on sq=1 are caught
+    val segmentLines = lines.filter { !it.startsWith("#") }
+    if (segmentLines.isEmpty()) {
       return mapUri != null
     }
-    val segmentUrl = resolveRelativeUrl(manifestUrl, firstSegment) ?: return false
-    return verifyStreamReachable(
-      url = segmentUrl,
-      headers = headers,
-      isManifest = false,
-      depth = depth + 1,
-      client = client,
-    )
+    val segmentsToCheck =
+      if (segmentLines.size >= 2) listOf(segmentLines.first(), segmentLines[1])
+      else listOf(segmentLines.first())
+    return segmentsToCheck.all { seg ->
+      val segmentUrl = resolveRelativeUrl(manifestUrl, seg) ?: return@all false
+      verifyStreamReachable(
+        url = segmentUrl,
+        headers = headers,
+        isManifest = false,
+        depth = depth + 1,
+        client = client,
+      )
+    }
   }
 
   private fun resolveRelativeUrl(baseUrl: String, target: String): String? =

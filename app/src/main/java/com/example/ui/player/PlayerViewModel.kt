@@ -74,7 +74,7 @@ constructor(
   private var lastRequestVideoId: String? = null
   private var lastRequestPlaylistId: Long? = null
   private var lastRequestForceSw: Boolean = false
-  private val autoRecoveredStreamIds = mutableSetOf<String>()
+  private val autoRecoveryAttempts = mutableMapOf<String, Int>()
   private var pollingJob: Job? = null
   private var loadJob: Job? = null
   private var lastPersistedAtMs: Long = 0L
@@ -119,19 +119,22 @@ constructor(
         val err = playbackState.playerError ?: return@collect
         val currentVideo = playbackState.currentVideo ?: return@collect
         val isYouTubeStream = YouTubeUrlParser.isYouTubeUrl(currentVideo.uri)
+        val attemptsUsed = autoRecoveryAttempts[currentVideo.id] ?: 0
         if (
           currentVideo.sourceType == VideoSourceType.NETWORK_STREAM &&
             youTubePlayback.value == null &&
             isAutoRecoverableStreamError(err.errorCode) &&
-            autoRecoveredStreamIds.add(currentVideo.id)
+            attemptsUsed < 2
         ) {
+          autoRecoveryAttempts[currentVideo.id] = attemptsUsed + 1
           val vid = lastRequestVideoId ?: currentVideo.id
           loadAndPlay(
             videoId = vid,
             playlistId = lastRequestPlaylistId,
             forceSoftwareDecoder = lastRequestForceSw || playerManager.isPreferringSoftwareDecoder(),
             forceReResolve = true,
-            preferProxyFallback = isYouTubeStream,
+            // Round 1 switches YouTube streams to proxy fallback; round 2 retries non-proxy alternate clients if proxies failed
+            preferProxyFallback = isYouTubeStream && attemptsUsed == 0,
           )
         }
       }
@@ -191,7 +194,7 @@ constructor(
       return
     }
     if (!forceReResolve) {
-      autoRecoveredStreamIds.remove(videoId)
+      autoRecoveryAttempts.remove(videoId)
       playerManager.clearFailedStreamUrls(videoId)
     }
     loadedKey = requestKey

@@ -130,7 +130,7 @@ constructor(
   private var geminiJob: Job? = null
   private var activeGeminiVideoId: String? = null
   private var lastHomeRequest: HomePlaybackRequest? = null
-  private val autoRecoveredStreamIds = mutableSetOf<String>()
+  private val autoRecoveryAttempts = mutableMapOf<String, Int>()
   private var lastPersistedAtMs: Long = 0L
   private var lastPersistedVideoId: String? = null
   private var lastPersistedPositionMs: Long = -1L
@@ -221,19 +221,21 @@ constructor(
         val err = playbackState.playerError ?: return@collect
         val currentVideo = playbackState.currentVideo ?: return@collect
         val isYouTubeStream = YouTubeUrlParser.isYouTubeUrl(currentVideo.uri)
+        val attemptsUsed = autoRecoveryAttempts[currentVideo.id] ?: 0
         if (
           currentVideo.sourceType == VideoSourceType.NETWORK_STREAM &&
             youTubePlayback.value == null &&
             isAutoRecoverableStreamError(err.errorCode) &&
-            autoRecoveredStreamIds.add(currentVideo.id)
+            attemptsUsed < 2
         ) {
+          autoRecoveryAttempts[currentVideo.id] = attemptsUsed + 1
           val req =
             lastHomeRequest?.takeIf { it.videoId == currentVideo.id }
               ?: HomePlaybackRequest(videoId = currentVideo.id)
           loadVideoForHome(
             request = req,
             forceReResolve = true,
-            preferProxyFallback = isYouTubeStream,
+            preferProxyFallback = isYouTubeStream && attemptsUsed == 0,
           )
         }
       }
@@ -321,7 +323,7 @@ constructor(
           return@launch
         }
         if (!forceReResolve) {
-          autoRecoveredStreamIds.remove(request.videoId)
+          autoRecoveryAttempts.remove(request.videoId)
           playerManager.clearFailedStreamUrls(request.videoId)
         }
 

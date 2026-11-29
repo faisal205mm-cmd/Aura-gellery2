@@ -32,6 +32,7 @@ import com.example.domain.usecase.SavePlaybackProgressUseCase
 import com.example.domain.usecase.ToggleFavoriteUseCase
 import com.example.media.MediaMetadataExtractor
 import com.example.media.MediaStoreVideoDataSource
+import com.example.player.AuraHeaderAwareHttpDataSourceFactory
 import com.example.player.AuraMediaCodecSelector
 import com.example.player.AuraPlayerManager
 import com.example.player.AuraStreamHeaderRegistry
@@ -1918,6 +1919,240 @@ class NetworkStreamingEngineTest {
         acceptThread.join(1_000L)
       }
     }
+
+  @Test
+  fun `YouTubeStreamResolver verifyStreamReachable rejects googlevideo url when init succeeds but 128KB chunk returns 403`() {
+    var chunkStatusCode = 403
+    val fakeClient =
+      OkHttpClient.Builder()
+        .addInterceptor { chain ->
+          val req = chain.request()
+          val range = req.header("Range").orEmpty()
+          val isChunkProbe = range.startsWith("bytes=131072-")
+          val code = if (isChunkProbe) chunkStatusCode else 206
+          val message = if (code == 206) "Partial Content" else "Forbidden"
+          val bodyBytes = if (code == 206) ByteArray(256) { 0x22 } else ByteArray(0)
+          val builder =
+            Response.Builder()
+              .request(req)
+              .protocol(Protocol.HTTP_1_1)
+              .code(code)
+              .message(message)
+              .header("Content-Type", "video/mp4")
+              .body(bodyBytes.toResponseBody("video/mp4".toMediaType()))
+          if (!isChunkProbe) {
+            builder.header("Content-Range", "bytes 0-2047/1048576")
+          } else if (code == 206) {
+            builder.header("Content-Range", "bytes 131072-133119/1048576")
+          }
+          builder.build()
+        }
+        .build()
+
+    val url = "https://rr2---sn-test.googlevideo.com/videoplayback?id=chunk403&itag=18"
+    assertFalse(
+      YouTubeStreamResolver.verifyStreamReachable(
+        url = url,
+        headers = emptyMap(),
+        isManifest = false,
+        client = fakeClient,
+      )
+    )
+
+    chunkStatusCode = 206
+    assertTrue(
+      YouTubeStreamResolver.verifyStreamReachable(
+        url = url,
+        headers = emptyMap(),
+        isManifest = false,
+        client = fakeClient,
+      )
+    )
+  }
+
+  @Test
+  fun `YouTubeStreamResolver verifyStreamReachable rejects HLS playlist when first segment passes and second segment returns 403`() {
+    val fakeClient =
+      OkHttpClient.Builder()
+        .addInterceptor { chain ->
+          val req = chain.request()
+          val path = req.url.encodedPath
+          when (path) {
+            "/playlist.m3u8" -> {
+              val body = "#EXTM3U\n#EXTINF:5.0,\n/seg-sq0.ts\n#EXTINF:5.0,\n/seg-sq1.ts\n"
+              Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .header("Content-Type", "application/vnd.apple.mpegurl")
+                .body(body.toResponseBody("application/vnd.apple.mpegurl".toMediaType()))
+                .build()
+            }
+            "/seg-sq0.ts" -> {
+              Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .header("Content-Type", "video/mp2t")
+                .body(ByteArray(188) { 0x47.toByte() }.toResponseBody("video/mp2t".toMediaType()))
+                .build()
+            }
+            "/seg-sq1.ts" -> {
+              Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(403)
+                .message("Forbidden")
+                .body(ByteArray(0).toResponseBody(null))
+                .build()
+            }
+            else -> {
+              Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(404)
+                .message("Not Found")
+                .body(ByteArray(0).toResponseBody(null))
+                .build()
+            }
+          }
+        }
+        .build()
+
+    assertFalse(
+      YouTubeStreamResolver.verifyStreamReachable(
+        url = "https://manifest.googlevideo.com/playlist.m3u8",
+        headers = emptyMap(),
+        isManifest = true,
+        client = fakeClient,
+      )
+    )
+  }
+
+  @Test
+  fun `AuraHeaderAwareHttpDataSourceFactory preserves headers across redirect and throws InvalidResponseCodeException on 403`() {
+    val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+    val port = server.localPort
+    val recordedTargetHeaders = mutableListOf<Map<String, String>>()
+    val acceptThread =
+      thread(start = true, isDaemon = true) {
+        while (!server.isClosed) {
+          val socket = runCatching { server.accept() }.getOrNull() ?: break
+          runCatching {
+            socket.use { s ->
+              val reader = BufferedReader(InputStreamReader(s.getInputStream()))
+              val requestLine = reader.readLine().orEmpty()
+              val headers = LinkedHashMap<String, String>()
+              while (true) {
+                val line = reader.readLine() ?: break
+                if (line.isEmpty()) break
+                val colon = line.indexOf(':')
+                if (colon > 0) {
+                  headers[line.substring(0, colon).trim().lowercase()] =
+                    line.substring(colon + 1).trim()
+                }
+              }
+              val path = requestLine.split(" ").getOrNull(1).orEmpty()
+              val out = s.getOutputStream()
+              when (path) {
+                "/redir" -> {
+                  out.write(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:$port/target.mp4\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                      .toByteArray()
+                  )
+                }
+                "/target.mp4" -> {
+                  synchronized(recordedTargetHeaders) {
+                    recordedTargetHeaders.add(headers)
+                  }
+                  val payload = "AURA_OK_STREAM".toByteArray(Charsets.US_ASCII)
+                  out.write(
+                    "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: ${payload.size}\r\nConnection: close\r\n\r\n"
+                      .toByteArray()
+                  )
+                  out.write(payload)
+                }
+                "/forbidden.mp4" -> {
+                  out.write(
+                    "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                      .toByteArray()
+                  )
+                }
+                else -> {
+                  out.write(
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                      .toByteArray()
+                  )
+                }
+              }
+              out.flush()
+            }
+          }
+        }
+      }
+
+    try {
+      val redirUrl = "http://127.0.0.1:$port/redir"
+      val targetUrl = "http://127.0.0.1:$port/target.mp4"
+      AuraStreamHeaderRegistry.registerStreamHeaders(
+        urls = listOf(redirUrl, targetUrl),
+        headers =
+          mapOf(
+            "User-Agent" to "AuraTestAgent/2.0",
+            "Referer" to "https://www.youtube.com/tv",
+            "Origin" to "https://www.youtube.com",
+          ),
+      )
+
+      val factory =
+        AuraHeaderAwareHttpDataSourceFactory(
+          defaultUserAgent = "DefaultFallback/1.0",
+          connectTimeoutMs = 5_000,
+          readTimeoutMs = 5_000,
+        )
+      val dataSource = factory.createDataSource()
+      try {
+        val length = dataSource.open(DataSpec(Uri.parse(redirUrl)))
+        assertEquals(14L, length)
+        val buffer = ByteArray(32)
+        val total = StringBuilder()
+        while (true) {
+          val read = dataSource.read(buffer, 0, buffer.size)
+          if (read == C.RESULT_END_OF_INPUT) break
+          total.append(String(buffer, 0, read, Charsets.US_ASCII))
+        }
+        assertEquals("AURA_OK_STREAM", total.toString())
+      } finally {
+        dataSource.close()
+      }
+
+      synchronized(recordedTargetHeaders) {
+        assertTrue(recordedTargetHeaders.isNotEmpty())
+        val h = recordedTargetHeaders.first()
+        assertEquals("AuraTestAgent/2.0", h["user-agent"])
+        assertEquals("https://www.youtube.com/tv", h["referer"])
+        assertEquals("https://www.youtube.com", h["origin"])
+      }
+
+      val deniedSource = factory.createDataSource()
+      var caught: HttpDataSource.InvalidResponseCodeException? = null
+      try {
+        deniedSource.open(DataSpec(Uri.parse("http://127.0.0.1:$port/forbidden.mp4")))
+      } catch (e: HttpDataSource.InvalidResponseCodeException) {
+        caught = e
+      } finally {
+        deniedSource.close()
+      }
+      assertNotNull(caught)
+      assertEquals(403, caught!!.responseCode)
+    } finally {
+      AuraStreamHeaderRegistry.clear()
+      server.close()
+      acceptThread.join(1_000L)
+    }
+  }
 
   private class FakeStreamSettingsRepository : SettingsRepository {
     private val flow = MutableStateFlow(PlaybackSettings())

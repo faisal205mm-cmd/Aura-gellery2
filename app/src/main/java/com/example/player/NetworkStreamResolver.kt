@@ -40,7 +40,8 @@ object NetworkStreamResolver {
   private const val MAX_BINARY_PEEK_BYTES = 4_096L
 
   private val probeClient: OkHttpClient by lazy {
-    OkHttpClient.Builder()
+    AuraHttpClientProvider.baseClient
+      .newBuilder()
       .connectTimeout(5_000L, TimeUnit.MILLISECONDS)
       .readTimeout(6_500L, TimeUnit.MILLISECONDS)
       .writeTimeout(5_000L, TimeUnit.MILLISECONDS)
