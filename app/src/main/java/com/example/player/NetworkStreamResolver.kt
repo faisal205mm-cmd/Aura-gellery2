@@ -24,6 +24,7 @@ data class ResolvedNetworkStream(
   val subtitleTracks: List<ExternalSubtitleAttachment> = emptyList(),
   val fallbackStreams: List<ResolvedNetworkStream> = emptyList(),
   val resolutionError: String? = null,
+  val sourceTag: String? = null,
 )
 
 /**
@@ -103,6 +104,7 @@ object NetworkStreamResolver {
     rawUrl: String,
     skipUrls: Set<String> = emptySet(),
     preferProxyFallback: Boolean = false,
+    skipSourceTags: Set<String> = emptySet(),
   ): ResolvedNetworkStream =
     withContext(Dispatchers.IO) {
       youtubeRetryResolverOverrideForTest?.let {
@@ -123,6 +125,7 @@ object NetworkStreamResolver {
           rawUrl = normalized,
           skipUrls = skipUrls,
           preferProxyFallback = preferProxyFallback,
+          skipSourceTags = skipSourceTags,
         )
       }
 

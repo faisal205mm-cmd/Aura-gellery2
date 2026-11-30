@@ -210,9 +210,10 @@ private class AuraHeaderAwareHttpDataSource(
       else -> reqBuilder.get()
     }
 
-    val response =
+    val initialRequest = reqBuilder.build()
+    var response =
       try {
-        client.newCall(reqBuilder.build()).execute()
+        client.newCall(initialRequest).execute()
       } catch (e: IOException) {
         throw HttpDataSource.HttpDataSourceException.createForIOException(
           e,
@@ -220,6 +221,29 @@ private class AuraHeaderAwareHttpDataSource(
           HttpDataSource.HttpDataSourceException.TYPE_OPEN,
         )
       }
+
+    // Some googlevideo CDN edges reject un-ranged full-file GETs with HTTP 403 while accepting Range: bytes=0-
+    if (
+      response.code == 403 &&
+        dataSpec.httpMethod == DataSpec.HTTP_METHOD_GET &&
+        dataSpec.position == 0L &&
+        dataSpec.length == C.LENGTH_UNSET.toLong() &&
+        uriString.contains("googlevideo.com", ignoreCase = true)
+    ) {
+      response.close()
+      val rangedRetryRequest = initialRequest.newBuilder().header("Range", "bytes=0-").build()
+      response =
+        try {
+          client.newCall(rangedRetryRequest).execute()
+        } catch (e: IOException) {
+          throw HttpDataSource.HttpDataSourceException.createForIOException(
+            e,
+            dataSpec,
+            HttpDataSource.HttpDataSourceException.TYPE_OPEN,
+          )
+        }
+    }
+
     activeResponse = response
     val responseCode = response.code
     val responseMessage = response.message

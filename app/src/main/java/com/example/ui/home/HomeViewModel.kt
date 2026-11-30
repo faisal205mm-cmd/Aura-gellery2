@@ -31,6 +31,10 @@ import com.example.domain.usecase.SavePlaybackProgressUseCase
 import com.example.domain.usecase.ToggleFavoriteUseCase
 import com.example.media.MediaLibrarySyncManager
 import com.example.media.MediaPermissionLevel
+import com.example.media.StreamDownloadResult
+import com.example.media.StreamDownloadState
+import com.example.media.StreamDownloadStatus
+import com.example.media.StreamGalleryDownloader
 import com.example.player.AuraPlayerManager
 import com.example.player.ExternalSubtitleDiscovery
 import com.example.player.NetworkStreamResolver
@@ -100,6 +104,7 @@ data class HomeUiState(
   val activeAiLabel: String = "Gemini (Built-in AI)",
   val configuredAiProviders: List<AiProvider> = listOf(AiProvider.GEMINI),
   val youTubePlayback: YouTubePlaybackState? = null,
+  val downloadState: StreamDownloadState = StreamDownloadState(),
 )
 
 @HiltViewModel
@@ -117,6 +122,7 @@ constructor(
   private val videoFrameSampler: VideoFrameSampler,
   private val videoAiAssistant: VideoAiAssistant,
   private val aiProviderConfigRepository: AiProviderConfigRepository,
+  private val streamGalleryDownloader: StreamGalleryDownloader,
 ) : ViewModel() {
 
   private val hasHomeSession = MutableStateFlow(false)
@@ -124,10 +130,12 @@ constructor(
   private val subtitleFeedbackMessage = MutableStateFlow<String?>(null)
   private val chatState = MutableStateFlow(HomeChatState())
   private val youTubePlayback = MutableStateFlow<YouTubePlaybackState?>(null)
+  private val downloadState = MutableStateFlow(StreamDownloadState())
 
   private var pollingJob: Job? = null
   private var loadJob: Job? = null
   private var geminiJob: Job? = null
+  private var downloadJob: Job? = null
   private var activeGeminiVideoId: String? = null
   private var lastHomeRequest: HomePlaybackRequest? = null
   private val autoRecoveryAttempts = mutableMapOf<String, Int>()
@@ -172,7 +180,7 @@ constructor(
     }
 
   val uiState: StateFlow<HomeUiState> =
-    combine(coreMediaFlow, auxFlow, youTubePlayback) { core, aux, yt ->
+    combine(coreMediaFlow, auxFlow, youTubePlayback, downloadState) { core, aux, yt, dl ->
       val currentPlaybackVideo = core.playback.currentVideo
       val resolvedActiveVideo =
         when {
@@ -182,6 +190,9 @@ constructor(
             core.allVideos.firstOrNull { it.id == currentPlaybackVideo.id } ?: currentPlaybackVideo
           else -> null
         }
+      val activeDownloadState =
+        if (resolvedActiveVideo != null && dl.videoId == resolvedActiveVideo.id) dl
+        else StreamDownloadState(videoId = resolvedActiveVideo?.id)
       HomeUiState(
         isSyncingMediaStore = core.isSyncing,
         permissionLevel = core.permissionLevel,
@@ -199,6 +210,7 @@ constructor(
         activeAiLabel = aux.aiConfig.activeModeBadge(),
         configuredAiProviders = aux.aiConfig.configuredProviders(),
         youTubePlayback = yt,
+        downloadState = activeDownloadState,
       )
     }
       .stateIn(
@@ -226,9 +238,14 @@ constructor(
           currentVideo.sourceType == VideoSourceType.NETWORK_STREAM &&
             youTubePlayback.value == null &&
             isAutoRecoverableStreamError(err.errorCode) &&
-            attemptsUsed < 2
+            attemptsUsed < 3
         ) {
           autoRecoveryAttempts[currentVideo.id] = attemptsUsed + 1
+          if (attemptsUsed == 2) {
+            // Final auto-recovery round clears stale URLs/tags for a completely fresh session
+            // (handles mid-playback stream link expiry where every previously seen endpoint aged out).
+            playerManager.clearFailedStreamUrls(currentVideo.id)
+          }
           val req =
             lastHomeRequest?.takeIf { it.videoId == currentVideo.id }
               ?: HomePlaybackRequest(videoId = currentVideo.id)
@@ -236,6 +253,7 @@ constructor(
             request = req,
             forceReResolve = true,
             preferProxyFallback = isYouTubeStream && attemptsUsed == 0,
+            resumePositionMsOverride = playbackState.currentPositionMs.takeIf { it > 1_500L },
           )
         }
       }
@@ -266,7 +284,12 @@ constructor(
       playerManager.setUiActive(true)
       hasHomeSession.value = true
       startPolling()
-    } else if (hasHomeSession.value && playerManager.state.value.currentVideo == null) {
+    } else if (
+      hasHomeSession.value &&
+        !isLoadingSource.value &&
+        loadJob?.isActive != true &&
+        playerManager.state.value.currentVideo == null
+    ) {
       hasHomeSession.value = false
     }
   }
@@ -280,6 +303,7 @@ constructor(
     request: HomePlaybackRequest,
     forceReResolve: Boolean = false,
     preferProxyFallback: Boolean = false,
+    resumePositionMsOverride: Long? = null,
   ) {
     lastHomeRequest = request
     val activeVideoChanged = activeGeminiVideoId != null && activeGeminiVideoId != request.videoId
@@ -363,11 +387,14 @@ constructor(
 
           val failedUrls =
             if (forceReResolve) playerManager.getFailedStreamUrls(startVideo.id) else emptySet()
+          val failedSourceTags =
+            if (forceReResolve) playerManager.getFailedSourceTags(startVideo.id) else emptySet()
           val resolvedStream =
             if (startVideo.sourceType == VideoSourceType.NETWORK_STREAM) {
               NetworkStreamResolver.resolve(
                 rawUrl = startVideo.uri,
                 skipUrls = failedUrls,
+                skipSourceTags = failedSourceTags,
                 preferProxyFallback = preferProxyFallback,
               )
             } else {
@@ -381,6 +408,8 @@ constructor(
           }
 
           val urlStartMs = (parsedYouTube?.startSeconds ?: 0L).coerceAtLeast(0L) * 1_000L
+          val preservedResumeMs =
+            if (forceReResolve) (resumePositionMsOverride ?: 0L).coerceAtLeast(0L) else 0L
           val effectiveStartVideo =
             startVideo.copy(
               title = renameTarget ?: startVideo.title,
@@ -393,7 +422,11 @@ constructor(
               durationMs =
                 resolvedStream?.resolvedDurationMs?.takeIf { it > 0L } ?: startVideo.durationMs,
               lastPlayedPositionMs =
-                if (urlStartMs > 0L) urlStartMs else startVideo.lastPlayedPositionMs,
+                when {
+                  preservedResumeMs > 1_500L -> preservedResumeMs
+                  urlStartMs > 0L -> urlStartMs
+                  else -> startVideo.lastPlayedPositionMs
+                },
             )
 
           val effectiveQueue =
@@ -475,7 +508,8 @@ constructor(
             playerManager.playQueue(
               videos = effectiveQueue,
               startIndex = startIndex,
-              resumeSavedPosition = currentSettings.resumePlayback || urlStartMs > 0L,
+              resumeSavedPosition =
+                currentSettings.resumePlayback || urlStartMs > 0L || preservedResumeMs > 1_500L,
               initialSpeed = currentSettings.defaultPlaybackSpeed,
               aspectMode = currentSettings.defaultAspectMode,
               subtitlesEnabled = currentSettings.subtitlesEnabled,
@@ -511,6 +545,7 @@ constructor(
 
   fun closeActiveVideo() {
     loadJob?.cancel()
+    downloadJob?.cancel()
     isLoadingSource.value = false
     pollingJob?.cancel()
     geminiJob?.cancel()
@@ -520,8 +555,85 @@ constructor(
     hasHomeSession.value = false
     youTubePlayback.value = null
     chatState.value = HomeChatState()
+    downloadState.value = StreamDownloadState()
     playerManager.setUiActive(false)
     playerManager.releasePlayer()
+  }
+
+  fun downloadActiveStreamToGallery() {
+    val activeVideo = uiState.value.activeVideo ?: playerManager.state.value.currentVideo ?: return
+    if (activeVideo.sourceType != VideoSourceType.NETWORK_STREAM) return
+    val currentDl = downloadState.value
+    if (currentDl.status == StreamDownloadStatus.DOWNLOADING && currentDl.videoId == activeVideo.id) {
+      return
+    }
+    downloadJob?.cancel()
+    val activeStream = playerManager.activeDownloadCandidateStream(activeVideo.id)
+    downloadState.value =
+      StreamDownloadState(
+        videoId = activeVideo.id,
+        status = StreamDownloadStatus.DOWNLOADING,
+        progressPercent = 0,
+        statusMessage = "Preparing download...",
+      )
+    downloadJob =
+      viewModelScope.launch {
+        try {
+          when (
+            val result =
+              streamGalleryDownloader.downloadToGallery(
+                video = activeVideo,
+                activeStream = activeStream,
+                onProgress = { pct, msg ->
+                  downloadState.update { curr ->
+                    if (curr.videoId == activeVideo.id && curr.status == StreamDownloadStatus.DOWNLOADING) {
+                      curr.copy(progressPercent = pct, statusMessage = msg)
+                    } else {
+                      curr
+                    }
+                  }
+                },
+              )
+          ) {
+            is StreamDownloadResult.Success -> {
+              downloadState.value =
+                StreamDownloadState(
+                  videoId = activeVideo.id,
+                  status = StreamDownloadStatus.COMPLETED,
+                  progressPercent = 100,
+                  statusMessage = "Saved \"${result.displayName}\" to Gallery (Movies/Aura Gallery).",
+                  savedUri = result.savedUri.toString(),
+                )
+            }
+            is StreamDownloadResult.Failure -> {
+              downloadState.value =
+                StreamDownloadState(
+                  videoId = activeVideo.id,
+                  status = StreamDownloadStatus.FAILED,
+                  progressPercent = null,
+                  statusMessage = result.message,
+                )
+            }
+          }
+        } catch (ce: CancellationException) {
+          throw ce
+        } catch (e: Exception) {
+          downloadState.value =
+            StreamDownloadState(
+              videoId = activeVideo.id,
+              status = StreamDownloadStatus.FAILED,
+              progressPercent = null,
+              statusMessage = e.localizedMessage ?: "Failed to download video to Gallery.",
+            )
+        }
+      }
+  }
+
+  fun dismissDownloadFeedback() {
+    downloadState.update { curr ->
+      if (curr.status == StreamDownloadStatus.DOWNLOADING) curr
+      else curr.copy(statusMessage = null)
+    }
   }
 
   fun toggleGeminiBar() {
@@ -834,10 +946,13 @@ constructor(
           (err != null && (isYouTubeStream || isAutoRecoverableStreamError(err.errorCode))))
     val req = lastHomeRequest
     if (needsReResolution && req != null) {
+      autoRecoveryAttempts.remove(activeVideo.id)
+      playerManager.clearFailedStreamUrls(activeVideo.id)
       loadVideoForHome(
         request = req,
         forceReResolve = true,
-        preferProxyFallback = isYouTubeStream,
+        preferProxyFallback = false,
+        resumePositionMsOverride = playerManager.state.value.currentPositionMs.takeIf { it > 1_500L },
       )
     } else {
       playerManager.retry()
@@ -1137,6 +1252,7 @@ constructor(
 
   override fun onCleared() {
     loadJob?.cancel()
+    downloadJob?.cancel()
     pollingJob?.cancel()
     geminiJob?.cancel()
     super.onCleared()

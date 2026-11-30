@@ -2216,6 +2216,258 @@ class NetworkStreamingEngineTest {
     )
   }
 
+  @Test
+  fun `AuraHeaderAwareHttpDataSource retries un-ranged googlevideo initial open HTTP 403 once with Range bytes 0-`() {
+    val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+    val port = server.localPort
+    val observedRanges = mutableListOf<String?>()
+    val acceptThread =
+      thread(start = true, isDaemon = true) {
+        while (!server.isClosed) {
+          val socket = runCatching { server.accept() }.getOrNull() ?: break
+          runCatching {
+            socket.use { s ->
+              val reader = BufferedReader(InputStreamReader(s.getInputStream()))
+              val headers = mutableMapOf<String, String>()
+              reader.readLine()
+              while (true) {
+                val line = reader.readLine() ?: break
+                if (line.isEmpty()) break
+                val idx = line.indexOf(':')
+                if (idx > 0) {
+                  headers[line.substring(0, idx).trim().lowercase()] =
+                    line.substring(idx + 1).trim()
+                }
+              }
+              val rangeHeader = headers["range"]
+              synchronized(observedRanges) { observedRanges.add(rangeHeader) }
+              val out = s.getOutputStream()
+              if (rangeHeader == null) {
+                out.write("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+              } else {
+                val payload = "AURA_RANGED_OK".toByteArray()
+                out.write(
+                  "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-${payload.size - 1}/${payload.size}\r\nContent-Length: ${payload.size}\r\nConnection: close\r\n\r\n"
+                    .toByteArray()
+                )
+                out.write(payload)
+              }
+              out.flush()
+            }
+          }
+        }
+      }
+
+    try {
+      val factory =
+        AuraHeaderAwareHttpDataSourceFactory(
+          defaultUserAgent = "AuraTest/1.0",
+          connectTimeoutMs = 5_000,
+          readTimeoutMs = 5_000,
+        )
+      val dataSource = factory.createDataSource()
+      try {
+        val url = "http://127.0.0.1:$port/videoplayback?source=googlevideo.com"
+        val length = dataSource.open(DataSpec(Uri.parse(url)))
+        assertEquals(14L, length)
+        val buffer = ByteArray(32)
+        val total = StringBuilder()
+        while (true) {
+          val read = dataSource.read(buffer, 0, buffer.size)
+          if (read == C.RESULT_END_OF_INPUT) break
+          total.append(String(buffer, 0, read, Charsets.US_ASCII))
+        }
+        assertEquals("AURA_RANGED_OK", total.toString())
+        synchronized(observedRanges) {
+          assertEquals(listOf(null, "bytes=0-"), observedRanges)
+        }
+      } finally {
+        dataSource.close()
+      }
+    } finally {
+      server.close()
+      acceptThread.join(1_000L)
+    }
+  }
+
+  @Test
+  fun `YouTubeStreamResolver verifyStreamReachable rejects googlevideo stream returning 403 at 1MB offset`() {
+    val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+    val port = server.localPort
+    val requestedRanges = mutableListOf<String?>()
+    val acceptThread =
+      thread(start = true, isDaemon = true) {
+        while (!server.isClosed) {
+          val socket = runCatching { server.accept() }.getOrNull() ?: break
+          runCatching {
+            socket.use { s ->
+              val reader = BufferedReader(InputStreamReader(s.getInputStream()))
+              val headers = mutableMapOf<String, String>()
+              reader.readLine()
+              while (true) {
+                val line = reader.readLine() ?: break
+                if (line.isEmpty()) break
+                val idx = line.indexOf(':')
+                if (idx > 0) {
+                  headers[line.substring(0, idx).trim().lowercase()] =
+                    line.substring(idx + 1).trim()
+                }
+              }
+              val range = headers["range"]
+              synchronized(requestedRanges) { requestedRanges.add(range) }
+              val out = s.getOutputStream()
+              if (range?.startsWith("bytes=1048576-") == true) {
+                out.write("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+              } else {
+                val chunk = ByteArray(256) { 0x41 }
+                out.write(
+                  "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-255/2500000\r\nContent-Length: ${chunk.size}\r\nConnection: close\r\n\r\n"
+                    .toByteArray()
+                )
+                out.write(chunk)
+              }
+              out.flush()
+            }
+          }
+        }
+      }
+
+    try {
+      val ok =
+        YouTubeStreamResolver.verifyStreamReachable(
+          url = "http://127.0.0.1:$port/videoplayback?source=googlevideo.com",
+          headers = emptyMap(),
+          isManifest = false,
+        )
+      assertFalse(ok)
+      synchronized(requestedRanges) {
+        assertTrue(requestedRanges.any { it == "bytes=0-2047" })
+        assertTrue(requestedRanges.any { it == "bytes=131072-133119" })
+        assertTrue(requestedRanges.any { it == "bytes=1048576-1050623" })
+      }
+    } finally {
+      server.close()
+      acceptThread.join(1_000L)
+    }
+  }
+
+  @Test
+  fun `AuraPlayerManager tracks failed sourceTag on 403 and PlayerViewModel retry clears failed state for fresh resolve`(): Unit =
+    runBlocking {
+      try {
+        val youtubeVideo =
+          VideoItem(
+            id = "yt_sourcetag_retry",
+            uri = "https://www.youtube.com/watch?v=abcdefghijk",
+            title = "YouTube Test",
+            folderName = "YouTube",
+            durationMs = 120_000L,
+            width = 1280,
+            height = 720,
+            sizeBytes = 0L,
+            mimeType = "video/youtube",
+            sourceType = VideoSourceType.NETWORK_STREAM,
+            dateAddedMs = 1100L,
+          )
+        database.videoDao().upsertVideo(
+          com.example.database.entity.VideoEntity(
+            id = youtubeVideo.id,
+            uri = youtubeVideo.uri,
+            title = youtubeVideo.title,
+            folderName = youtubeVideo.folderName,
+            durationMs = youtubeVideo.durationMs,
+            width = youtubeVideo.width,
+            height = youtubeVideo.height,
+            sizeBytes = youtubeVideo.sizeBytes,
+            mimeType = youtubeVideo.mimeType,
+            sourceType = youtubeVideo.sourceType.name,
+            dateAddedMs = youtubeVideo.dateAddedMs,
+          )
+        )
+
+        var resolveCount = 0
+        var lastPreferProxy = true
+        NetworkStreamResolver.youtubeRetryResolverOverrideForTest = { originalUrl, _, preferProxy ->
+          resolveCount += 1
+          lastPreferProxy = preferProxy
+          ResolvedNetworkStream(
+            originalUrl = originalUrl,
+            resolvedUrl = "https://rr$resolveCount.googlevideo.com/stream.mp4",
+            media3MimeType = null,
+            containerMimeType = "video/mp4",
+            resolvedTitle = "Fresh Stream",
+            sourceTag = "ANDROID_VR:1.71.26",
+          )
+        }
+
+        val playlistRepo =
+          PlaylistRepositoryImpl(
+            playlistDao = database.playlistDao(),
+            errorHandler = ErrorHandler(),
+            ioDispatcher = Dispatchers.Unconfined,
+          )
+        val vm =
+          PlayerViewModel(
+            playerManager = playerManager,
+            videoRepository = repository,
+            playlistRepository = playlistRepo,
+            settingsRepository = FakeStreamSettingsRepository(),
+            externalSubtitleDiscovery =
+              ExternalSubtitleDiscovery(context, database.externalSubtitleDao()),
+            savePlaybackProgressUseCase = SavePlaybackProgressUseCase(repository),
+            toggleFavoriteUseCase = ToggleFavoriteUseCase(repository),
+          )
+
+        vm.loadAndPlay(youtubeVideo.id, playlistId = null, forceSoftwareDecoder = true)
+        awaitPlayerUiState(vm) { state ->
+          !state.isLoadingSource && state.playback.currentVideo?.id == youtubeVideo.id
+        }
+
+        val dataSpec = DataSpec.Builder().setUri(Uri.parse("https://rr1.googlevideo.com/stream.mp4")).build()
+        val err403 =
+          PlaybackException(
+            "403",
+            HttpDataSource.InvalidResponseCodeException(403, "Forbidden", null, emptyMap(), dataSpec, ByteArray(0)),
+            PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
+          )
+
+        // Round 0 auto-recovery (records failed sourceTag and uses proxy fallback)
+        playerManager.dispatchPlayerErrorForTest(err403)
+        assertTrue("ANDROID_VR:1.71.26" in playerManager.getFailedSourceTags(youtubeVideo.id))
+        awaitPlayerUiState(vm) { state -> !state.isLoadingSource && resolveCount >= 2 }
+        assertTrue(lastPreferProxy)
+
+        // Round 1 auto-recovery (uses alternate clients with preferProxy = false)
+        playerManager.dispatchPlayerErrorForTest(err403)
+        awaitPlayerUiState(vm) { state -> !state.isLoadingSource && resolveCount >= 3 }
+        assertFalse(lastPreferProxy)
+
+        // Round 2 auto-recovery (clears failed tags/URLs for clean fresh session)
+        playerManager.dispatchPlayerErrorForTest(err403)
+        awaitPlayerUiState(vm) { state -> !state.isLoadingSource && resolveCount >= 4 }
+
+        // 4th 403 leaves playerError surfaced for manual Retry Playback
+        playerManager.dispatchPlayerErrorForTest(err403)
+        val erroredState =
+          awaitPlayerUiState(vm) { state -> !state.isLoadingSource && state.playback.playerError != null }
+        assertNotNull(erroredState.playback.playerError)
+        assertTrue("ANDROID_VR:1.71.26" in playerManager.getFailedSourceTags(youtubeVideo.id))
+
+        val countBeforeManualRetry = resolveCount
+        vm.retry()
+        val recoveredAfterManualRetry =
+          awaitPlayerUiState(vm) { state ->
+            !state.isLoadingSource && resolveCount > countBeforeManualRetry && state.playback.playerError == null
+          }
+        assertFalse(lastPreferProxy)
+        assertNull(recoveredAfterManualRetry.playback.playerError)
+        assertTrue(playerManager.getFailedSourceTags(youtubeVideo.id).isEmpty())
+      } finally {
+        NetworkStreamResolver.youtubeRetryResolverOverrideForTest = null
+      }
+      Unit
+    }
+
   private class FakeStreamSettingsRepository : SettingsRepository {
     private val flow = MutableStateFlow(PlaybackSettings())
     override val settings: Flow<PlaybackSettings> = flow

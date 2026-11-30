@@ -204,17 +204,52 @@ constructor(
   private val streamAudioUriOverrides = mutableMapOf<String, String>()
   private val streamAudioMimeOverrides = mutableMapOf<String, String>()
   private val streamFallbackQueues = mutableMapOf<String, ArrayDeque<ResolvedNetworkStream>>()
+  private val activeResolvedStreams = mutableMapOf<String, ResolvedNetworkStream>()
   private val failedStreamUrlsByVideo = mutableMapOf<String, MutableSet<String>>()
+  private val failedSourceTagsByVideo = mutableMapOf<String, MutableSet<String>>()
   private val attemptedStreamMimeFallbacks = mutableMapOf<String, MutableSet<String>>()
   private val parsedCuesBySubtitleUri = LinkedHashMap<String, List<TimedTextCue>>(8, 0.75f, true)
   private val delayedCueQueue = DelayedCueQueue()
   private var pendingSelectExternalSubtitleUri: String? = null
 
+  fun activeDownloadCandidateStream(videoId: String): ResolvedNetworkStream? {
+    val active = activeResolvedStreams[videoId]
+    val activeUrl = streamUriOverrides[videoId] ?: active?.resolvedUrl ?: return null
+    val activeHeaders =
+      AuraStreamHeaderRegistry.headersForUri(activeUrl).ifEmpty {
+        active?.requestHeaders.orEmpty()
+      }
+    val remainingFallbacks =
+      streamFallbackQueues[videoId]?.toList().orEmpty().ifEmpty {
+        active?.fallbackStreams.orEmpty().filter { it.resolvedUrl != activeUrl }
+      }
+    return ResolvedNetworkStream(
+      originalUrl = active?.originalUrl ?: activeUrl,
+      resolvedUrl = activeUrl,
+      media3MimeType = streamMimeOverrides[videoId] ?: active?.media3MimeType,
+      containerMimeType = _state.value.containerMimeType ?: active?.containerMimeType,
+      companionAudioUrl = streamAudioUriOverrides[videoId] ?: active?.companionAudioUrl,
+      companionAudioMimeType = streamAudioMimeOverrides[videoId] ?: active?.companionAudioMimeType,
+      requestHeaders = activeHeaders,
+      resolvedTitle = _state.value.currentVideo?.title ?: active?.resolvedTitle,
+      resolvedAuthor = active?.resolvedAuthor,
+      resolvedDurationMs = _state.value.durationMs.takeIf { it > 0L } ?: (active?.resolvedDurationMs ?: 0L),
+      isLive = _state.value.isCurrentItemLive || (active?.isLive == true),
+      subtitleTracks = active?.subtitleTracks.orEmpty(),
+      fallbackStreams = remainingFallbacks,
+      sourceTag = active?.sourceTag,
+    )
+  }
+
   fun getFailedStreamUrls(videoId: String): Set<String> =
     failedStreamUrlsByVideo[videoId]?.toSet().orEmpty()
 
+  fun getFailedSourceTags(videoId: String): Set<String> =
+    failedSourceTagsByVideo[videoId]?.toSet().orEmpty()
+
   fun clearFailedStreamUrls(videoId: String) {
     failedStreamUrlsByVideo.remove(videoId)
+    failedSourceTagsByVideo.remove(videoId)
   }
 
   internal fun dispatchPlayerErrorForTest(error: PlaybackException) {
@@ -523,6 +558,12 @@ constructor(
           val failedSet = failedStreamUrlsByVideo.getOrPut(currentId) { mutableSetOf() }
           streamUriOverrides[currentId]?.takeIf { it.isNotBlank() }?.let { failedSet.add(it) }
           streamAudioUriOverrides[currentId]?.takeIf { it.isNotBlank() }?.let { failedSet.add(it) }
+          activeResolvedStreams[currentId]
+            ?.sourceTag
+            ?.takeIf { it.isNotBlank() }
+            ?.let { tag ->
+              failedSourceTagsByVideo.getOrPut(currentId) { mutableSetOf() }.add(tag)
+            }
 
           val fallbackQueue = streamFallbackQueues[currentId]
           val nextStream = if (!fallbackQueue.isNullOrEmpty()) fallbackQueue.removeFirst() else null
@@ -899,6 +940,7 @@ constructor(
     streamAudioUriOverrides.clear()
     streamAudioMimeOverrides.clear()
     streamFallbackQueues.clear()
+    activeResolvedStreams.clear()
     attemptedStreamMimeFallbacks.clear()
     AuraStreamHeaderRegistry.clear()
     streamOverrides.forEach { (id, resolved) ->
@@ -1663,7 +1705,9 @@ constructor(
       streamAudioUriOverrides.clear()
       streamAudioMimeOverrides.clear()
       streamFallbackQueues.clear()
+      activeResolvedStreams.clear()
       failedStreamUrlsByVideo.clear()
+      failedSourceTagsByVideo.clear()
       attemptedStreamMimeFallbacks.clear()
       AuraStreamHeaderRegistry.clear()
     }
@@ -1752,6 +1796,7 @@ constructor(
   }
 
   private fun applyResolvedStreamOverride(id: String, resolved: ResolvedNetworkStream) {
+    activeResolvedStreams[id] = resolved
     if (resolved.resolvedUrl.isNotBlank()) {
       streamUriOverrides[id] = resolved.resolvedUrl
     } else {

@@ -11,6 +11,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.room.Room
@@ -44,15 +45,27 @@ import com.example.domain.usecase.SavePlaybackProgressUseCase
 import com.example.domain.usecase.ToggleFavoriteUseCase
 import com.example.media.MediaLibrarySyncManager
 import com.example.media.MediaStoreVideoDataSource
+import com.example.media.StreamDownloadResult
+import com.example.media.StreamDownloadStatus
+import com.example.media.StreamGalleryDownloader
 import com.example.player.AuraMediaCodecSelector
 import com.example.player.AuraPlayerManager
 import com.example.player.ExternalSubtitleDiscovery
 import com.example.player.PlayerModule
+import com.example.player.ResolvedNetworkStream
 import com.example.ui.HomePlaybackRequest
 import com.example.ui.MainViewModel
+import com.example.ui.home.HomeScreen
 import com.example.ui.home.HomeViewModel
 import com.example.utils.AppResult
 import com.example.utils.ErrorHandler
+import java.io.File
+import java.net.ServerSocket
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -164,6 +177,7 @@ class HomeGeminiAndPermissionTest {
         videoFrameSampler = VideoFrameSampler(context),
         videoAiAssistant = fakeAiAssistant,
         aiProviderConfigRepository = FakeAiProviderConfigRepository(),
+        streamGalleryDownloader = StreamGalleryDownloader(context, videoRepository),
       )
   }
 
@@ -357,6 +371,380 @@ class HomeGeminiAndPermissionTest {
       .onNodeWithText("This clip introduces Money Plant care with Ai Health Boss.")
       .assertIsDisplayed()
   }
+
+  @Test
+  fun `HomeScreen shows Download button directly right of Ask Gemini for playing URL video`() {
+    val streamUrl = "https://cdn.example.com/demo/clip.mp4"
+    com.example.player.NetworkStreamResolver.resolverOverrideForTest = { url ->
+      ResolvedNetworkStream(
+        originalUrl = url,
+        resolvedUrl = url,
+        media3MimeType = "video/mp4",
+        containerMimeType = "video/mp4",
+        resolvedTitle = "Demo Stream Clip",
+      )
+    }
+    try {
+      val streamVideo =
+        VideoItem(
+          id = "stream_1",
+          uri = streamUrl,
+          title = "Demo Stream Clip",
+          folderName = "URL Stream",
+          durationMs = 45_000L,
+          width = 1280,
+          height = 720,
+          sizeBytes = 0L,
+          mimeType = "video/mp4",
+          sourceType = VideoSourceType.NETWORK_STREAM,
+          dateAddedMs = 1_700_000_300_000L,
+        )
+      val streamRepo = FakeVideoRepository(sampleVideos + streamVideo)
+      val customHomeVm =
+        HomeViewModel(
+          playerManager = playerManager,
+          videoRepository = streamRepo,
+          playlistRepository = playlistRepository,
+          settingsRepository = settingsRepository,
+          mediaLibrarySyncManager = syncManager,
+          externalSubtitleDiscovery =
+            ExternalSubtitleDiscovery(context, database.externalSubtitleDao()),
+          savePlaybackProgressUseCase = SavePlaybackProgressUseCase(streamRepo),
+          toggleFavoriteUseCase = ToggleFavoriteUseCase(streamRepo),
+          videoFrameSampler = VideoFrameSampler(context),
+          videoAiAssistant = fakeAiAssistant,
+          aiProviderConfigRepository = FakeAiProviderConfigRepository(),
+          streamGalleryDownloader = StreamGalleryDownloader(context, streamRepo),
+        )
+
+      composeTestRule.setContent {
+        MaterialTheme {
+          HomeScreen(
+            playbackRequest = HomePlaybackRequest(videoId = "stream_1"),
+            playerManager = playerManager,
+            onClearPlaybackRequest = {},
+            onOpenFolders = {},
+            onOpenFullscreen = { _, _ -> },
+            onMediaPermissionGranted = {},
+            viewModel = customHomeVm,
+          )
+        }
+      }
+
+      composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+        shadowOf(Looper.getMainLooper()).idle()
+        composeTestRule.onAllNodesWithTag("home_gemini_button").fetchSemanticsNodes().isNotEmpty()
+      }
+      composeTestRule.waitForIdle()
+
+      composeTestRule.onNodeWithTag("home_player_actions_row").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("home_gemini_button").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("home_download_button").assertIsDisplayed()
+
+      val geminiBounds =
+        composeTestRule.onNodeWithTag("home_gemini_button").fetchSemanticsNode().boundsInRoot
+      val downloadBounds =
+        composeTestRule.onNodeWithTag("home_download_button").fetchSemanticsNode().boundsInRoot
+      assertTrue(
+        "Download button (${downloadBounds.left}) must appear to the right of Ask Gemini (${geminiBounds.right})",
+        downloadBounds.left >= geminiBounds.right,
+      )
+    } finally {
+      com.example.player.NetworkStreamResolver.resolverOverrideForTest = null
+    }
+  }
+
+  @Test
+  fun `HomeScreen hides Download button when playing local MediaStore video`() {
+    composeTestRule.setContent {
+      MaterialTheme {
+        HomeScreen(
+          playbackRequest = HomePlaybackRequest(videoId = "vid_1", folderName = "Downloads"),
+          playerManager = playerManager,
+          onClearPlaybackRequest = {},
+          onOpenFolders = {},
+          onOpenFullscreen = { _, _ -> },
+          onMediaPermissionGranted = {},
+          viewModel = homeViewModel,
+        )
+      }
+    }
+
+    composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+      shadowOf(Looper.getMainLooper()).idle()
+      composeTestRule.onAllNodesWithTag("home_gemini_button").fetchSemanticsNodes().isNotEmpty()
+    }
+    composeTestRule.waitForIdle()
+
+    composeTestRule.onNodeWithTag("home_gemini_button").assertIsDisplayed()
+    composeTestRule.onNodeWithTag("home_download_button").assertDoesNotExist()
+  }
+
+  @Test
+  fun `StreamGalleryDownloader saves progressive MP4 with headers and imports into VideoRepository`() =
+    runBlocking {
+      val mp4Bytes =
+        byteArrayOf(
+          0x00, 0x00, 0x00, 0x18,
+          'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte(),
+          'm'.code.toByte(), 'p'.code.toByte(), '4'.code.toByte(), '2'.code.toByte(),
+          0x00, 0x00, 0x00, 0x00,
+          'm'.code.toByte(), 'p'.code.toByte(), '4'.code.toByte(), '2'.code.toByte(),
+          'i'.code.toByte(), 's'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte(),
+        )
+      var capturedReferer: String? = null
+      val mockClient =
+        OkHttpClient.Builder()
+          .addInterceptor { chain ->
+            val req = chain.request()
+            capturedReferer = req.header("Referer")
+            Response.Builder()
+              .request(req)
+              .protocol(Protocol.HTTP_1_1)
+              .code(200)
+              .message("OK")
+              .header("Content-Type", "video/mp4")
+              .body(mp4Bytes.toResponseBody("video/mp4".toMediaType()))
+              .build()
+          }
+          .build()
+
+      var savedFileSize = 0L
+      var savedName: String? = null
+      var savedMime: String? = null
+      val fakeGalleryFile = File(context.cacheDir, "saved_gallery_test.mp4")
+      val downloader =
+        StreamGalleryDownloader(
+          context = context,
+          videoRepository = videoRepository,
+          httpClient = mockClient,
+          customSaver = { tempFile, _, fileName, mime ->
+            savedFileSize = tempFile.length()
+            savedName = fileName
+            savedMime = mime
+            tempFile.copyTo(fakeGalleryFile, overwrite = true)
+            Uri.fromFile(fakeGalleryFile)
+          },
+        )
+
+      val video =
+        VideoItem(
+          id = "yt_dl_1",
+          uri = "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+          title = "YouTube (dQw4w9WgXcQ)",
+          folderName = "URL Stream",
+          durationMs = 0L,
+          width = 1280,
+          height = 720,
+          sizeBytes = 0L,
+          mimeType = "video/mp4",
+          sourceType = VideoSourceType.NETWORK_STREAM,
+          dateAddedMs = 1_700_000_300_000L,
+        )
+      val activeStream =
+        ResolvedNetworkStream(
+          originalUrl = video.uri,
+          resolvedUrl = "https://cdn.example.com/videoplayback?itag=18",
+          media3MimeType = "video/mp4",
+          containerMimeType = "video/mp4",
+          resolvedTitle = "Sample Sunset: Clip",
+          requestHeaders = mapOf("Referer" to "https://www.youtube.com/"),
+        )
+
+      val result = downloader.downloadToGallery(video, activeStream)
+      assertTrue(result is StreamDownloadResult.Success)
+      val success = result as StreamDownloadResult.Success
+      assertEquals("https://www.youtube.com/", capturedReferer)
+      assertEquals("Sample Sunset Clip.mp4", savedName)
+      assertEquals("video/mp4", savedMime)
+      assertEquals(mp4Bytes.size.toLong(), savedFileSize)
+      assertEquals(Uri.fromFile(fakeGalleryFile), success.savedUri)
+      assertTrue(videoRepository.importedUris.contains(success.savedUri))
+      fakeGalleryFile.delete()
+      Unit
+    }
+
+  @Test
+  fun `StreamGalleryDownloader rejects HTTP 403 and HTML payloads and falls back cleanly`() =
+    runBlocking {
+      val htmlBytes = "<!DOCTYPE html><html><body>Sign in</body></html>".toByteArray()
+      val mockClient =
+        OkHttpClient.Builder()
+          .addInterceptor { chain ->
+            val req = chain.request()
+            val url = req.url.toString()
+            if (url.contains("expired")) {
+              Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(403)
+                .message("Forbidden")
+                .body(ByteArray(0).toResponseBody("text/plain".toMediaType()))
+                .build()
+            } else {
+              Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .header("Content-Type", "text/html")
+                .body(htmlBytes.toResponseBody("text/html".toMediaType()))
+                .build()
+            }
+          }
+          .build()
+
+      val downloader =
+        StreamGalleryDownloader(
+          context = context,
+          videoRepository = videoRepository,
+          httpClient = mockClient,
+          customSaver = { _, _, _, _ -> Uri.parse("content://media/external/video/media/999") },
+        )
+
+      val video =
+        VideoItem(
+          id = "stream_fail",
+          uri = "https://example.com/watch",
+          title = "Blocked Stream",
+          folderName = "URL Stream",
+          durationMs = 0L,
+          width = 0,
+          height = 0,
+          sizeBytes = 0L,
+          mimeType = "video/mp4",
+          sourceType = VideoSourceType.NETWORK_STREAM,
+          dateAddedMs = 1_700_000_300_000L,
+        )
+      val activeStream =
+        ResolvedNetworkStream(
+          originalUrl = video.uri,
+          resolvedUrl = "https://cdn.example.com/expired.mp4",
+          media3MimeType = "video/mp4",
+          containerMimeType = "video/mp4",
+          fallbackStreams =
+            listOf(
+              ResolvedNetworkStream(
+                originalUrl = video.uri,
+                resolvedUrl = "https://cdn.example.com/login_page.mp4",
+                media3MimeType = "video/mp4",
+                containerMimeType = "video/mp4",
+              )
+            ),
+        )
+
+      val result = downloader.downloadToGallery(video, activeStream)
+      assertTrue(result is StreamDownloadResult.Failure)
+      assertTrue(videoRepository.importedUris.isEmpty())
+    }
+
+  @Test
+  fun `HomeViewModel downloadActiveStreamToGallery updates state to COMPLETED for local HTTP stream`() =
+    runBlocking {
+      val mp4Payload =
+        byteArrayOf(
+          0x00, 0x00, 0x00, 0x18,
+          'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte(),
+          'm'.code.toByte(), 'p'.code.toByte(), '4'.code.toByte(), '2'.code.toByte(),
+          0x00, 0x00, 0x00, 0x00,
+          'm'.code.toByte(), 'p'.code.toByte(), '4'.code.toByte(), '2'.code.toByte(),
+          'i'.code.toByte(), 's'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte(),
+        )
+      val server = ServerSocket(0)
+      val port = server.localPort
+      val serverThread =
+        Thread {
+          repeat(3) {
+            runCatching {
+              server.accept().use { socket ->
+                val reader = socket.getInputStream().bufferedReader()
+                while (true) {
+                  val line = reader.readLine() ?: break
+                  if (line.isEmpty()) break
+                }
+                val out = socket.getOutputStream()
+                val header =
+                  "HTTP/1.1 200 OK\r\n" +
+                    "Content-Type: video/mp4\r\n" +
+                    "Content-Length: ${mp4Payload.size}\r\n" +
+                    "Connection: close\r\n\r\n"
+                out.write(header.toByteArray(Charsets.US_ASCII))
+                out.write(mp4Payload)
+                out.flush()
+              }
+            }
+          }
+        }.apply {
+          isDaemon = true
+          start()
+        }
+
+      try {
+        val localUrl = "http://127.0.0.1:$port/local_clip.mp4"
+        val streamVideo =
+          VideoItem(
+            id = "local_http_1",
+            uri = localUrl,
+            title = "Local Test Clip",
+            folderName = "URL Stream",
+            durationMs = 0L,
+            width = 1280,
+            height = 720,
+            sizeBytes = 0L,
+            mimeType = "video/mp4",
+            sourceType = VideoSourceType.NETWORK_STREAM,
+            dateAddedMs = 1_700_000_300_000L,
+          )
+        val repo = FakeVideoRepository(sampleVideos + streamVideo)
+        val fakeSavedFile = File(context.cacheDir, "vm_saved_test.mp4")
+        val customDownloader =
+          StreamGalleryDownloader(
+            context = context,
+            videoRepository = repo,
+            httpClient = OkHttpClient(),
+            customSaver = { temp, _, _, _ ->
+              temp.copyTo(fakeSavedFile, overwrite = true)
+              Uri.fromFile(fakeSavedFile)
+            },
+          )
+        val vm =
+          HomeViewModel(
+            playerManager = playerManager,
+            videoRepository = repo,
+            playlistRepository = playlistRepository,
+            settingsRepository = settingsRepository,
+            mediaLibrarySyncManager = syncManager,
+            externalSubtitleDiscovery =
+              ExternalSubtitleDiscovery(context, database.externalSubtitleDao()),
+            savePlaybackProgressUseCase = SavePlaybackProgressUseCase(repo),
+            toggleFavoriteUseCase = ToggleFavoriteUseCase(repo),
+            videoFrameSampler = VideoFrameSampler(context),
+            videoAiAssistant = fakeAiAssistant,
+            aiProviderConfigRepository = FakeAiProviderConfigRepository(),
+            streamGalleryDownloader = customDownloader,
+          )
+
+        vm.loadVideoForHome(HomePlaybackRequest(videoId = "local_http_1"))
+        drainCoroutinesAndLooper()
+
+        vm.downloadActiveStreamToGallery()
+        drainCoroutinesAndLooper()
+
+        val dl = vm.uiState.value.downloadState
+        assertEquals(StreamDownloadStatus.COMPLETED, dl.status)
+        assertEquals(100, dl.progressPercent)
+        assertEquals(Uri.fromFile(fakeSavedFile).toString(), dl.savedUri)
+        assertTrue(repo.importedUris.isNotEmpty())
+
+        vm.dismissDownloadFeedback()
+        assertNull(vm.uiState.value.downloadState.statusMessage)
+        fakeSavedFile.delete()
+      } finally {
+        runCatching { server.close() }
+        runCatching { serverThread.interrupt() }
+      }
+      Unit
+    }
 }
 
 private class FakeVideoAiAssistant : VideoAiAssistant {
@@ -417,6 +805,7 @@ private class FakeAiProviderConfigRepository : AiProviderConfigRepository {
 
 private class FakeVideoRepository(initial: List<VideoItem>) : VideoRepository {
   private val items = MutableStateFlow(initial)
+  val importedUris = mutableListOf<Uri>()
 
   override fun observeAllVideos(): Flow<List<VideoItem>> = items
 
@@ -431,7 +820,10 @@ private class FakeVideoRepository(initial: List<VideoItem>) : VideoRepository {
   override suspend fun importLocalVideos(
     uris: List<Uri>,
     persistPermission: Boolean,
-  ): AppResult<List<VideoItem>> = AppResult.Success(emptyList())
+  ): AppResult<List<VideoItem>> {
+    importedUris.addAll(uris)
+    return AppResult.Success(emptyList())
+  }
 
   override suspend fun addNetworkStream(url: String, title: String?): AppResult<VideoItem> =
     AppResult.Success(items.value.first())

@@ -94,6 +94,9 @@ object YouTubeStreamResolver {
         originHeader?.let { put("Origin", it) }
         refererHeader?.let { put("Referer", it) }
       }
+
+    val sourceTag: String
+      get() = "$name:$version"
   }
 
   private const val SMART_TV_USER_AGENT =
@@ -101,20 +104,19 @@ object YouTubeStreamResolver {
 
   private val clientProfiles =
     listOf(
-      // 0: Native Oculus/Android VR — no browser Origin/Referer headers (prevents client mismatch & bot-check 403)
+      // Native Oculus/Android VR clients — no browser Origin/Referer headers & no n-sig challenge
       InnertubeClientProfile(
         name = "ANDROID_VR",
-        version = "1.60.19",
+        version = "1.71.26",
         clientIdHeader = "28",
         userAgent =
-          "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+          "com.google.android.apps.youtube.vr.oculus/1.71.26 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
         deviceMake = "Oculus",
         deviceModel = "Quest 3",
         osName = "Android",
         osVersion = "12L",
         androidSdkVersion = 32,
       ),
-      // 1: Newer ANDROID_VR fallback
       InnertubeClientProfile(
         name = "ANDROID_VR",
         version = "1.62.27",
@@ -127,61 +129,18 @@ object YouTubeStreamResolver {
         osVersion = "12L",
         androidSdkVersion = 32,
       ),
-      // 2: Smart TV HTML5 client
       InnertubeClientProfile(
-        name = "TVHTML5",
-        version = "7.20250312.16.00",
-        clientIdHeader = "7",
-        userAgent = SMART_TV_USER_AGENT,
-        clientScreen = "WATCH",
-        originHeader = "https://www.youtube.com",
-        refererHeader = "https://www.youtube.com/tv",
-      ),
-      // 3: Web Embedded Player (frequently playable without login on embeddable videos)
-      InnertubeClientProfile(
-        name = "WEB_EMBEDDED_PLAYER",
-        version = "1.20250310.01.00",
-        clientIdHeader = "56",
-        userAgent = NetworkStreamResolver.BROWSER_USER_AGENT,
-        clientScreen = "EMBED",
-        isEmbed = true,
-        originHeader = "https://www.youtube.com",
-        refererHeader = "https://www.youtube.com/",
-      ),
-      // 4: TV Embedded Player
-      InnertubeClientProfile(
-        name = "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
-        version = "2.0",
-        clientIdHeader = "85",
-        userAgent = SMART_TV_USER_AGENT,
-        clientScreen = "EMBED",
-        isEmbed = true,
-        originHeader = "https://www.youtube.com",
-        refererHeader = "https://www.youtube.com/",
-      ),
-      // 5: Native iOS client (demoted below TVHTML5/EMBED because PO Token can gate some VOD chunks)
-      InnertubeClientProfile(
-        name = "IOS",
-        version = "20.10.4",
-        clientIdHeader = "5",
+        name = "ANDROID_VR",
+        version = "1.60.19",
+        clientIdHeader = "28",
         userAgent =
-          "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_1 like Mac OS X;)",
-        deviceMake = "Apple",
-        deviceModel = "iPhone16,2",
-        osName = "iPhone",
-        osVersion = "18.3.1.22D72",
-      ),
-      // 6: Native Android client
-      InnertubeClientProfile(
-        name = "ANDROID",
-        version = "19.44.38",
-        clientIdHeader = "3",
-        userAgent = "com.google.android.youtube/19.44.38 (Linux; U; Android 14) gzip",
+          "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+        deviceMake = "Oculus",
+        deviceModel = "Quest 3",
         osName = "Android",
-        osVersion = "14",
-        androidSdkVersion = 34,
+        osVersion = "12L",
+        androidSdkVersion = 32,
       ),
-      // 7: Android VR Quest 2 fallback (different device/SDK fingerprint)
       InnertubeClientProfile(
         name = "ANDROID_VR",
         version = "1.47.48",
@@ -194,7 +153,56 @@ object YouTubeStreamResolver {
         osVersion = "10",
         androidSdkVersion = 29,
       ),
-      // 8: Mobile Web client
+      // Native Android Creator & Android clients
+      InnertubeClientProfile(
+        name = "ANDROID_CREATOR",
+        version = "24.47.100",
+        clientIdHeader = "14",
+        userAgent = "com.google.android.apps.youtube.creator/24.47.100 (Linux; U; Android 14) gzip",
+        osName = "Android",
+        osVersion = "14",
+        androidSdkVersion = 34,
+      ),
+      InnertubeClientProfile(
+        name = "ANDROID",
+        version = "19.44.38",
+        clientIdHeader = "3",
+        userAgent = "com.google.android.youtube/19.44.38 (Linux; U; Android 14) gzip",
+        osName = "Android",
+        osVersion = "14",
+        androidSdkVersion = 34,
+      ),
+      // Smart TV / Embedded TV clients
+      InnertubeClientProfile(
+        name = "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+        version = "2.0",
+        clientIdHeader = "85",
+        userAgent = SMART_TV_USER_AGENT,
+        clientScreen = "EMBED",
+        isEmbed = true,
+        originHeader = "https://www.youtube.com",
+        refererHeader = "https://www.youtube.com/",
+      ),
+      InnertubeClientProfile(
+        name = "TVHTML5",
+        version = "7.20250312.16.00",
+        clientIdHeader = "7",
+        userAgent = SMART_TV_USER_AGENT,
+        clientScreen = "WATCH",
+        originHeader = "https://www.youtube.com",
+        refererHeader = "https://www.youtube.com/tv",
+      ),
+      // Web Embedded, Mobile Web & iOS fallbacks
+      InnertubeClientProfile(
+        name = "WEB_EMBEDDED_PLAYER",
+        version = "1.20250310.01.00",
+        clientIdHeader = "56",
+        userAgent = NetworkStreamResolver.BROWSER_USER_AGENT,
+        clientScreen = "EMBED",
+        isEmbed = true,
+        originHeader = "https://www.youtube.com",
+        refererHeader = "https://www.youtube.com/",
+      ),
       InnertubeClientProfile(
         name = "MWEB",
         version = "2.20250311.03.00",
@@ -204,15 +212,16 @@ object YouTubeStreamResolver {
         originHeader = "https://m.youtube.com",
         refererHeader = "https://m.youtube.com/",
       ),
-      // 9: Android Creator fallback
       InnertubeClientProfile(
-        name = "ANDROID_CREATOR",
-        version = "24.47.100",
-        clientIdHeader = "14",
-        userAgent = "com.google.android.apps.youtube.creator/24.47.100 (Linux; U; Android 14) gzip",
-        osName = "Android",
-        osVersion = "14",
-        androidSdkVersion = 34,
+        name = "IOS",
+        version = "20.10.4",
+        clientIdHeader = "5",
+        userAgent =
+          "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_1 like Mac OS X;)",
+        deviceMake = "Apple",
+        deviceModel = "iPhone16,2",
+        osName = "iPhone",
+        osVersion = "18.3.1.22D72",
       ),
     )
 
@@ -296,6 +305,7 @@ object YouTubeStreamResolver {
     rawUrl: String,
     skipUrls: Set<String> = emptySet(),
     preferProxyFallback: Boolean = false,
+    skipSourceTags: Set<String> = emptySet(),
   ): ResolvedNetworkStream =
     withContext(Dispatchers.IO) {
       val ref =
@@ -332,8 +342,8 @@ object YouTubeStreamResolver {
         }
       }
 
-      if (skipUrls.isNotEmpty()) {
-        // Refresh visitor session when recovering from an HTTP 403 stream failure
+      if (skipUrls.isNotEmpty() || skipSourceTags.isNotEmpty()) {
+        // Refresh visitor session when recovering from an HTTP 403 or expired stream failure
         cachedVisitorData = null
         cachedVisitorDataExpiresAtMs = 0L
       }
@@ -347,6 +357,7 @@ object YouTubeStreamResolver {
           fallbackDurationMs = bestDurationMs,
           fallbackCaptions = bestCaptions,
           skipUrls = skipUrls,
+          skipSourceTags = skipSourceTags,
         )?.let { return@withContext it }
       }
 
@@ -354,13 +365,25 @@ object YouTubeStreamResolver {
         getOrFetchVisitorData(clientProfiles.first(), cachedApiKey)
           ?: fetchSwJsDataVisitorData()
 
-      // Phase 1: Try clean native ANDROID_VR profiles concurrently (no Origin mismatch)
-      if (!preferProxyFallback) {
-        val phase1Profiles = listOf(clientProfiles[0], clientProfiles[1], clientProfiles[7])
+      val vrProfiles = clientProfiles.filter { it.name == "ANDROID_VR" }
+      val nativeAndroidProfiles =
+        clientProfiles.filter { it.name == "ANDROID_CREATOR" || it.name == "ANDROID" }
+      val tvEmbedProfiles =
+        clientProfiles.filter {
+          it.name == "TVHTML5_SIMPLY_EMBEDDED_PLAYER" || it.name == "TVHTML5"
+        }
+      val webAndIosProfiles =
+        clientProfiles.filter {
+          it.name == "WEB_EMBEDDED_PLAYER" || it.name == "MWEB" || it.name == "IOS"
+        }
+
+      // Phase 1: Try clean native ANDROID_VR profiles concurrently (no n-sig or Origin mismatch)
+      val phase1Vr = vrProfiles.filter { it.sourceTag !in skipSourceTags }
+      if (!preferProxyFallback && phase1Vr.isNotEmpty()) {
         resolveInnertubeBatchConcurrently(
           originalUrl = rawUrl,
           videoId = ref.videoId,
-          profiles = phase1Profiles,
+          profiles = phase1Vr,
           visitorData = initialVisitorData,
           apiKey = cachedApiKey,
           signatureTimestamp = null,
@@ -373,7 +396,7 @@ object YouTubeStreamResolver {
         cachedVisitorDataExpiresAtMs = 0L
       }
 
-      // Phase 2: Concurrently fetch /embed/ and /watch HTML for apiKey, visitorData, sts, playerJsUrl & inline JSON
+      // Phase 2: Concurrently fetch /embed/ and /watch HTML for apiKey, visitorData, sts & playerJsUrl
       val (watchContext, embedContext) =
         coroutineScope {
           val embedDeferred = async(Dispatchers.IO) { fetchEmbedPageContext(ref.videoId) }
@@ -398,77 +421,88 @@ object YouTubeStreamResolver {
           emptyList()
         }
 
+      // Phase 3A: Dedicated ANDROID_VR batch WITH apiKey, visitorData & sts (never let TV/WEB preempt VR)
+      if (phase1Vr.isNotEmpty()) {
+        resolveInnertubeBatchConcurrently(
+          originalUrl = rawUrl,
+          videoId = ref.videoId,
+          profiles = phase1Vr,
+          visitorData = effectiveVisitorData,
+          apiKey = effectiveApiKey,
+          signatureTimestamp = effectiveSts,
+          signatureOps = signatureOps,
+          skipUrls = skipUrls,
+          onMetadata = ::captureMetadata,
+        )?.let { return@withContext it }
+      }
+
+      // Phase 3B: Native Android & Smart TV clients
+      val batch3B = (nativeAndroidProfiles + tvEmbedProfiles).filter { it.sourceTag !in skipSourceTags }
+      if (batch3B.isNotEmpty()) {
+        resolveInnertubeBatchConcurrently(
+          originalUrl = rawUrl,
+          videoId = ref.videoId,
+          profiles = batch3B,
+          visitorData = effectiveVisitorData,
+          apiKey = effectiveApiKey,
+          signatureTimestamp = effectiveSts,
+          signatureOps = signatureOps,
+          skipUrls = skipUrls,
+          onMetadata = ::captureMetadata,
+        )?.let { return@withContext it }
+      }
+
+      // Phase 3C: Web Embedded, MWEB & iOS clients
+      val batch3C = webAndIosProfiles.filter { it.sourceTag !in skipSourceTags }
+      if (batch3C.isNotEmpty()) {
+        resolveInnertubeBatchConcurrently(
+          originalUrl = rawUrl,
+          videoId = ref.videoId,
+          profiles = batch3C,
+          visitorData = effectiveVisitorData,
+          apiKey = effectiveApiKey,
+          signatureTimestamp = effectiveSts,
+          signatureOps = signatureOps,
+          skipUrls = skipUrls,
+          onMetadata = ::captureMetadata,
+        )?.let { return@withContext it }
+      }
+
       val webHeaders =
         mapOf(
           "User-Agent" to NetworkStreamResolver.BROWSER_USER_AGENT,
           "Origin" to "https://www.youtube.com",
           "Referer" to "https://www.youtube.com/",
         )
-      embedContext?.playerResponse?.let { inlineJson ->
-        val parsed = parsePlayerResponseJson(ref.videoId, inlineJson, signatureOps)
-        captureMetadata(parsed)
-        pickFirstReachableStream(
-          originalUrl = rawUrl,
-          parsed = parsed,
-          headers = webHeaders,
-          skipUrls = skipUrls,
-        )?.let { return@withContext it }
+      // Phase 3.5: Inline /embed & /watch playerResponse fallbacks
+      if ("EMBED_INLINE" !in skipSourceTags) {
+        embedContext?.playerResponse?.let { inlineJson ->
+          val parsed = parsePlayerResponseJson(ref.videoId, inlineJson, signatureOps)
+          captureMetadata(parsed)
+          pickFirstReachableStream(
+            originalUrl = rawUrl,
+            parsed = parsed,
+            headers = webHeaders,
+            skipUrls = skipUrls,
+            sourceTag = "EMBED_INLINE",
+          )?.let { return@withContext it }
+        }
+      }
+      if ("WATCH_INLINE" !in skipSourceTags) {
+        watchContext?.playerResponse?.let { inlineJson ->
+          val parsed = parsePlayerResponseJson(ref.videoId, inlineJson, signatureOps)
+          captureMetadata(parsed)
+          pickFirstReachableStream(
+            originalUrl = rawUrl,
+            parsed = parsed,
+            headers = webHeaders,
+            skipUrls = skipUrls,
+            sourceTag = "WATCH_INLINE",
+          )?.let { return@withContext it }
+        }
       }
 
-      // Phase 3: Concurrent Innertube client batches with visitorData, apiKey, sts & signatureCipher decoding
-      val phase3BatchA =
-        listOf(
-          clientProfiles[3], // WEB_EMBEDDED_PLAYER
-          clientProfiles[2], // TVHTML5
-          clientProfiles[4], // TVHTML5_SIMPLY_EMBEDDED_PLAYER
-          clientProfiles[0], // ANDROID_VR (1.60.19) with apiKey & visitorData
-        )
-      resolveInnertubeBatchConcurrently(
-        originalUrl = rawUrl,
-        videoId = ref.videoId,
-        profiles = phase3BatchA,
-        visitorData = effectiveVisitorData,
-        apiKey = effectiveApiKey,
-        signatureTimestamp = effectiveSts,
-        signatureOps = signatureOps,
-        skipUrls = skipUrls,
-        onMetadata = ::captureMetadata,
-      )?.let { return@withContext it }
-
-      val phase3BatchB =
-        listOf(
-          clientProfiles[8], // MWEB
-          clientProfiles[7], // ANDROID_VR (1.47.48) with apiKey & visitorData
-          clientProfiles[1], // ANDROID_VR (1.62.27) with apiKey & visitorData
-          clientProfiles[9], // ANDROID_CREATOR
-          clientProfiles[5], // IOS (last-resort after TV/VR/MWEB)
-          clientProfiles[6], // ANDROID
-        )
-      resolveInnertubeBatchConcurrently(
-        originalUrl = rawUrl,
-        videoId = ref.videoId,
-        profiles = phase3BatchB,
-        visitorData = effectiveVisitorData,
-        apiKey = effectiveApiKey,
-        signatureTimestamp = effectiveSts,
-        signatureOps = signatureOps,
-        skipUrls = skipUrls,
-        onMetadata = ::captureMetadata,
-      )?.let { return@withContext it }
-
-      // Phase 3.5: Try inline /watch playerResponse before external proxy fallbacks
-      watchContext?.playerResponse?.let { inlineJson ->
-        val parsed = parsePlayerResponseJson(ref.videoId, inlineJson, signatureOps)
-        captureMetadata(parsed)
-        pickFirstReachableStream(
-          originalUrl = rawUrl,
-          parsed = parsed,
-          headers = webHeaders,
-          skipUrls = skipUrls,
-        )?.let { return@withContext it }
-      }
-
-      // Phase 4: Concurrent Invidious (?local=true) & Piped proxy fallbacks (bypasses YouTube IP bot checks)
+      // Phase 4: Concurrent Invidious (?local=true) & Piped proxy fallbacks
       if (!preferProxyFallback) {
         resolveViaProxyFallbacksConcurrently(
           originalUrl = rawUrl,
@@ -478,6 +512,7 @@ object YouTubeStreamResolver {
           fallbackDurationMs = bestDurationMs,
           fallbackCaptions = bestCaptions,
           skipUrls = skipUrls,
+          skipSourceTags = skipSourceTags,
         )?.let { return@withContext it }
       }
 
@@ -546,6 +581,7 @@ object YouTubeStreamResolver {
                   parsed = parsed,
                   headers = profile.exoPlayerHeaders(),
                   skipUrls = skipUrls,
+                  sourceTag = profile.sourceTag,
                 )
               if (resolved != null) {
                 winner.complete(resolved)
@@ -1235,6 +1271,7 @@ object YouTubeStreamResolver {
     parsed: ParsedYouTubePlayerResponse,
     headers: Map<String, String>,
     skipUrls: Set<String> = emptySet(),
+    sourceTag: String? = null,
     verifier: (String, Map<String, String>, Boolean) -> Boolean = ::verifyStreamReachable,
   ): ResolvedNetworkStream? {
     if (parsed.candidates.isEmpty()) return null
@@ -1274,6 +1311,7 @@ object YouTubeStreamResolver {
           resolvedDurationMs = parsed.durationMs,
           isLive = parsed.isLive,
           subtitleTracks = parsed.captionTracks,
+          sourceTag = sourceTag,
         )
       )
       if (verifiedStreams.size >= 4 && hasProgressiveMuxed) break
@@ -1289,12 +1327,15 @@ object YouTubeStreamResolver {
     depth: Int = 0,
     client: OkHttpClient = verifyClient,
   ): Boolean {
-    // Use Range 0-2047 for media endpoints so we verify both initial accessibility and seekability
-    // without downloading full files; fall back to un-ranged GET only if a non-googlevideo server rejects Range.
+    // Use Range 0-2047 with Accept-Encoding: identity to match ExoPlayer's DataSource headers,
+    // falling back to un-ranged GET only if a non-googlevideo server rejects Range.
     val useRangeProbe = !isManifest && depth == 0
     val builder = Request.Builder().url(url).get()
     if (useRangeProbe) {
       builder.header("Range", "bytes=0-2047")
+    }
+    if (headers.keys.none { it.equals("Accept-Encoding", ignoreCase = true) }) {
+      builder.header("Accept-Encoding", "identity")
     }
     headers.forEach { (k, v) -> builder.header(k, v) }
     return runCatching {
@@ -1307,6 +1348,9 @@ object YouTubeStreamResolver {
           ) {
             initialResp.close()
             val retryBuilder = Request.Builder().url(url).get()
+            if (headers.keys.none { it.equals("Accept-Encoding", ignoreCase = true) }) {
+              retryBuilder.header("Accept-Encoding", "identity")
+            }
             headers.forEach { (k, v) -> retryBuilder.header(k, v) }
             client.newCall(retryBuilder.build()).execute()
           } else {
@@ -1334,21 +1378,41 @@ object YouTubeStreamResolver {
                 return@use false
               }
             }
-            // For googlevideo.com (including proxy redirects to googlevideo.com) when total length > 256 KB,
-            // verify a mid-stream offset (128 KB) too so URLs that only permit init bytes and 403 on media chunks are rejected.
+            // For googlevideo.com (including proxy redirects), verify mid-stream offsets (128 KB and 1 MB)
+            // so URLs that only permit init bytes and return HTTP 403 on media chunks are rejected before playback.
             val totalSize = parseTotalBytesFromContentRange(r.header("Content-Range"))
             if (
               depth == 0 &&
                 finalUrl.contains("googlevideo.com", ignoreCase = true) &&
-                totalSize > 262_144L
+                (totalSize > 262_144L || (totalSize <= 0L && r.code == 206))
             ) {
-              val chunkProbe = Request.Builder().url(finalUrl).get().header("Range", "bytes=131072-133119")
-              headers.forEach { (k, v) -> chunkProbe.header(k, v) }
-              val chunkOk =
-                runCatching {
-                  client.newCall(chunkProbe.build()).execute().use { cr -> cr.isSuccessful }
+              fun probeOffsetOk(rangeSpec: String, strictSuccessRequired: Boolean): Boolean {
+                val chunkProbe = Request.Builder().url(finalUrl).get().header("Range", rangeSpec)
+                if (headers.keys.none { it.equals("Accept-Encoding", ignoreCase = true) }) {
+                  chunkProbe.header("Accept-Encoding", "identity")
+                }
+                headers.forEach { (k, v) -> chunkProbe.header(k, v) }
+                return runCatching {
+                  client.newCall(chunkProbe.build()).execute().use { cr ->
+                    when {
+                      cr.code == 401 || cr.code == 403 || cr.code == 410 -> false
+                      cr.isSuccessful -> true
+                      !strictSuccessRequired && cr.code == 416 -> true
+                      else -> false
+                    }
+                  }
                 }.getOrDefault(false)
-              if (!chunkOk) return@use false
+              }
+
+              if (!probeOffsetOk("bytes=131072-133119", strictSuccessRequired = totalSize > 262_144L)) {
+                return@use false
+              }
+              if (
+                totalSize > 1_200_000L &&
+                  !probeOffsetOk("bytes=1048576-1050623", strictSuccessRequired = true)
+              ) {
+                return@use false
+              }
             }
             return@use true
           }
@@ -1506,14 +1570,17 @@ object YouTubeStreamResolver {
       }
     }
 
-    // Media playlist: verify first and (if present) second segment so HLS playlists that allow sq=0 but 403 on sq=1 are caught
+    // Media playlist: verify first, second, and tail segment so playlists that allow sq=0 but 403 later are caught
     val segmentLines = lines.filter { !it.startsWith("#") }
     if (segmentLines.isEmpty()) {
       return mapUri != null
     }
     val segmentsToCheck =
-      if (segmentLines.size >= 2) listOf(segmentLines.first(), segmentLines[1])
-      else listOf(segmentLines.first())
+      listOfNotNull(
+        segmentLines.firstOrNull(),
+        segmentLines.getOrNull(1),
+        segmentLines.lastOrNull(),
+      ).distinct()
     return segmentsToCheck.all { seg ->
       val segmentUrl = resolveRelativeUrl(manifestUrl, seg) ?: return@all false
       verifyStreamReachable(
@@ -1537,49 +1604,55 @@ object YouTubeStreamResolver {
     fallbackDurationMs: Long,
     fallbackCaptions: List<ExternalSubtitleAttachment>,
     skipUrls: Set<String>,
+    skipSourceTags: Set<String> = emptySet(),
   ): ResolvedNetworkStream? =
     withTimeoutOrNull(11_000L) {
       coroutineScope {
         val winner = CompletableDeferred<ResolvedNetworkStream?>()
         val pipedJobs =
-          pipedFallbacks.map { base ->
-            launch(Dispatchers.IO) {
-              val resolved =
-                resolveSinglePipedInstance(
-                  base = base,
-                  originalUrl = originalUrl,
-                  videoId = videoId,
-                  fallbackTitle = fallbackTitle,
-                  fallbackAuthor = fallbackAuthor,
-                  fallbackDurationMs = fallbackDurationMs,
-                  fallbackCaptions = fallbackCaptions,
-                  skipUrls = skipUrls,
-                )
-              if (resolved != null) {
-                winner.complete(resolved)
+          pipedFallbacks
+            .filter { "PIPED:$it" !in skipSourceTags }
+            .map { base ->
+              launch(Dispatchers.IO) {
+                val resolved =
+                  resolveSinglePipedInstance(
+                    base = base,
+                    originalUrl = originalUrl,
+                    videoId = videoId,
+                    fallbackTitle = fallbackTitle,
+                    fallbackAuthor = fallbackAuthor,
+                    fallbackDurationMs = fallbackDurationMs,
+                    fallbackCaptions = fallbackCaptions,
+                    skipUrls = skipUrls,
+                  )
+                if (resolved != null) {
+                  winner.complete(resolved)
+                }
               }
             }
-          }
         val invidiousJobs =
-          invidiousFallbacks.map { base ->
-            launch(Dispatchers.IO) {
-              val resolved =
-                resolveSingleInvidiousInstance(
-                  base = base,
-                  originalUrl = originalUrl,
-                  videoId = videoId,
-                  fallbackTitle = fallbackTitle,
-                  fallbackAuthor = fallbackAuthor,
-                  fallbackDurationMs = fallbackDurationMs,
-                  fallbackCaptions = fallbackCaptions,
-                  skipUrls = skipUrls,
-                )
-              if (resolved != null) {
-                winner.complete(resolved)
+          invidiousFallbacks
+            .filter { "INVIDIOUS:$it" !in skipSourceTags }
+            .map { base ->
+              launch(Dispatchers.IO) {
+                val resolved =
+                  resolveSingleInvidiousInstance(
+                    base = base,
+                    originalUrl = originalUrl,
+                    videoId = videoId,
+                    fallbackTitle = fallbackTitle,
+                    fallbackAuthor = fallbackAuthor,
+                    fallbackDurationMs = fallbackDurationMs,
+                    fallbackCaptions = fallbackCaptions,
+                    skipUrls = skipUrls,
+                  )
+                if (resolved != null) {
+                  winner.complete(resolved)
+                }
               }
             }
-          }
         val allJobs = pipedJobs + invidiousJobs
+        if (allJobs.isEmpty()) return@coroutineScope null
         val watcher =
           launch {
             allJobs.forEach { it.join() }
@@ -1605,6 +1678,7 @@ object YouTubeStreamResolver {
     isLive: Boolean,
     captions: List<ExternalSubtitleAttachment>,
     verifier: (String, Map<String, String>, Boolean) -> Boolean = ::verifyStreamReachable,
+    sourceTag: String? = null,
   ): ResolvedNetworkStream? {
     val verified = ArrayList<ResolvedNetworkStream>(3)
 
@@ -1621,6 +1695,7 @@ object YouTubeStreamResolver {
           resolvedDurationMs = durationMs,
           isLive = isLive,
           subtitleTracks = captions,
+          sourceTag = sourceTag,
         )
       )
     }
@@ -1647,6 +1722,7 @@ object YouTubeStreamResolver {
               resolvedDurationMs = durationMs,
               isLive = isLive,
               subtitleTracks = captions,
+              sourceTag = sourceTag,
             )
           )
         }
@@ -1668,6 +1744,7 @@ object YouTubeStreamResolver {
             resolvedDurationMs = durationMs,
             isLive = isLive,
             subtitleTracks = captions,
+            sourceTag = sourceTag,
           )
         )
       }
@@ -1766,6 +1843,7 @@ object YouTubeStreamResolver {
           durationMs = durationMs,
           isLive = isLive,
           captions = fallbackCaptions,
+          sourceTag = "PIPED:$base",
         )
       }
     }.getOrNull()
@@ -1887,6 +1965,7 @@ object YouTubeStreamResolver {
           durationMs = durationMs,
           isLive = isLive,
           captions = fallbackCaptions,
+          sourceTag = "INVIDIOUS:$base",
         )
       }
     }.getOrNull()

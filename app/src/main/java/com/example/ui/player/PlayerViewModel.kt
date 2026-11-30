@@ -124,17 +124,21 @@ constructor(
           currentVideo.sourceType == VideoSourceType.NETWORK_STREAM &&
             youTubePlayback.value == null &&
             isAutoRecoverableStreamError(err.errorCode) &&
-            attemptsUsed < 2
+            attemptsUsed < 3
         ) {
           autoRecoveryAttempts[currentVideo.id] = attemptsUsed + 1
+          if (attemptsUsed == 2) {
+            playerManager.clearFailedStreamUrls(currentVideo.id)
+          }
           val vid = lastRequestVideoId ?: currentVideo.id
           loadAndPlay(
             videoId = vid,
             playlistId = lastRequestPlaylistId,
             forceSoftwareDecoder = lastRequestForceSw || playerManager.isPreferringSoftwareDecoder(),
             forceReResolve = true,
-            // Round 1 switches YouTube streams to proxy fallback; round 2 retries non-proxy alternate clients if proxies failed
+            // Round 1 switches YouTube streams to proxy fallback; round 2 retries non-proxy alternate clients if proxies failed; round 3 clears cache for expired streams
             preferProxyFallback = isYouTubeStream && attemptsUsed == 0,
+            resumePositionMsOverride = playbackState.currentPositionMs.takeIf { it > 1_500L },
           )
         }
       }
@@ -164,6 +168,7 @@ constructor(
     forceSoftwareDecoder: Boolean = false,
     forceReResolve: Boolean = false,
     preferProxyFallback: Boolean = false,
+    resumePositionMsOverride: Long? = null,
   ) {
     val requestKey = "$videoId:${playlistId ?: -1L}:$forceSoftwareDecoder"
     lastRequestVideoId = videoId
@@ -231,11 +236,14 @@ constructor(
 
             val failedUrls =
               if (forceReResolve) playerManager.getFailedStreamUrls(startVideo.id) else emptySet()
+            val failedSourceTags =
+              if (forceReResolve) playerManager.getFailedSourceTags(startVideo.id) else emptySet()
             val resolvedStream =
               if (startVideo.sourceType == VideoSourceType.NETWORK_STREAM) {
                 NetworkStreamResolver.resolve(
                   rawUrl = startVideo.uri,
                   skipUrls = failedUrls,
+                  skipSourceTags = failedSourceTags,
                   preferProxyFallback = preferProxyFallback,
                 )
               } else {
@@ -249,6 +257,8 @@ constructor(
             }
 
             val urlStartMs = (parsedYouTube?.startSeconds ?: 0L).coerceAtLeast(0L) * 1_000L
+            val preservedResumeMs =
+              if (forceReResolve) (resumePositionMsOverride ?: 0L).coerceAtLeast(0L) else 0L
             val effectiveStartVideo =
               startVideo.copy(
                 title = renameTarget ?: startVideo.title,
@@ -261,7 +271,11 @@ constructor(
                 durationMs =
                   resolvedStream?.resolvedDurationMs?.takeIf { it > 0L } ?: startVideo.durationMs,
                 lastPlayedPositionMs =
-                  if (urlStartMs > 0L) urlStartMs else startVideo.lastPlayedPositionMs,
+                  when {
+                    preservedResumeMs > 1_500L -> preservedResumeMs
+                    urlStartMs > 0L -> urlStartMs
+                    else -> startVideo.lastPlayedPositionMs
+                  },
               )
 
             val effectiveQueue =
@@ -344,7 +358,8 @@ constructor(
               playerManager.playQueue(
                 videos = effectiveQueue,
                 startIndex = startIndex,
-                resumeSavedPosition = currentSettings.resumePlayback || urlStartMs > 0L,
+                resumeSavedPosition =
+                  currentSettings.resumePlayback || urlStartMs > 0L || preservedResumeMs > 1_500L,
                 initialSpeed = currentSettings.defaultPlaybackSpeed,
                 aspectMode = currentSettings.defaultAspectMode,
                 subtitlesEnabled = currentSettings.subtitlesEnabled,
@@ -669,12 +684,15 @@ constructor(
     val vid = lastRequestVideoId ?: activeVideo?.id
     if (needsReResolution && vid != null) {
       loadedKey = null
+      autoRecoveryAttempts.remove(vid)
+      playerManager.clearFailedStreamUrls(vid)
       loadAndPlay(
         videoId = vid,
         playlistId = lastRequestPlaylistId,
         forceSoftwareDecoder = lastRequestForceSw || playerManager.isPreferringSoftwareDecoder(),
         forceReResolve = true,
-        preferProxyFallback = isYouTubeStream,
+        preferProxyFallback = false,
+        resumePositionMsOverride = playerManager.state.value.currentPositionMs.takeIf { it > 1_500L },
       )
     } else {
       playerManager.retry()

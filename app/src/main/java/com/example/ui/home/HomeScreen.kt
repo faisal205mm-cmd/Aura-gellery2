@@ -38,6 +38,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.Fullscreen
@@ -89,8 +91,10 @@ import com.example.R
 import com.example.domain.model.AspectResizeMode
 import com.example.domain.model.PlaybackSettings
 import com.example.domain.model.SubtitleBackgroundStyle
+import com.example.domain.model.VideoSourceType
 import com.example.media.MediaPermissionHelper
 import com.example.media.MediaPermissionLevel
+import com.example.media.StreamDownloadStatus
 import com.example.player.AuraPlayerManager
 import com.example.player.DecoderMode
 import com.example.player.PlaybackErrorClassifier
@@ -713,7 +717,7 @@ fun HomeScreen(
           }
         }
 
-        // Gemini AI Icon directly underneath the playing video
+        // Gemini AI Icon + Gallery Download button directly underneath the playing video
         val geminiButtonContainer =
           if (uiState.isGeminiOpen) MaterialTheme.colorScheme.primary
           else MaterialTheme.colorScheme.primaryContainer
@@ -721,26 +725,128 @@ fun HomeScreen(
           if (uiState.isGeminiOpen) MaterialTheme.colorScheme.onPrimary
           else MaterialTheme.colorScheme.onPrimaryContainer
 
-        FilledTonalButton(
-          onClick = viewModel::toggleGeminiBar,
-          colors =
-            ButtonDefaults.filledTonalButtonColors(
-              containerColor = geminiButtonContainer,
-              contentColor = geminiButtonContent,
-            ),
-          contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-          modifier = Modifier.heightIn(min = 48.dp).testTag("home_gemini_button"),
+        Row(
+          modifier = Modifier.fillMaxWidth().testTag("home_player_actions_row"),
+          horizontalArrangement = Arrangement.spacedBy(10.dp),
+          verticalAlignment = Alignment.CenterVertically,
         ) {
-          Icon(
-            imageVector = Icons.Rounded.AutoAwesome,
-            contentDescription = stringResource(R.string.action_ask_gemini),
-            modifier = Modifier.size(18.dp),
-          )
-          Spacer(modifier = Modifier.width(8.dp))
-          Text(
-            text = stringResource(R.string.action_ask_gemini),
-            style = MaterialTheme.typography.labelLarge,
-          )
+          FilledTonalButton(
+            onClick = viewModel::toggleGeminiBar,
+            colors =
+              ButtonDefaults.filledTonalButtonColors(
+                containerColor = geminiButtonContainer,
+                contentColor = geminiButtonContent,
+              ),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+            modifier = Modifier.heightIn(min = 48.dp).testTag("home_gemini_button"),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.AutoAwesome,
+              contentDescription = stringResource(R.string.action_ask_gemini),
+              modifier = Modifier.size(18.dp),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+              text = stringResource(R.string.action_ask_gemini),
+              style = MaterialTheme.typography.labelLarge,
+            )
+          }
+
+          if (activeVideo.sourceType == VideoSourceType.NETWORK_STREAM) {
+            val dl = uiState.downloadState
+            val isDownloading = dl.status == StreamDownloadStatus.DOWNLOADING
+            val isCompleted = dl.status == StreamDownloadStatus.COMPLETED
+            val dlLabel =
+              when {
+                isDownloading && dl.progressPercent != null ->
+                  "${stringResource(R.string.action_downloading_video)} ${dl.progressPercent}%"
+                isDownloading -> stringResource(R.string.action_downloading_video)
+                isCompleted -> stringResource(R.string.action_downloaded_video)
+                else -> stringResource(R.string.action_download_video)
+              }
+            val dlContainer =
+              if (isCompleted) MaterialTheme.colorScheme.tertiaryContainer
+              else MaterialTheme.colorScheme.secondaryContainer
+            val dlContent =
+              if (isCompleted) MaterialTheme.colorScheme.onTertiaryContainer
+              else MaterialTheme.colorScheme.onSecondaryContainer
+
+            FilledTonalButton(
+              onClick = viewModel::downloadActiveStreamToGallery,
+              enabled = !isDownloading,
+              colors =
+                ButtonDefaults.filledTonalButtonColors(
+                  containerColor = dlContainer,
+                  contentColor = dlContent,
+                ),
+              contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+              modifier = Modifier.heightIn(min = 48.dp).testTag("home_download_button"),
+            ) {
+              if (isDownloading) {
+                CircularProgressIndicator(
+                  modifier = Modifier.size(18.dp),
+                  strokeWidth = 2.dp,
+                  color = dlContent,
+                )
+              } else {
+                Icon(
+                  imageVector =
+                    if (isCompleted) Icons.Rounded.DownloadDone else Icons.Rounded.Download,
+                  contentDescription = stringResource(R.string.action_download_video),
+                  modifier = Modifier.size(18.dp),
+                )
+              }
+              Spacer(modifier = Modifier.width(8.dp))
+              Text(
+                text = dlLabel,
+                style = MaterialTheme.typography.labelLarge,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+          }
+        }
+
+        val dlMessage = uiState.downloadState.statusMessage
+        if (activeVideo.sourceType == VideoSourceType.NETWORK_STREAM && !dlMessage.isNullOrBlank()) {
+          val isError = uiState.downloadState.status == StreamDownloadStatus.FAILED
+          val bannerContainer =
+            if (isError) MaterialTheme.colorScheme.errorContainer
+            else MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f)
+          val bannerContent =
+            if (isError) MaterialTheme.colorScheme.onErrorContainer
+            else MaterialTheme.colorScheme.onSecondaryContainer
+          Surface(
+            color = bannerContainer,
+            contentColor = bannerContent,
+            shape = MaterialTheme.shapes.medium,
+            modifier = Modifier.fillMaxWidth().testTag("home_download_status_banner"),
+          ) {
+            Row(
+              modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+              Text(
+                text = dlMessage,
+                style = MaterialTheme.typography.bodySmall,
+                color = bannerContent,
+                modifier = Modifier.weight(1f),
+              )
+              if (uiState.downloadState.status != StreamDownloadStatus.DOWNLOADING) {
+                IconButton(
+                  onClick = viewModel::dismissDownloadFeedback,
+                  modifier = Modifier.minimumInteractiveComponentSize().size(36.dp),
+                ) {
+                  Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = stringResource(R.string.action_dismiss),
+                    modifier = Modifier.size(16.dp),
+                  )
+                }
+              }
+            }
+          }
         }
 
         // YouTube-style Mini Gemini Chat Bar right below the Gemini AI icon

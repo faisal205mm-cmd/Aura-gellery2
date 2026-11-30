@@ -39,6 +39,9 @@
     <string name="home_permission_needed_title">Allow file access to load all videos from your device.</string>
     <string name="action_allow_file_access">Allow File Access</string>
     <string name="action_ask_gemini">Ask Gemini</string>
+    <string name="action_download_video">Download</string>
+    <string name="action_downloading_video">Downloading</string>
+    <string name="action_downloaded_video">Saved</string>
     <string name="action_fullscreen">Fullscreen</string>
     <string name="action_close_player">Close player</string>
 </resources>
