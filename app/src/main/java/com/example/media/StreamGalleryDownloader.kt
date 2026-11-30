@@ -744,7 +744,20 @@ private constructor(
       val rawPts = extractor.sampleTime.coerceAtLeast(0L)
       val ptsUs = if (rawPts <= lastPtsUs) lastPtsUs + 1L else rawPts
       lastPtsUs = ptsUs
-      bufferInfo.set(0, sampleSize, ptsUs, extractor.sampleFlags)
+      val sampleFlags = extractor.sampleFlags
+      val isSync = (sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0
+      val isPartial =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+          (sampleFlags and MediaExtractor.SAMPLE_FLAG_PARTIAL_FRAME) != 0
+      val bufferFlags =
+        when {
+          isSync && isPartial ->
+            MediaCodec.BUFFER_FLAG_KEY_FRAME or MediaCodec.BUFFER_FLAG_PARTIAL_FRAME
+          isSync -> MediaCodec.BUFFER_FLAG_KEY_FRAME
+          isPartial -> MediaCodec.BUFFER_FLAG_PARTIAL_FRAME
+          else -> 0
+        }
+      bufferInfo.set(0, sampleSize, ptsUs, bufferFlags)
       muxer.writeSampleData(muxerTrackIndex, buffer, bufferInfo)
       extractor.advance()
     }
