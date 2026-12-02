@@ -361,20 +361,20 @@ object YouTubeStreamResolver {
         )?.let { return@withContext it }
       }
 
-      val initialVisitorData =
-        getOrFetchVisitorData(clientProfiles.first(), cachedApiKey)
-          ?: fetchSwJsDataVisitorData()
+      val initialVrVisitorData = getOrFetchVisitorData(clientProfiles.first(), cachedApiKey)
 
       val vrProfiles = clientProfiles.filter { it.name == "ANDROID_VR" }
-      val nativeAndroidProfiles =
-        clientProfiles.filter { it.name == "ANDROID_CREATOR" || it.name == "ANDROID" }
+      val nativeAndIosProfiles =
+        clientProfiles.filter {
+          it.name == "IOS" || it.name == "ANDROID_CREATOR" || it.name == "ANDROID"
+        }
       val tvEmbedProfiles =
         clientProfiles.filter {
           it.name == "TVHTML5_SIMPLY_EMBEDDED_PLAYER" || it.name == "TVHTML5"
         }
-      val webAndIosProfiles =
+      val webProfiles =
         clientProfiles.filter {
-          it.name == "WEB_EMBEDDED_PLAYER" || it.name == "MWEB" || it.name == "IOS"
+          it.name == "WEB_EMBEDDED_PLAYER" || it.name == "MWEB"
         }
 
       // Phase 1: Try clean native ANDROID_VR profiles concurrently (no n-sig or Origin mismatch)
@@ -384,7 +384,7 @@ object YouTubeStreamResolver {
           originalUrl = rawUrl,
           videoId = ref.videoId,
           profiles = phase1Vr,
-          visitorData = initialVisitorData,
+          visitorData = initialVrVisitorData,
           apiKey = cachedApiKey,
           signatureTimestamp = null,
           signatureOps = emptyList(),
@@ -406,12 +406,13 @@ object YouTubeStreamResolver {
 
       val effectiveApiKey =
         (watchContext?.apiKey ?: embedContext?.apiKey ?: cachedApiKey)?.also { cachedApiKey = it }
+      val freshVrVisitorData =
+        getOrFetchVisitorData(clientProfiles.first(), effectiveApiKey) ?: initialVrVisitorData
       val effectiveVisitorData =
         watchContext?.visitorData
           ?: embedContext?.visitorData
-          ?: getOrFetchVisitorData(clientProfiles.first(), effectiveApiKey)
           ?: fetchSwJsDataVisitorData()
-          ?: initialVisitorData
+          ?: freshVrVisitorData
       val effectiveSts = watchContext?.signatureTimestamp ?: embedContext?.signatureTimestamp
       val effectivePlayerJsUrl = watchContext?.playerJsUrl ?: embedContext?.playerJsUrl
       val signatureOps =
@@ -421,13 +422,13 @@ object YouTubeStreamResolver {
           emptyList()
         }
 
-      // Phase 3A: Dedicated ANDROID_VR batch WITH apiKey, visitorData & sts (never let TV/WEB preempt VR)
+      // Phase 3A: Dedicated ANDROID_VR batch WITH apiKey, client-matched visitorData & sts
       if (phase1Vr.isNotEmpty()) {
         resolveInnertubeBatchConcurrently(
           originalUrl = rawUrl,
           videoId = ref.videoId,
           profiles = phase1Vr,
-          visitorData = effectiveVisitorData,
+          visitorData = freshVrVisitorData ?: effectiveVisitorData,
           apiKey = effectiveApiKey,
           signatureTimestamp = effectiveSts,
           signatureOps = signatureOps,
@@ -436,8 +437,8 @@ object YouTubeStreamResolver {
         )?.let { return@withContext it }
       }
 
-      // Phase 3B: Native Android & Smart TV clients
-      val batch3B = (nativeAndroidProfiles + tvEmbedProfiles).filter { it.sourceTag !in skipSourceTags }
+      // Phase 3B: Native Android, iOS HLS & Smart TV clients
+      val batch3B = (nativeAndIosProfiles + tvEmbedProfiles).filter { it.sourceTag !in skipSourceTags }
       if (batch3B.isNotEmpty()) {
         resolveInnertubeBatchConcurrently(
           originalUrl = rawUrl,
@@ -452,8 +453,8 @@ object YouTubeStreamResolver {
         )?.let { return@withContext it }
       }
 
-      // Phase 3C: Web Embedded, MWEB & iOS clients
-      val batch3C = webAndIosProfiles.filter { it.sourceTag !in skipSourceTags }
+      // Phase 3C: Web Embedded & MWEB clients
+      val batch3C = webProfiles.filter { it.sourceTag !in skipSourceTags }
       if (batch3C.isNotEmpty()) {
         resolveInnertubeBatchConcurrently(
           originalUrl = rawUrl,
@@ -649,6 +650,10 @@ object YouTubeStreamResolver {
                 put("clientVersion", profile.version)
                 put("hl", "en")
                 put("gl", "US")
+                profile.deviceMake?.let { put("deviceMake", it) }
+                profile.deviceModel?.let { put("deviceModel", it) }
+                profile.osName?.let { put("osName", it) }
+                profile.osVersion?.let { put("osVersion", it) }
                 profile.androidSdkVersion?.let { put("androidSdkVersion", it) }
               },
             )
@@ -660,6 +665,7 @@ object YouTubeStreamResolver {
       Request.Builder()
         .url("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false$keyQuery")
         .post(payload.toString().toRequestBody(jsonMediaType))
+        .header("X-Goog-Api-Format-Version", "2")
         .header("User-Agent", profile.userAgent)
         .header("X-YouTube-Client-Name", profile.clientIdHeader)
         .header("X-YouTube-Client-Version", profile.version)
@@ -777,6 +783,7 @@ object YouTubeStreamResolver {
         val jsUrl =
           Regex(""""jsUrl"\s*:\s*"([^"]+)"""").find(html)?.groupValues?.getOrNull(1)
             ?.replace("\\/", "/")
+            ?: Regex("""src="(/s/player/[^"]+base\.js)"""").find(html)?.groupValues?.getOrNull(1)
         val playerJson = extractBalancedJsonAfter(html, "ytInitialPlayerResponse")
         WatchPageContext(
           visitorData = visitorData,
@@ -870,7 +877,7 @@ object YouTubeStreamResolver {
 
   internal fun parseSignatureOpsFromPlayerJs(js: String): List<CipherOp> {
     val funcBodyMatch =
-      Regex("""(?:function(?:\s+[\w$]+)?|=\s*function)\(\s*([A-Za-z0-9_$]+)\s*\)\s*\{\s*\1\s*=\s*\1\.split\(\s*""\s*\)\s*;([^}]+?);\s*return\s+\1\.join\(\s*""\s*\)\s*\}?""")
+      Regex("""(?:function(?:\s+[\w$]+)?|=\s*function)\(\s*([A-Za-z0-9_$]+)\s*\)\s*\{\s*\1\s*=\s*\1\.split\(\s*(?:""|'')\s*\)\s*;([^}]+?);\s*return\s+\1\.join\(\s*(?:""|'')\s*\)\s*\}?""")
         .find(js) ?: return emptyList()
     val param = Regex.escape(funcBodyMatch.groupValues[1])
     val body = funcBodyMatch.groupValues[2]
@@ -883,7 +890,7 @@ object YouTubeStreamResolver {
         ?.getOrNull(1) ?: return emptyList()
     val escapedHelper = Regex.escape(helperName)
     val helperDef =
-      Regex("""var\s+$escapedHelper\s*=\s*\{([\s\S]{10,2000}?)\}\s*;""")
+      Regex("""(?:var|let|const|,)\s*$escapedHelper\s*=\s*\{((?:[^{}]|\{(?:[^{}]|\{[^}]*\})*\})+)\}""")
         .find(js)
         ?.groupValues
         ?.getOrNull(1) ?: return emptyList()
@@ -1091,19 +1098,19 @@ object YouTubeStreamResolver {
       if (bestAudio != null) {
         fun videoCodecRank(format: ParsedFormat): Int =
           when {
-            format.codecs.contains("avc1") || format.codecs.contains("h264") -> 3
-            format.codecs.contains("vp9") || format.codecs.contains("vp09") || format.mimeType == "video/webm" -> 2
+            format.codecs.contains("avc1") || format.codecs.contains("h264") -> 4
+            (format.codecs.contains("vp9") || format.codecs.contains("vp09") || format.mimeType == "video/webm") &&
+              !format.codecs.contains("vp09.02") -> 3
+            format.codecs.contains("vp09") -> 2
             format.mimeType.startsWith("video/mp4") && !format.codecs.contains("av01") -> 1
             else -> 0
           }
+        fun shortEdgeOf(format: ParsedFormat): Int =
+          if (format.width > 0 && format.height > 0) minOf(format.width, format.height)
+          else format.height
         val preferredVideos =
           videoOnly
-            .filter { format ->
-              val shortEdge =
-                if (format.width > 0 && format.height > 0) minOf(format.width, format.height)
-                else format.height
-              shortEdge in 144..1080
-            }
+            .filter { format -> shortEdgeOf(format) in 144..1080 }
             .sortedWith(
               compareByDescending<ParsedFormat> { videoCodecRank(it) }
                 .thenByDescending { it.height.coerceAtMost(1920) }
@@ -1117,7 +1124,29 @@ object YouTubeStreamResolver {
               )
             }
 
-        preferredVideos.take(2).forEach { v ->
+        // Build an SW-friendly resolution ladder (e.g. best <=1080p, 720p, 480p) so ExoPlayer can
+        // step down seamlessly if SW decoder struggles with 1080p60/HDR on lower-tier CPUs.
+        val tieredVideos = buildList {
+          val first = preferredVideos.firstOrNull() ?: return@buildList
+          add(first)
+          val second =
+            if (shortEdgeOf(first) > 720) {
+              preferredVideos.firstOrNull { it.url != first.url && shortEdgeOf(it) in 360..720 }
+                ?: preferredVideos.firstOrNull { it.url != first.url }
+            } else {
+              preferredVideos.firstOrNull { it.url != first.url }
+            }
+          if (second != null) add(second)
+          val third =
+            preferredVideos.firstOrNull { candidate ->
+              candidate.url != first.url &&
+                candidate.url != second?.url &&
+                shortEdgeOf(candidate) in 240..480
+            }
+          if (third != null) add(third)
+        }
+
+        tieredVideos.forEach { v ->
           add(
             CandidateStream(
               videoUrl = v.url,
@@ -1417,12 +1446,15 @@ object YouTubeStreamResolver {
             return@use true
           }
 
+          val maxManifestBytes = 2_097_152L
+          var manifestTruncated = false
           val manifestText =
             r.body?.source()?.let { src ->
-              src.request(131_072L)
+              src.request(maxManifestBytes)
               val buf = src.buffer.clone()
-              val count = minOf(buf.size, 131_072L).toInt()
-              if (count > 0) buf.readUtf8(count.toLong()) else ""
+              val count = minOf(buf.size, maxManifestBytes)
+              manifestTruncated = count >= maxManifestBytes && !src.exhausted()
+              if (count > 0L) buf.readUtf8(count) else ""
             }.orEmpty()
 
           val trimmed = manifestText.trimStart('\uFEFF', ' ', '\t', '\r', '\n')
@@ -1435,6 +1467,7 @@ object YouTubeStreamResolver {
               headers = headers,
               depth = depth,
               client = client,
+              wasTruncated = manifestTruncated,
             )
           }
 
@@ -1473,14 +1506,21 @@ object YouTubeStreamResolver {
     headers: Map<String, String>,
     depth: Int,
     client: OkHttpClient,
+    wasTruncated: Boolean = false,
   ): Boolean {
-    val lines =
+    val rawLines =
       manifestText
         .trimStart('\uFEFF')
         .lineSequence()
         .map { it.trim() }
         .filter { it.isNotEmpty() }
         .toList()
+    val lines =
+      if (wasTruncated && !manifestText.endsWith('\n') && !manifestText.endsWith('\r') && rawLines.size > 1) {
+        rawLines.dropLast(1)
+      } else {
+        rawLines
+      }
     if (lines.isEmpty()) return false
 
     // Check fMP4 init segment if present (#EXT-X-MAP:URI="...")
@@ -1517,8 +1557,8 @@ object YouTubeStreamResolver {
         }
       }
 
-    // Master playlist: check up to 2 variants (#EXT-X-STREAM-INF -> next non-comment line)
-    val variantUrls = ArrayList<String>(4)
+    // Master playlist: check top, secondary, and lowest variants (#EXT-X-STREAM-INF -> next non-comment line)
+    val variantUrls = ArrayList<String>(6)
     var nextLineIsVariant = false
     for (line in lines) {
       if (line.startsWith("#EXT-X-STREAM-INF", ignoreCase = true)) {
@@ -1532,8 +1572,14 @@ object YouTubeStreamResolver {
     }
     if (variantUrls.isNotEmpty()) {
       if (depth >= 2) return false
+      val variantCandidates =
+        listOfNotNull(
+          variantUrls.firstOrNull(),
+          variantUrls.getOrNull(1),
+          variantUrls.lastOrNull(),
+        ).distinct()
       val variantReachable =
-        variantUrls.take(2).any { variantUrl ->
+        variantCandidates.any { variantUrl ->
           verifyStreamReachable(
             url = variantUrl,
             headers = headers,
@@ -1868,7 +1914,31 @@ object YouTubeStreamResolver {
           .header("User-Agent", NetworkStreamResolver.BROWSER_USER_AGENT)
           .build()
       proxyClient.newCall(req).execute().use { resp ->
-        if (!resp.isSuccessful) return@use null
+        if (!resp.isSuccessful) {
+          val directLocalMuxed =
+            listOf(
+              "$base/latest_version?id=$videoId&itag=22&local=true" to "video/mp4",
+              "$base/latest_version?id=$videoId&itag=18&local=true" to "video/mp4",
+            ).filter { (url, _) -> url !in skipUrls }
+          return@use if (directLocalMuxed.isNotEmpty()) {
+            buildProxyCandidateList(
+              hlsUrl = null,
+              adaptiveVideos = emptyList(),
+              adaptiveAudios = emptyList(),
+              muxedVideos = directLocalMuxed,
+              originalUrl = originalUrl,
+              headers = browserHeaders,
+              title = fallbackTitle,
+              author = fallbackAuthor,
+              durationMs = fallbackDurationMs,
+              isLive = false,
+              captions = fallbackCaptions,
+              sourceTag = "INVIDIOUS:$base",
+            )
+          } else {
+            null
+          }
+        }
         val body = resp.body?.string()?.takeIf { it.isNotBlank() } ?: return@use null
         val json = JSONObject(body)
         val title = json.optString("title").trim().takeIf { it.isNotBlank() } ?: fallbackTitle

@@ -2468,6 +2468,270 @@ class NetworkStreamingEngineTest {
       Unit
     }
 
+  @Test
+  fun `YouTubeUrlParser parse extracts time_continue query parameter for watch and shorts urls`() {
+    val watchRef = YouTubeUrlParser.parse("https://www.youtube.com/watch?v=dQw4w9WgXcQ&time_continue=75")
+    assertNotNull(watchRef)
+    assertEquals("dQw4w9WgXcQ", watchRef!!.videoId)
+    assertEquals(75L, watchRef.startSeconds)
+
+    val shortsRef = YouTubeUrlParser.parse("https://www.youtube.com/shorts/dQw4w9WgXcQ?time_continue=12s")
+    assertNotNull(shortsRef)
+    assertEquals("dQw4w9WgXcQ", shortsRef!!.videoId)
+    assertEquals(12L, shortsRef.startSeconds)
+  }
+
+  @Test
+  fun `YouTubeStreamResolver verifyStreamReachable handles large HLS manifest over 150KB without truncating tail segment`() {
+    val largePlaylist =
+      buildString {
+        append("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:5\n")
+        // Create ~180 KB of valid HLS segments so tail segment sits beyond the old 128 KB limit
+        for (i in 0 until 2_200) {
+          append("#EXTINF:5.0,\n")
+          append("/seg/long_video_chunk_").append(i).append("_with_extra_query_token=abcdef0123456789abcdef.ts\n")
+        }
+        append("#EXT-X-ENDLIST\n")
+      }
+    assertTrue(largePlaylist.toByteArray().size > 150_000)
+
+    val fakeClient =
+      OkHttpClient.Builder()
+        .addInterceptor { chain ->
+          val req = chain.request()
+          val path = req.url.encodedPath
+          when {
+            path == "/large-long.m3u8" -> {
+              Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .header("Content-Type", "application/vnd.apple.mpegurl")
+                .body(largePlaylist.toResponseBody("application/vnd.apple.mpegurl".toMediaType()))
+                .build()
+            }
+            path.startsWith("/seg/long_video_chunk_") -> {
+              Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(200)
+                .message("OK")
+                .header("Content-Type", "video/mp2t")
+                .body(ByteArray(188) { 0x47.toByte() }.toResponseBody("video/mp2t".toMediaType()))
+                .build()
+            }
+            else -> {
+              Response.Builder()
+                .request(req)
+                .protocol(Protocol.HTTP_1_1)
+                .code(404)
+                .message("Not Found")
+                .body(ByteArray(0).toResponseBody(null))
+                .build()
+            }
+          }
+        }
+        .build()
+
+    assertTrue(
+      YouTubeStreamResolver.verifyStreamReachable(
+        url = "https://manifest.googlevideo.com/large-long.m3u8",
+        headers = emptyMap(),
+        isManifest = true,
+        client = fakeClient,
+      )
+    )
+  }
+
+  @Test
+  fun `YouTubeStreamResolver parsePlayerResponseJson builds 1080p to 720p to 480p software decoder ladder`() {
+    val root =
+      JSONObject().apply {
+        put("playabilityStatus", JSONObject().put("status", "OK"))
+        put(
+          "videoDetails",
+          JSONObject()
+            .put("title", "Full Length Movie")
+            .put("lengthSeconds", "5400")
+            .put("isLive", false),
+        )
+        put(
+          "streamingData",
+          JSONObject().apply {
+            put(
+              "adaptiveFormats",
+              JSONArray().apply {
+                put(
+                  JSONObject()
+                    .put("itag", 299)
+                    .put("url", "https://cdn.example.com/v1080p60.mp4")
+                    .put("mimeType", """video/mp4; codecs="avc1.64002a"""")
+                    .put("width", 1920)
+                    .put("height", 1080)
+                    .put("bitrate", 5_500_000)
+                )
+                put(
+                  JSONObject()
+                    .put("itag", 137)
+                    .put("url", "https://cdn.example.com/v1080p30.mp4")
+                    .put("mimeType", """video/mp4; codecs="avc1.640028"""")
+                    .put("width", 1920)
+                    .put("height", 1080)
+                    .put("bitrate", 3_500_000)
+                )
+                put(
+                  JSONObject()
+                    .put("itag", 136)
+                    .put("url", "https://cdn.example.com/v720p.mp4")
+                    .put("mimeType", """video/mp4; codecs="avc1.4d401f"""")
+                    .put("width", 1280)
+                    .put("height", 720)
+                    .put("bitrate", 2_000_000)
+                )
+                put(
+                  JSONObject()
+                    .put("itag", 135)
+                    .put("url", "https://cdn.example.com/v480p.mp4")
+                    .put("mimeType", """video/mp4; codecs="avc1.4d401e"""")
+                    .put("width", 854)
+                    .put("height", 480)
+                    .put("bitrate", 1_000_000)
+                )
+                put(
+                  JSONObject()
+                    .put("itag", 140)
+                    .put("url", "https://cdn.example.com/a140.m4a")
+                    .put("mimeType", """audio/mp4; codecs="mp4a.40.2"""")
+                    .put("audioChannels", 2)
+                    .put("bitrate", 128_000)
+                )
+              },
+            )
+          },
+        )
+      }
+
+    val parsed = YouTubeStreamResolver.parsePlayerResponseJson("LadderTest1", root)
+    assertEquals(
+      listOf(
+        "https://cdn.example.com/v1080p60.mp4",
+        "https://cdn.example.com/v720p.mp4",
+        "https://cdn.example.com/v480p.mp4",
+      ),
+      parsed.candidates.map { it.videoUrl },
+    )
+  }
+
+  @Test
+  fun `PlayerViewModel auto-recovers YouTube stream on strict SW decoder init failure using alternate client`(): Unit =
+    runBlocking {
+      try {
+        val ytItem =
+          VideoItem(
+            id = "yt_sw_decode_recover",
+            uri = "https://www.youtube.com/watch?v=swrecover01",
+            title = "YouTube SW Recovery",
+            folderName = "YouTube",
+            durationMs = 600_000L,
+            width = 1920,
+            height = 1080,
+            sizeBytes = 0L,
+            mimeType = "video/youtube",
+            sourceType = VideoSourceType.NETWORK_STREAM,
+            dateAddedMs = 1500L,
+          )
+        database.videoDao().upsertVideo(
+          com.example.database.entity.VideoEntity(
+            id = ytItem.id,
+            uri = ytItem.uri,
+            title = ytItem.title,
+            folderName = ytItem.folderName,
+            durationMs = ytItem.durationMs,
+            width = ytItem.width,
+            height = ytItem.height,
+            sizeBytes = ytItem.sizeBytes,
+            mimeType = ytItem.mimeType,
+            sourceType = ytItem.sourceType.name,
+            dateAddedMs = ytItem.dateAddedMs,
+          )
+        )
+
+        var resolveCount = 0
+        NetworkStreamResolver.youtubeRetryResolverOverrideForTest = { originalUrl, _, _ ->
+          resolveCount += 1
+          if (resolveCount == 1) {
+            ResolvedNetworkStream(
+              originalUrl = originalUrl,
+              resolvedUrl = "https://rr1.googlevideo.com/av1_high.mp4",
+              media3MimeType = null,
+              containerMimeType = "video/mp4",
+              resolvedTitle = "First SW Stream",
+              sourceTag = "ANDROID_VR:1.71.26",
+            )
+          } else {
+            ResolvedNetworkStream(
+              originalUrl = originalUrl,
+              resolvedUrl = "https://manifest.googlevideo.com/hls_recovery.m3u8",
+              media3MimeType = MimeTypes.APPLICATION_M3U8,
+              containerMimeType = MimeTypes.APPLICATION_M3U8,
+              resolvedTitle = "Recovered HLS SW Stream",
+              sourceTag = "IOS:20.10.4",
+            )
+          }
+        }
+
+        val playlistRepo =
+          PlaylistRepositoryImpl(
+            playlistDao = database.playlistDao(),
+            errorHandler = ErrorHandler(),
+            ioDispatcher = Dispatchers.Unconfined,
+          )
+        val vm =
+          PlayerViewModel(
+            playerManager = playerManager,
+            videoRepository = repository,
+            playlistRepository = playlistRepo,
+            settingsRepository = FakeStreamSettingsRepository(),
+            externalSubtitleDiscovery =
+              ExternalSubtitleDiscovery(context, database.externalSubtitleDao()),
+            savePlaybackProgressUseCase = SavePlaybackProgressUseCase(repository),
+            toggleFavoriteUseCase = ToggleFavoriteUseCase(repository),
+          )
+
+        vm.loadAndPlay(ytItem.id, playlistId = null, forceSoftwareDecoder = true)
+        awaitPlayerUiState(vm) { state ->
+          !state.isLoadingSource && state.playback.currentVideo?.id == ytItem.id
+        }
+
+        val swInitError =
+          PlaybackException(
+            "SW decoder init failed",
+            IllegalStateException("Simulated c2.android decoder init failure"),
+            PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+          )
+        // First SW decoder error triggers AuraPlayerManager's SurfaceView -> TextureView fallback
+        playerManager.dispatchPlayerErrorForTest(swInitError)
+        assertTrue(playerManager.state.value.hasAttemptedTextureFallbackForCurrentItem)
+
+        // Second SW decoder error after TextureView surfaces to PlayerViewModel for alternate YouTube client recovery
+        playerManager.dispatchPlayerErrorForTest(swInitError)
+
+        val recovered =
+          awaitPlayerUiState(vm) { state ->
+            !state.isLoadingSource &&
+              resolveCount >= 2 &&
+              state.playback.streamProtocolBadge == "YouTube • HLS"
+          }
+        assertNull(recovered.playback.playerError)
+        assertEquals(DecoderMode.SOFTWARE_FALLBACK, recovered.playback.decoderMode)
+        assertEquals("YouTube • HLS", recovered.playback.streamProtocolBadge)
+      } finally {
+        NetworkStreamResolver.youtubeRetryResolverOverrideForTest = null
+      }
+      Unit
+    }
+
   private class FakeStreamSettingsRepository : SettingsRepository {
     private val flow = MutableStateFlow(PlaybackSettings())
     override val settings: Flow<PlaybackSettings> = flow

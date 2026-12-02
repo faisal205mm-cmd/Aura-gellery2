@@ -352,7 +352,12 @@ constructor(
             droppedFramesCount = 0,
             firstFrameLatencyMs = 0L,
             capabilityWarning = assessment?.warningMessage,
-            hasAttemptedTextureFallbackForCurrentItem = false,
+            hasAttemptedTextureFallbackForCurrentItem =
+              if (activeItem?.id != null && activeItem.id == it.currentVideo?.id) {
+                it.hasAttemptedTextureFallbackForCurrentItem
+              } else {
+                false
+              },
             videoDiagnostics =
               it.videoDiagnostics.copy(
                 surfaceMode = it.surfaceMode,
@@ -528,6 +533,17 @@ constructor(
           snapshot.containerMimeType
             ?: itemMime?.takeIf { AviContainerInspector.isContainerMimeType(it) }
 
+        if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
+          val player = _exoPlayer
+          if (player != null) {
+            _state.update { it.copy(playerError = null, errorTitle = null, isBuffering = true) }
+            player.seekToDefaultPosition()
+            player.prepare()
+            player.playWhenReady = true
+            return
+          }
+        }
+
         val isStrictSwMode = codecSelector.preferSoftwareOnly && codecSelector.strictSoftwareOnly
         val isDecoderError =
           error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
@@ -546,7 +562,11 @@ constructor(
             error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
             error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
             error.errorCode == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE ||
+            error.errorCode == PlaybackException.ERROR_CODE_IO_INVALID_HTTP_CONTENT_TYPE ||
             error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED ||
+            error.errorCode == PlaybackException.ERROR_CODE_TIMEOUT ||
+            error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED ||
+            error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED ||
             (isStrictSwMode && isDecoderError)
 
         if (
@@ -568,6 +588,9 @@ constructor(
           val fallbackQueue = streamFallbackQueues[currentId]
           val nextStream = if (!fallbackQueue.isNullOrEmpty()) fallbackQueue.removeFirst() else null
           if (nextStream != null && nextStream.resolvedUrl.isNotBlank()) {
+            val resumePosMs =
+              (_exoPlayer?.currentPosition?.takeIf { it > 0L } ?: snapshot.currentPositionMs)
+                .coerceAtLeast(0L)
             AuraStreamHeaderRegistry.clear()
             applyResolvedStreamOverride(currentId, nextStream)
             updatePlaybackState {
@@ -577,7 +600,7 @@ constructor(
               )
             }
             logDiagnosticSnapshot("streamFallback:${nextStream.containerMimeType ?: "auto"}")
-            rebuildAndPrepareCurrentQueue(resumePosMs = snapshot.currentPositionMs)
+            rebuildAndPrepareCurrentQueue(resumePosMs = resumePosMs)
             return
           }
         }

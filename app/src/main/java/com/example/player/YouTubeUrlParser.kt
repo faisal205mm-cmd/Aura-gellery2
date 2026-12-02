@@ -121,7 +121,12 @@ object YouTubeUrlParser {
 
     var videoId: String? = null
     var startSeconds =
-      parseTimeSeconds(queryParams["t"] ?: queryParams["start"] ?: parseFragmentTime(uri.rawFragment))
+      parseTimeSeconds(
+        queryParams["t"]
+          ?: queryParams["start"]
+          ?: queryParams["time_continue"]
+          ?: parseFragmentTime(uri.rawFragment)
+      )
     val playlistId = queryParams["list"]?.takeIf { it.isNotBlank() }
 
     if (host == "youtu.be" || host == "www.youtu.be") {

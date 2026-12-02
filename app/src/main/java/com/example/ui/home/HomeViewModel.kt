@@ -237,7 +237,7 @@ constructor(
         if (
           currentVideo.sourceType == VideoSourceType.NETWORK_STREAM &&
             youTubePlayback.value == null &&
-            isAutoRecoverableStreamError(err.errorCode) &&
+            isAutoRecoverableStreamError(err.errorCode, isYouTubeStream) &&
             attemptsUsed < 3
         ) {
           autoRecoveryAttempts[currentVideo.id] = attemptsUsed + 1
@@ -260,17 +260,31 @@ constructor(
     }
   }
 
-  private fun isAutoRecoverableStreamError(errorCode: Int?): Boolean =
+  private fun isAutoRecoverableStreamError(
+    errorCode: Int?,
+    isYouTubeStream: Boolean = false,
+  ): Boolean =
     errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
       errorCode == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND ||
       errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
       errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
       errorCode == PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE ||
+      errorCode == PlaybackException.ERROR_CODE_IO_INVALID_HTTP_CONTENT_TYPE ||
       errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED ||
+      errorCode == PlaybackException.ERROR_CODE_TIMEOUT ||
+      errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW ||
       errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED ||
       errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED ||
       errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
-      errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED
+      errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
+      (isYouTubeStream &&
+        (errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
+          errorCode == PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED ||
+          errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
+          errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
+          errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES ||
+          errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED ||
+          errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED))
 
   fun onPermissionsUpdated() {
     viewModelScope.launch { mediaLibrarySyncManager.syncNowIfPermitted(force = true) }
