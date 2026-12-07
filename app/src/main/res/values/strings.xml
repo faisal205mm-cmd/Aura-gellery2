@@ -44,4 +44,11 @@
     <string name="action_downloaded_video">Saved</string>
     <string name="action_fullscreen">Fullscreen</string>
     <string name="action_close_player">Close player</string>
+    <string name="channel_videos_section">Channel Videos</string>
+    <string name="channel_video_count_single">1 video</string>
+    <string name="channel_video_count_plural">%1$d videos</string>
+    <string name="channel_now_playing">Now Playing</string>
+    <string name="channel_remaining_single">1 more video</string>
+    <string name="channel_remaining_plural">%1$d more videos</string>
+    <string name="action_clear_channel">Close channel</string>
 </resources>

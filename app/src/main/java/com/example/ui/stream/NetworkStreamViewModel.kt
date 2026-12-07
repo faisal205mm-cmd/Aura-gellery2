@@ -5,6 +5,9 @@ import androidx.lifecycle.viewModelScope
 import com.example.domain.model.VideoItem
 import com.example.domain.model.VideoSourceType
 import com.example.domain.repository.VideoRepository
+import com.example.player.ChannelFeedStore
+import com.example.player.ChannelResolutionOutcome
+import com.example.player.ChannelStreamResolver
 import com.example.player.NetworkStreamUrlValidator
 import com.example.player.StreamUrlValidationResult
 import com.example.utils.AppResult
@@ -34,6 +37,7 @@ class NetworkStreamViewModel
 @Inject
 constructor(
   private val videoRepository: VideoRepository,
+  private val channelFeedStore: ChannelFeedStore = ChannelFeedStore(),
 ) : ViewModel() {
 
   private data class DraftState(
@@ -94,6 +98,14 @@ constructor(
   }
 
   fun submitAndPlay(onStreamReady: (videoId: String) -> Unit) {
+    submitUrl(onStreamReady = onStreamReady, onChannelReady = {})
+  }
+
+  fun submitUrl(
+    onStreamReady: (videoId: String) -> Unit,
+    onChannelReady: (channelId: String) -> Unit,
+    onChannelFirstVideoReady: (videoId: String) -> Unit = {},
+  ) {
     val snapshot = draft.value
     when (val validation = NetworkStreamUrlValidator.validate(snapshot.urlInput)) {
       is StreamUrlValidationResult.Invalid -> {
@@ -104,6 +116,46 @@ constructor(
         viewModelScope.launch {
           draft.update { it.copy(isSubmitting = true, inlineError = null) }
           val customTitle = snapshot.titleInput.trim().takeIf { it.isNotEmpty() }
+
+          when (
+            val channelOutcome =
+              ChannelStreamResolver.resolveChannelOrPlaylist(validation.normalizedUrl, customTitle)
+          ) {
+            is ChannelResolutionOutcome.ChannelFound -> {
+              val feed = channelOutcome.feed
+              val firstVideo = feed.videos.firstOrNull()
+              val firstVideoId =
+                if (firstVideo != null) {
+                  when (
+                    val saved =
+                      videoRepository.addNetworkStream(firstVideo.streamOrPageUrl, firstVideo.title)
+                  ) {
+                    is AppResult.Success -> saved.data.id
+                    is AppResult.Error -> null
+                  }
+                } else {
+                  null
+                }
+              channelFeedStore.setChannelFeed(feed)
+              draft.value = DraftState(useSoftwareDecoder = snapshot.useSoftwareDecoder)
+              if (firstVideoId != null) {
+                onChannelFirstVideoReady(firstVideoId)
+              }
+              onChannelReady(feed.channelId)
+              return@launch
+            }
+            is ChannelResolutionOutcome.Failed -> {
+              draft.update {
+                it.copy(
+                  isSubmitting = false,
+                  inlineError = channelOutcome.reason,
+                )
+              }
+              return@launch
+            }
+            ChannelResolutionOutcome.NotAChannel -> Unit
+          }
+
           when (val result = videoRepository.addNetworkStream(validation.normalizedUrl, customTitle)) {
             is AppResult.Success -> {
               draft.value = DraftState(useSoftwareDecoder = snapshot.useSoftwareDecoder)

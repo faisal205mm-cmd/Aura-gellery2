@@ -68,6 +68,41 @@ object YouTubeUrlParser {
 
   fun isYouTubeUrl(rawUrl: String): Boolean = parse(rawUrl) != null
 
+  fun isYouTubeChannelOrPlaylistUrl(rawUrl: String): Boolean {
+    if (parse(rawUrl) != null) return false
+    val trimmed = rawUrl.trim()
+    if (trimmed.isEmpty() || trimmed.any { it.isWhitespace() }) return false
+    val withScheme =
+      if (!trimmed.contains("://") &&
+        (trimmed.contains("youtube.com", ignoreCase = true) ||
+          trimmed.contains("youtube-nocookie.com", ignoreCase = true))
+      ) {
+        "https://$trimmed"
+      } else {
+        trimmed
+      }
+    val uri = runCatching { URI(withScheme) }.getOrNull() ?: return false
+    val scheme = uri.scheme?.lowercase() ?: return false
+    if (scheme != "http" && scheme != "https") return false
+    val host = uri.host?.lowercase() ?: return false
+    if (host !in youtubeHosts || host.contains("youtu.be")) return false
+
+    val queryParams = parseQueryParams(uri.rawQuery)
+    val pathSegments =
+      uri.rawPath
+        ?.split('/')
+        ?.filter { it.isNotBlank() }
+        .orEmpty()
+    val first = pathSegments.firstOrNull()?.lowercase() ?: return false
+    return when {
+      first.startsWith("@") && first.length > 1 -> true
+      first in setOf("channel", "c", "user") && pathSegments.size >= 2 -> true
+      first == "playlist" && !queryParams["list"].isNullOrBlank() -> true
+      first == "feeds" && (!queryParams["channel_id"].isNullOrBlank() || !queryParams["playlist_id"].isNullOrBlank()) -> true
+      else -> false
+    }
+  }
+
   private val embeddedHttpUrlRegex =
     Regex("""https?://[^\s<>]+""", setOf(RegexOption.IGNORE_CASE))
 

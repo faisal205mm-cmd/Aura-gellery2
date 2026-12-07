@@ -79,6 +79,7 @@ fun NetworkStreamScreen(
   onNavigateBack: () -> Unit,
   onPlayStream: (videoId: String, useSoftwareDecoder: Boolean) -> Unit,
   modifier: Modifier = Modifier,
+  onOpenChannelOnHome: (channelId: String, firstVideoId: String?) -> Unit = { _, _ -> },
   viewModel: NetworkStreamViewModel = hiltViewModel(),
 ) {
   val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -158,7 +159,7 @@ fun NetworkStreamScreen(
                 value = uiState.urlInput,
                 onValueChange = viewModel::onUrlChanged,
                 label = { Text("Stream URL") },
-                placeholder = { Text("https://youtube.com/watch?v=... or stream.m3u8") },
+                placeholder = { Text("https://youtube.com/@channel, website channel, or video URL") },
                 leadingIcon = { Icon(Icons.Rounded.Link, contentDescription = null) },
                 trailingIcon = {
                   if (uiState.urlInput.isNotEmpty()) {
@@ -177,7 +178,7 @@ fun NetworkStreamScreen(
                       modifier = Modifier.testTag("network_url_error"),
                     )
                   } else {
-                    Text("Supports YouTube, MP4, MKV, AVI, FLV, HLS (.m3u8) & DASH (.mpd) URLs")
+                    Text("Supports YouTube videos/channels, website channels, MP4, MKV, HLS (.m3u8) & DASH (.mpd)")
                   }
                 },
                 singleLine = true,
@@ -245,7 +246,12 @@ fun NetworkStreamScreen(
                   KeyboardActions(
                     onDone = {
                       val preferSw = uiState.useSoftwareDecoder
-                      viewModel.submitAndPlay { videoId -> onPlayStream(videoId, preferSw) }
+                      var firstVideoId: String? = null
+                      viewModel.submitUrl(
+                        onStreamReady = { videoId -> onPlayStream(videoId, preferSw) },
+                        onChannelReady = { channelId -> onOpenChannelOnHome(channelId, firstVideoId) },
+                        onChannelFirstVideoReady = { id -> firstVideoId = id },
+                      )
                     }
                   ),
                 modifier = Modifier.fillMaxWidth().testTag("network_title_input"),
@@ -288,7 +294,12 @@ fun NetworkStreamScreen(
               Button(
                 onClick = {
                   val preferSw = uiState.useSoftwareDecoder
-                  viewModel.submitAndPlay { videoId -> onPlayStream(videoId, preferSw) }
+                  var firstVideoId: String? = null
+                  viewModel.submitUrl(
+                    onStreamReady = { videoId -> onPlayStream(videoId, preferSw) },
+                    onChannelReady = { channelId -> onOpenChannelOnHome(channelId, firstVideoId) },
+                    onChannelFirstVideoReady = { id -> firstVideoId = id },
+                  )
                 },
                 enabled = uiState.urlInput.isNotBlank() && !uiState.isSubmitting,
                 modifier =
@@ -339,6 +350,7 @@ fun NetworkStreamScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
               ) {
                 ProtocolCapabilityBadge("YouTube Videos")
+                ProtocolCapabilityBadge("Channels & Playlists")
                 ProtocolCapabilityBadge("FFmpeg SW Decoder")
                 ProtocolCapabilityBadge("HTTPS / TLS")
                 ProtocolCapabilityBadge("HTTP")

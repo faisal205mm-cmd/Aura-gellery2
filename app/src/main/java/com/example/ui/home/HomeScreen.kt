@@ -31,9 +31,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.AutoAwesome
@@ -47,10 +48,15 @@ import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Replay10
+import androidx.compose.material.icons.rounded.VideoLibrary
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -69,8 +75,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -87,6 +95,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.SubtitleView
+import coil.compose.AsyncImage
 import com.example.R
 import com.example.domain.model.AspectResizeMode
 import com.example.domain.model.PlaybackSettings
@@ -96,6 +105,8 @@ import com.example.media.MediaPermissionHelper
 import com.example.media.MediaPermissionLevel
 import com.example.media.StreamDownloadStatus
 import com.example.player.AuraPlayerManager
+import com.example.player.ChannelFeed
+import com.example.player.ChannelVideoItem
 import com.example.player.DecoderMode
 import com.example.player.PlaybackErrorClassifier
 import com.example.player.VideoSurfaceMode
@@ -209,16 +220,30 @@ fun HomeScreen(
   }
 
   val activeVideo = uiState.activeVideo
+  val channelFeed = uiState.channelFeed
   if (activeVideo == null) {
-    ClearedHomeEmptyState(
-      permissionLevel = uiState.permissionLevel,
-      isSyncing = uiState.isSyncingMediaStore,
-      onRequestPermission = {
-        permissionLauncher.launch(MediaPermissionHelper.requiredPermissions())
-      },
-      onOpenFolders = onOpenFolders,
-      modifier = modifier,
-    )
+    if (channelFeed != null) {
+      HomeChannelBrowserScreen(
+        feed = channelFeed,
+        isSyncing = uiState.isSyncingMediaStore,
+        onPlayVideo = { channelVideo ->
+          controlsVisible = true
+          viewModel.playChannelVideo(channelVideo)
+        },
+        onCloseChannel = viewModel::clearChannelFeed,
+        modifier = modifier,
+      )
+    } else {
+      ClearedHomeEmptyState(
+        permissionLevel = uiState.permissionLevel,
+        isSyncing = uiState.isSyncingMediaStore,
+        onRequestPermission = {
+          permissionLauncher.launch(MediaPermissionHelper.requiredPermissions())
+        },
+        onOpenFolders = onOpenFolders,
+        modifier = modifier,
+      )
+    }
     return
   }
 
@@ -658,148 +683,57 @@ fun HomeScreen(
         }
       }
 
-      // Details + YouTube-style Gemini AI icon + expandable Mini Gemini Chat Bar
-      val detailsScrollState = rememberScrollState()
+      // Details + Ask Gemini + Gallery Download + Mini Gemini Chat + Channel Video Queue
+      val detailsListState = rememberLazyListState()
       LaunchedEffect(uiState.isGeminiOpen, uiState.geminiMessages.size, uiState.geminiError) {
         if (uiState.isGeminiOpen) {
-          detailsScrollState.animateScrollTo(detailsScrollState.maxValue)
+          detailsListState.animateScrollToItem(1)
         }
       }
 
-      Column(
-        modifier =
-          Modifier.fillMaxWidth()
-            .weight(1f)
-            .imePadding()
-            .verticalScroll(detailsScrollState)
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+      LazyColumn(
+        state = detailsListState,
+        modifier = Modifier.fillMaxWidth().weight(1f).imePadding().testTag("home_inline_channel_list"),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
       ) {
-        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-          Text(
-            text = ytState?.resolvedTitle ?: activeVideo.title,
-            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-            color = MaterialTheme.colorScheme.onBackground,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.testTag("home_active_video_title"),
-          )
-
-          val resBadge =
-            if (isYouTubeMode) null
-            else Formatters.formatResolutionBadge(playback.videoWidth, playback.videoHeight)
-          val codecBadge =
-            if (isYouTubeMode) null
-            else playback.videoCodecMime?.let {
-              PlaybackErrorClassifier.formatCodecLabel(it, playback.videoCodecFourCc)
-            }
-          val decoderBadge =
-            if (isYouTubeMode) {
-              if (ytState?.fallbackToMobileWeb == true) "YouTube Web" else "YouTube IFrame"
-            } else if (playback.activeDecoderName != null) {
-              if (playback.decoderMode == DecoderMode.SOFTWARE_FALLBACK) "SW Decoder" else "HW Decoder"
-            } else null
-          val metaLine =
-            listOfNotNull(
-              activeVideo.folderName,
-              resBadge,
-              codecBadge,
-              decoderBadge,
-            ).joinToString(" • ")
-          if (metaLine.isNotEmpty()) {
+        item(key = "video_details") {
+          Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(
-              text = metaLine,
-              style = MaterialTheme.typography.bodySmall,
-              color = MaterialTheme.colorScheme.onSurfaceVariant,
-              maxLines = 1,
+              text = ytState?.resolvedTitle ?: activeVideo.title,
+              style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+              color = MaterialTheme.colorScheme.onBackground,
+              maxLines = 2,
               overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.testTag("home_active_video_title"),
             )
-          }
-        }
 
-        // Gemini AI Icon + Gallery Download button directly underneath the playing video
-        val geminiButtonContainer =
-          if (uiState.isGeminiOpen) MaterialTheme.colorScheme.primary
-          else MaterialTheme.colorScheme.primaryContainer
-        val geminiButtonContent =
-          if (uiState.isGeminiOpen) MaterialTheme.colorScheme.onPrimary
-          else MaterialTheme.colorScheme.onPrimaryContainer
-
-        Row(
-          modifier = Modifier.fillMaxWidth().testTag("home_player_actions_row"),
-          horizontalArrangement = Arrangement.spacedBy(10.dp),
-          verticalAlignment = Alignment.CenterVertically,
-        ) {
-          FilledTonalButton(
-            onClick = viewModel::toggleGeminiBar,
-            colors =
-              ButtonDefaults.filledTonalButtonColors(
-                containerColor = geminiButtonContainer,
-                contentColor = geminiButtonContent,
-              ),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-            modifier = Modifier.heightIn(min = 48.dp).testTag("home_gemini_button"),
-          ) {
-            Icon(
-              imageVector = Icons.Rounded.AutoAwesome,
-              contentDescription = stringResource(R.string.action_ask_gemini),
-              modifier = Modifier.size(18.dp),
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            Text(
-              text = stringResource(R.string.action_ask_gemini),
-              style = MaterialTheme.typography.labelLarge,
-            )
-          }
-
-          if (activeVideo.sourceType == VideoSourceType.NETWORK_STREAM) {
-            val dl = uiState.downloadState
-            val isDownloading = dl.status == StreamDownloadStatus.DOWNLOADING
-            val isCompleted = dl.status == StreamDownloadStatus.COMPLETED
-            val dlLabel =
-              when {
-                isDownloading && dl.progressPercent != null ->
-                  "${stringResource(R.string.action_downloading_video)} ${dl.progressPercent}%"
-                isDownloading -> stringResource(R.string.action_downloading_video)
-                isCompleted -> stringResource(R.string.action_downloaded_video)
-                else -> stringResource(R.string.action_download_video)
+            val resBadge =
+              if (isYouTubeMode) null
+              else Formatters.formatResolutionBadge(playback.videoWidth, playback.videoHeight)
+            val codecBadge =
+              if (isYouTubeMode) null
+              else playback.videoCodecMime?.let {
+                PlaybackErrorClassifier.formatCodecLabel(it, playback.videoCodecFourCc)
               }
-            val dlContainer =
-              if (isCompleted) MaterialTheme.colorScheme.tertiaryContainer
-              else MaterialTheme.colorScheme.secondaryContainer
-            val dlContent =
-              if (isCompleted) MaterialTheme.colorScheme.onTertiaryContainer
-              else MaterialTheme.colorScheme.onSecondaryContainer
-
-            FilledTonalButton(
-              onClick = viewModel::downloadActiveStreamToGallery,
-              enabled = !isDownloading,
-              colors =
-                ButtonDefaults.filledTonalButtonColors(
-                  containerColor = dlContainer,
-                  contentColor = dlContent,
-                ),
-              contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-              modifier = Modifier.heightIn(min = 48.dp).testTag("home_download_button"),
-            ) {
-              if (isDownloading) {
-                CircularProgressIndicator(
-                  modifier = Modifier.size(18.dp),
-                  strokeWidth = 2.dp,
-                  color = dlContent,
-                )
-              } else {
-                Icon(
-                  imageVector =
-                    if (isCompleted) Icons.Rounded.DownloadDone else Icons.Rounded.Download,
-                  contentDescription = stringResource(R.string.action_download_video),
-                  modifier = Modifier.size(18.dp),
-                )
-              }
-              Spacer(modifier = Modifier.width(8.dp))
+            val decoderBadge =
+              if (isYouTubeMode) {
+                if (ytState?.fallbackToMobileWeb == true) "YouTube Web" else "YouTube IFrame"
+              } else if (playback.activeDecoderName != null) {
+                if (playback.decoderMode == DecoderMode.SOFTWARE_FALLBACK) "SW Decoder" else "HW Decoder"
+              } else null
+            val metaLine =
+              listOfNotNull(
+                activeVideo.folderName,
+                resBadge,
+                codecBadge,
+                decoderBadge,
+              ).joinToString(" • ")
+            if (metaLine.isNotEmpty()) {
               Text(
-                text = dlLabel,
-                style = MaterialTheme.typography.labelLarge,
+                text = metaLine,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
               )
@@ -807,77 +741,491 @@ fun HomeScreen(
           }
         }
 
-        val dlMessage = uiState.downloadState.statusMessage
-        if (activeVideo.sourceType == VideoSourceType.NETWORK_STREAM && !dlMessage.isNullOrBlank()) {
-          val isError = uiState.downloadState.status == StreamDownloadStatus.FAILED
-          val bannerContainer =
-            if (isError) MaterialTheme.colorScheme.errorContainer
-            else MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f)
-          val bannerContent =
-            if (isError) MaterialTheme.colorScheme.onErrorContainer
-            else MaterialTheme.colorScheme.onSecondaryContainer
-          Surface(
-            color = bannerContainer,
-            contentColor = bannerContent,
-            shape = MaterialTheme.shapes.medium,
-            modifier = Modifier.fillMaxWidth().testTag("home_download_status_banner"),
-          ) {
+        item(key = "actions_and_gemini") {
+          Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            val geminiButtonContainer =
+              if (uiState.isGeminiOpen) MaterialTheme.colorScheme.primary
+              else MaterialTheme.colorScheme.primaryContainer
+            val geminiButtonContent =
+              if (uiState.isGeminiOpen) MaterialTheme.colorScheme.onPrimary
+              else MaterialTheme.colorScheme.onPrimaryContainer
+
             Row(
-              modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+              modifier = Modifier.fillMaxWidth().testTag("home_player_actions_row"),
+              horizontalArrangement = Arrangement.spacedBy(10.dp),
               verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-              Text(
-                text = dlMessage,
-                style = MaterialTheme.typography.bodySmall,
-                color = bannerContent,
-                modifier = Modifier.weight(1f),
-              )
-              if (uiState.downloadState.status != StreamDownloadStatus.DOWNLOADING) {
-                IconButton(
-                  onClick = viewModel::dismissDownloadFeedback,
-                  modifier = Modifier.minimumInteractiveComponentSize().size(36.dp),
+              FilledTonalButton(
+                onClick = viewModel::toggleGeminiBar,
+                colors =
+                  ButtonDefaults.filledTonalButtonColors(
+                    containerColor = geminiButtonContainer,
+                    contentColor = geminiButtonContent,
+                  ),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                modifier = Modifier.heightIn(min = 48.dp).testTag("home_gemini_button"),
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.AutoAwesome,
+                  contentDescription = stringResource(R.string.action_ask_gemini),
+                  modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                  text = stringResource(R.string.action_ask_gemini),
+                  style = MaterialTheme.typography.labelLarge,
+                )
+              }
+
+              if (activeVideo.sourceType == VideoSourceType.NETWORK_STREAM) {
+                val dl = uiState.downloadState
+                val isDownloading = dl.status == StreamDownloadStatus.DOWNLOADING
+                val isCompleted = dl.status == StreamDownloadStatus.COMPLETED
+                val dlLabel =
+                  when {
+                    isDownloading && dl.progressPercent != null ->
+                      "${stringResource(R.string.action_downloading_video)} ${dl.progressPercent}%"
+                    isDownloading -> stringResource(R.string.action_downloading_video)
+                    isCompleted -> stringResource(R.string.action_downloaded_video)
+                    else -> stringResource(R.string.action_download_video)
+                  }
+                val dlContainer =
+                  if (isCompleted) MaterialTheme.colorScheme.tertiaryContainer
+                  else MaterialTheme.colorScheme.secondaryContainer
+                val dlContent =
+                  if (isCompleted) MaterialTheme.colorScheme.onTertiaryContainer
+                  else MaterialTheme.colorScheme.onSecondaryContainer
+
+                FilledTonalButton(
+                  onClick = viewModel::downloadActiveStreamToGallery,
+                  enabled = !isDownloading,
+                  colors =
+                    ButtonDefaults.filledTonalButtonColors(
+                      containerColor = dlContainer,
+                      contentColor = dlContent,
+                    ),
+                  contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                  modifier = Modifier.heightIn(min = 48.dp).testTag("home_download_button"),
                 ) {
-                  Icon(
-                    imageVector = Icons.Rounded.Close,
-                    contentDescription = stringResource(R.string.action_dismiss),
-                    modifier = Modifier.size(16.dp),
+                  if (isDownloading) {
+                    CircularProgressIndicator(
+                      modifier = Modifier.size(18.dp),
+                      strokeWidth = 2.dp,
+                      color = dlContent,
+                    )
+                  } else {
+                    Icon(
+                      imageVector =
+                        if (isCompleted) Icons.Rounded.DownloadDone else Icons.Rounded.Download,
+                      contentDescription = stringResource(R.string.action_download_video),
+                      modifier = Modifier.size(18.dp),
+                    )
+                  }
+                  Spacer(modifier = Modifier.width(8.dp))
+                  Text(
+                    text = dlLabel,
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                   )
                 }
               }
             }
+
+            val dlMessage = uiState.downloadState.statusMessage
+            if (activeVideo.sourceType == VideoSourceType.NETWORK_STREAM && !dlMessage.isNullOrBlank()) {
+              val isError = uiState.downloadState.status == StreamDownloadStatus.FAILED
+              val bannerContainer =
+                if (isError) MaterialTheme.colorScheme.errorContainer
+                else MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f)
+              val bannerContent =
+                if (isError) MaterialTheme.colorScheme.onErrorContainer
+                else MaterialTheme.colorScheme.onSecondaryContainer
+              Surface(
+                color = bannerContainer,
+                contentColor = bannerContent,
+                shape = MaterialTheme.shapes.medium,
+                modifier = Modifier.fillMaxWidth().testTag("home_download_status_banner"),
+              ) {
+                Row(
+                  modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                  Text(
+                    text = dlMessage,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = bannerContent,
+                    modifier = Modifier.weight(1f),
+                  )
+                  if (uiState.downloadState.status != StreamDownloadStatus.DOWNLOADING) {
+                    IconButton(
+                      onClick = viewModel::dismissDownloadFeedback,
+                      modifier = Modifier.minimumInteractiveComponentSize().size(36.dp),
+                    ) {
+                      Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = stringResource(R.string.action_dismiss),
+                        modifier = Modifier.size(16.dp),
+                      )
+                    }
+                  }
+                }
+              }
+            }
+
+            AnimatedVisibility(
+              visible = uiState.isGeminiOpen,
+              enter = expandVertically() + fadeIn(),
+              exit = shrinkVertically() + fadeOut(),
+            ) {
+              GeminiMiniChatPanel(
+                messages = uiState.geminiMessages,
+                isStreaming = uiState.isGeminiStreaming,
+                errorMessage = uiState.geminiError,
+                currentPositionMs = ytState?.currentPositionMs ?: playback.currentPositionMs,
+                hasVideoContext = true,
+                activeProvider = uiState.activeAiProvider,
+                activeProviderLabel = uiState.activeAiLabel,
+                configuredProviders = uiState.configuredAiProviders,
+                canRetry = uiState.canRetryGemini,
+                onSelectProvider = viewModel::selectAiProvider,
+                onUseBuiltInGemini = viewModel::switchToBuiltInGeminiAndRetry,
+                onRetryLastQuestion = viewModel::retryLastGeminiQuestion,
+                onDismissError = viewModel::dismissGeminiError,
+                onOpenApiSettings = onOpenSettings,
+                onSendQuestion = viewModel::sendGeminiQuestion,
+                onClearChat = viewModel::clearGeminiChat,
+                onClose = viewModel::closeGeminiBar,
+              )
+            }
           }
         }
 
-        // YouTube-style Mini Gemini Chat Bar right below the Gemini AI icon
-        AnimatedVisibility(
-          visible = uiState.isGeminiOpen,
-          enter = expandVertically() + fadeIn(),
-          exit = shrinkVertically() + fadeOut(),
-        ) {
-          GeminiMiniChatPanel(
-            messages = uiState.geminiMessages,
-            isStreaming = uiState.isGeminiStreaming,
-            errorMessage = uiState.geminiError,
-            currentPositionMs = ytState?.currentPositionMs ?: playback.currentPositionMs,
-            hasVideoContext = true,
-            activeProvider = uiState.activeAiProvider,
-            activeProviderLabel = uiState.activeAiLabel,
-            configuredProviders = uiState.configuredAiProviders,
-            canRetry = uiState.canRetryGemini,
-            onSelectProvider = viewModel::selectAiProvider,
-            onUseBuiltInGemini = viewModel::switchToBuiltInGeminiAndRetry,
-            onRetryLastQuestion = viewModel::retryLastGeminiQuestion,
-            onDismissError = viewModel::dismissGeminiError,
-            onOpenApiSettings = onOpenSettings,
-            onSendQuestion = viewModel::sendGeminiQuestion,
-            onClearChat = viewModel::clearGeminiChat,
-            onClose = viewModel::closeGeminiBar,
-          )
+        if (channelFeed != null) {
+          val remainingVideos =
+            channelFeed.videos.filterNot { candidate ->
+              isChannelVideoCurrentlyPlaying(activeVideo.uri, candidate.streamOrPageUrl)
+            }
+          val displayVideos = remainingVideos.ifEmpty { channelFeed.videos }
+          item(key = "channel_section_header") {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+              HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+              HomeInlineChannelHeader(
+                feed = channelFeed,
+                remainingCount = remainingVideos.size,
+                onCloseChannel = viewModel::clearChannelFeed,
+              )
+            }
+          }
+          items(
+            items = displayVideos,
+            key = { channelVideo -> "inline_channel_${channelVideo.id}" },
+          ) { channelVideo ->
+            ChannelVideoCard(
+              video = channelVideo,
+              isPlayingNow =
+                isChannelVideoCurrentlyPlaying(activeVideo.uri, channelVideo.streamOrPageUrl),
+              onClick = {
+                controlsVisible = true
+                viewModel.playChannelVideo(channelVideo)
+              },
+              modifier = Modifier.testTag("home_channel_video_${channelVideo.id}"),
+            )
+          }
         }
       }
     }
   }
+}
+
+@Composable
+private fun HomeChannelBrowserScreen(
+  feed: ChannelFeed,
+  isSyncing: Boolean,
+  onPlayVideo: (ChannelVideoItem) -> Unit,
+  onCloseChannel: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val countLabel =
+    if (feed.videos.size == 1) stringResource(R.string.channel_video_count_single)
+    else stringResource(R.string.channel_video_count_plural, feed.videos.size)
+
+  Column(
+    modifier =
+      modifier
+        .fillMaxSize()
+        .background(MaterialTheme.colorScheme.background)
+        .statusBarsPadding()
+        .testTag("home_channel_browser_root")
+  ) {
+    if (isSyncing) {
+      LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+    }
+    LazyColumn(
+      modifier = Modifier.fillMaxSize().testTag("home_channel_browser_list"),
+      contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+      verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+      item(key = "channel_header") {
+        ElevatedCard(
+          shape = MaterialTheme.shapes.large,
+          colors =
+            CardDefaults.elevatedCardColors(
+              containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+            ),
+          modifier = Modifier.fillMaxWidth().testTag("home_channel_header"),
+        ) {
+          Row(
+            modifier = Modifier.fillMaxWidth().padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+          ) {
+            Surface(
+              shape = MaterialTheme.shapes.medium,
+              color = MaterialTheme.colorScheme.primaryContainer,
+              contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+              modifier = Modifier.size(46.dp),
+            ) {
+              Box(contentAlignment = Alignment.Center) {
+                Icon(
+                  imageVector = Icons.Rounded.VideoLibrary,
+                  contentDescription = null,
+                )
+              }
+            }
+            Column(
+              modifier = Modifier.weight(1f),
+              verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+              Text(
+                text = feed.channelTitle,
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+              )
+              Text(
+                text = listOf(feed.sourceBadge, feed.sourceHost, countLabel).joinToString(" • "),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+              )
+            }
+            IconButton(
+              onClick = onCloseChannel,
+              modifier =
+                Modifier.minimumInteractiveComponentSize().testTag("home_channel_close_button"),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.Close,
+                contentDescription = stringResource(R.string.action_clear_channel),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+              )
+            }
+          }
+        }
+      }
+
+      item(key = "channel_section_title") {
+        Text(
+          text = stringResource(R.string.channel_videos_section),
+          style = MaterialTheme.typography.labelLarge,
+          color = MaterialTheme.colorScheme.primary,
+          modifier = Modifier.padding(top = 4.dp),
+        )
+      }
+
+      items(
+        items = feed.videos,
+        key = { video -> video.id },
+      ) { channelVideo ->
+        ChannelVideoCard(
+          video = channelVideo,
+          isPlayingNow = false,
+          onClick = { onPlayVideo(channelVideo) },
+          modifier = Modifier.testTag("home_channel_video_${channelVideo.id}"),
+        )
+      }
+    }
+  }
+}
+
+@Composable
+private fun HomeInlineChannelHeader(
+  feed: ChannelFeed,
+  remainingCount: Int,
+  onCloseChannel: () -> Unit,
+) {
+  val countLabel =
+    when {
+      remainingCount == 1 -> stringResource(R.string.channel_remaining_single)
+      remainingCount > 1 -> stringResource(R.string.channel_remaining_plural, remainingCount)
+      feed.videos.size == 1 -> stringResource(R.string.channel_video_count_single)
+      else -> stringResource(R.string.channel_video_count_plural, feed.videos.size)
+    }
+  Row(
+    modifier = Modifier.fillMaxWidth().testTag("home_inline_channel_header"),
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(10.dp),
+  ) {
+    Column(
+      modifier = Modifier.weight(1f),
+      verticalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+      Text(
+        text = feed.channelTitle,
+        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+        color = MaterialTheme.colorScheme.onBackground,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+      Text(
+        text = listOf(feed.sourceBadge, countLabel).joinToString(" • "),
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+      )
+    }
+    IconButton(
+      onClick = onCloseChannel,
+      modifier =
+        Modifier.minimumInteractiveComponentSize().testTag("home_inline_channel_close_button"),
+    ) {
+      Icon(
+        imageVector = Icons.Rounded.Close,
+        contentDescription = stringResource(R.string.action_clear_channel),
+        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+      )
+    }
+  }
+}
+
+@Composable
+private fun ChannelVideoCard(
+  video: ChannelVideoItem,
+  isPlayingNow: Boolean,
+  onClick: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val containerColor =
+    if (isPlayingNow) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+    else MaterialTheme.colorScheme.surfaceContainerLow
+  val border =
+    if (isPlayingNow) BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.65f))
+    else null
+
+  Card(
+    onClick = onClick,
+    shape = MaterialTheme.shapes.large,
+    colors = CardDefaults.cardColors(containerColor = containerColor),
+    border = border,
+    modifier = modifier.fillMaxWidth(),
+  ) {
+    Row(
+      modifier = Modifier.fillMaxWidth().padding(10.dp),
+      horizontalArrangement = Arrangement.spacedBy(12.dp),
+      verticalAlignment = Alignment.CenterVertically,
+    ) {
+      Box(
+        modifier =
+          Modifier.width(136.dp)
+            .aspectRatio(16f / 9f)
+            .clip(MaterialTheme.shapes.medium)
+            .background(CinemaPlayerBackdrop),
+        contentAlignment = Alignment.Center,
+      ) {
+        Icon(
+          imageVector = Icons.Rounded.PlayArrow,
+          contentDescription = null,
+          tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+          modifier = Modifier.size(28.dp),
+        )
+        if (!video.thumbnailUrl.isNullOrBlank()) {
+          AsyncImage(
+            model = video.thumbnailUrl,
+            contentDescription = video.title,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize(),
+          )
+        }
+        val badgeText =
+          if (isPlayingNow) stringResource(R.string.channel_now_playing)
+          else video.durationText
+        if (!badgeText.isNullOrBlank()) {
+          Surface(
+            color = CinemaHudScrim,
+            contentColor = MaterialTheme.colorScheme.onPrimary,
+            shape = MaterialTheme.shapes.extraSmall,
+            modifier = Modifier.align(Alignment.BottomEnd).padding(5.dp),
+          ) {
+            Text(
+              text = badgeText,
+              style = MaterialTheme.typography.labelSmall,
+              color = Color.White,
+              modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+            )
+          }
+        }
+      }
+
+      Column(
+        modifier = Modifier.weight(1f),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+      ) {
+        Text(
+          text = video.title,
+          style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+          color = MaterialTheme.colorScheme.onSurface,
+          maxLines = 2,
+          overflow = TextOverflow.Ellipsis,
+        )
+        val metaLine =
+          listOfNotNull(
+            video.channelName.takeIf { it.isNotBlank() },
+            video.metaText?.takeIf { it.isNotBlank() },
+          )
+            .distinct()
+            .joinToString(" • ")
+        if (metaLine.isNotEmpty()) {
+          Text(
+            text = metaLine,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+          )
+        }
+        if (isPlayingNow) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.PlayArrow,
+              contentDescription = null,
+              tint = MaterialTheme.colorScheme.primary,
+              modifier = Modifier.size(15.dp),
+            )
+            Text(
+              text = stringResource(R.string.channel_now_playing),
+              style = MaterialTheme.typography.labelSmall,
+              color = MaterialTheme.colorScheme.primary,
+            )
+          }
+        }
+      }
+    }
+  }
+}
+
+private fun isChannelVideoCurrentlyPlaying(activeUri: String, candidateUrl: String): Boolean {
+  if (activeUri == candidateUrl) return true
+  val activeYt = YouTubeUrlParser.parse(activeUri)?.videoId
+  val candidateYt = YouTubeUrlParser.parse(candidateUrl)?.videoId
+  return activeYt != null && activeYt == candidateYt
 }
 
 @Composable

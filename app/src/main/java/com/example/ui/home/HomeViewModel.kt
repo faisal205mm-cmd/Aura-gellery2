@@ -36,6 +36,9 @@ import com.example.media.StreamDownloadState
 import com.example.media.StreamDownloadStatus
 import com.example.media.StreamGalleryDownloader
 import com.example.player.AuraPlayerManager
+import com.example.player.ChannelFeed
+import com.example.player.ChannelFeedStore
+import com.example.player.ChannelVideoItem
 import com.example.player.ExternalSubtitleDiscovery
 import com.example.player.NetworkStreamResolver
 import com.example.player.PlayerPlaybackState
@@ -45,6 +48,7 @@ import com.example.player.VideoSurfaceMode
 import com.example.player.YouTubePlaybackState
 import com.example.player.YouTubeUrlParser
 import com.example.ui.HomePlaybackRequest
+import com.example.utils.AppResult
 import dagger.hilt.android.lifecycle.HiltViewModel
 import javax.inject.Inject
 import kotlin.math.abs
@@ -105,6 +109,7 @@ data class HomeUiState(
   val configuredAiProviders: List<AiProvider> = listOf(AiProvider.GEMINI),
   val youTubePlayback: YouTubePlaybackState? = null,
   val downloadState: StreamDownloadState = StreamDownloadState(),
+  val channelFeed: ChannelFeed? = null,
 )
 
 @HiltViewModel
@@ -123,6 +128,7 @@ constructor(
   private val videoAiAssistant: VideoAiAssistant,
   private val aiProviderConfigRepository: AiProviderConfigRepository,
   private val streamGalleryDownloader: StreamGalleryDownloader,
+  private val channelFeedStore: ChannelFeedStore = ChannelFeedStore(),
 ) : ViewModel() {
 
   private val hasHomeSession = MutableStateFlow(false)
@@ -180,7 +186,13 @@ constructor(
     }
 
   val uiState: StateFlow<HomeUiState> =
-    combine(coreMediaFlow, auxFlow, youTubePlayback, downloadState) { core, aux, yt, dl ->
+    combine(
+      coreMediaFlow,
+      auxFlow,
+      youTubePlayback,
+      downloadState,
+      channelFeedStore.activeChannelFeed,
+    ) { core, aux, yt, dl, channel ->
       val currentPlaybackVideo = core.playback.currentVideo
       val resolvedActiveVideo =
         when {
@@ -211,6 +223,7 @@ constructor(
         configuredAiProviders = aux.aiConfig.configuredProviders(),
         youTubePlayback = yt,
         downloadState = activeDownloadState,
+        channelFeed = channel,
       )
     }
       .stateIn(
@@ -555,6 +568,26 @@ constructor(
         isLoadingSource.value = false
       }
     }
+  }
+
+  fun playChannelVideo(channelVideo: ChannelVideoItem) {
+    viewModelScope.launch {
+      when (
+        val result =
+          videoRepository.addNetworkStream(channelVideo.streamOrPageUrl, channelVideo.title)
+      ) {
+        is AppResult.Success -> {
+          loadVideoForHome(HomePlaybackRequest(videoId = result.data.id))
+        }
+        is AppResult.Error -> {
+          subtitleFeedbackMessage.value = result.error.message
+        }
+      }
+    }
+  }
+
+  fun clearChannelFeed() {
+    channelFeedStore.clearChannelFeed()
   }
 
   fun closeActiveVideo() {

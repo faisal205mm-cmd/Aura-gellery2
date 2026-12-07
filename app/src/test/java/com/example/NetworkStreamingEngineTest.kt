@@ -36,6 +36,11 @@ import com.example.player.AuraHeaderAwareHttpDataSourceFactory
 import com.example.player.AuraMediaCodecSelector
 import com.example.player.AuraPlayerManager
 import com.example.player.AuraStreamHeaderRegistry
+import com.example.player.ChannelFeed
+import com.example.player.ChannelFeedStore
+import com.example.player.ChannelResolutionOutcome
+import com.example.player.ChannelStreamResolver
+import com.example.player.ChannelVideoItem
 import com.example.player.DecoderMode
 import com.example.player.ExternalSubtitleDiscovery
 import com.example.player.NetworkStreamResolver
@@ -46,6 +51,7 @@ import com.example.player.ResolvedNetworkStream
 import com.example.player.StreamProtocol
 import com.example.player.StreamUrlValidationResult
 import com.example.player.TrackInspector
+import com.example.player.YouTubeChannelExtractor
 import com.example.player.YouTubeStreamResolver
 import com.example.player.YouTubeUrlParser
 import com.example.ui.player.PlayerViewModel
@@ -2728,6 +2734,497 @@ class NetworkStreamingEngineTest {
         assertEquals("YouTube • HLS", recovered.playback.streamProtocolBadge)
       } finally {
         NetworkStreamResolver.youtubeRetryResolverOverrideForTest = null
+      }
+      Unit
+    }
+
+  @Test
+  fun `YouTubeUrlParser detects channels handles playlists and feeds while excluding single videos`() {
+    assertTrue(YouTubeUrlParser.isYouTubeChannelOrPlaylistUrl("https://www.youtube.com/@mkbhd"))
+    assertTrue(YouTubeUrlParser.isYouTubeChannelOrPlaylistUrl("https://www.youtube.com/@mkbhd/shorts"))
+    assertTrue(YouTubeUrlParser.isYouTubeChannelOrPlaylistUrl("https://www.youtube.com/channel/UCBJycsmduvYEL83R_U4JriQ"))
+    assertTrue(YouTubeUrlParser.isYouTubeChannelOrPlaylistUrl("https://www.youtube.com/c/GoogleDevelopers/videos"))
+    assertTrue(YouTubeUrlParser.isYouTubeChannelOrPlaylistUrl("https://www.youtube.com/user/Google"))
+    assertTrue(YouTubeUrlParser.isYouTubeChannelOrPlaylistUrl("https://www.youtube.com/playlist?list=PL123456"))
+    assertTrue(YouTubeUrlParser.isYouTubeChannelOrPlaylistUrl("https://www.youtube.com/feeds/videos.xml?channel_id=UCBJycsmduvYEL83R_U4JriQ"))
+
+    assertFalse(YouTubeUrlParser.isYouTubeChannelOrPlaylistUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
+    assertFalse(YouTubeUrlParser.isYouTubeChannelOrPlaylistUrl("https://www.youtube.com/shorts/abcDEF12345"))
+    assertFalse(YouTubeUrlParser.isYouTubeChannelOrPlaylistUrl("https://youtu.be/dQw4w9WgXcQ"))
+    assertFalse(YouTubeUrlParser.isYouTubeChannelOrPlaylistUrl("https://vimeo.com/channels/staffpicks"))
+  }
+
+  @Test
+  fun `YouTubeChannelExtractor parses channel videos Shorts and Atom XML feeds accurately`() {
+    val initialData =
+      JSONObject().apply {
+        put(
+          "metadata",
+          JSONObject().put(
+            "channelMetadataRenderer",
+            JSONObject()
+              .put("title", "Aura Creator Hub")
+              .put("externalId", "UC_AURA_123456789012"),
+          ),
+        )
+        put(
+          "contents",
+          JSONObject().put(
+            "twoColumnBrowseResultsRenderer",
+            JSONArray().apply {
+              put(
+                JSONObject().put(
+                  "gridVideoRenderer",
+                  JSONObject()
+                    .put("videoId", "vidLong0001")
+                    .put("title", JSONObject().put("simpleText", "Android Architecture Deep Dive"))
+                    .put("lengthText", JSONObject().put("simpleText", "12:34"))
+                    .put("shortViewCountText", JSONObject().put("simpleText", "45K views"))
+                    .put("publishedTimeText", JSONObject().put("simpleText", "2 days ago")),
+                )
+              )
+              put(
+                JSONObject().put(
+                  "reelItemRenderer",
+                  JSONObject()
+                    .put("videoId", "vidShort002")
+                    .put("headline", JSONObject().put("simpleText", "Compose Trick Short"))
+                    .put("lengthSeconds", "42"),
+                )
+              )
+            },
+          ),
+        )
+      }
+
+    val parsed =
+      YouTubeChannelExtractor.extractYouTubeChannelFromInitialData(
+        initialData = initialData,
+        fallbackChannelTitle = null,
+        channelUrl = "https://www.youtube.com/@auracreator",
+      )
+    assertEquals("Aura Creator Hub", parsed.channelTitle)
+    assertEquals("UC_AURA_123456789012", parsed.channelId)
+    assertEquals(2, parsed.videos.size)
+    assertEquals("https://www.youtube.com/watch?v=vidLong0001", parsed.videos[0].streamOrPageUrl)
+    assertEquals("12:34", parsed.videos[0].durationText)
+    assertEquals("https://www.youtube.com/shorts/vidShort002", parsed.videos[1].streamOrPageUrl)
+
+    val atomXml =
+      """
+      <?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns:yt="http://www.youtube.com/xml/schemas/2015" xmlns:media="http://search.yahoo.com/mrss/">
+        <yt:channelId>UC_RSS_987654321098</yt:channelId>
+        <title>Aura RSS Channel</title>
+        <entry>
+          <yt:videoId>rssVid00001</yt:videoId>
+          <title>Episode One</title>
+          <published>2026-01-10T10:00:00+00:00</published>
+          <media:thumbnail url="https://i.ytimg.com/vi/rssVid00001/hqdefault.jpg"/>
+        </entry>
+      </feed>
+      """.trimIndent()
+    val atomFeed =
+      YouTubeChannelExtractor.parseYouTubeAtomFeed(
+        xml = atomXml,
+        fallbackChannelTitle = null,
+        channelUrl = "https://www.youtube.com/feeds/videos.xml?channel_id=UC_RSS_987654321098",
+      )
+    assertNotNull(atomFeed)
+    assertEquals("Aura RSS Channel", atomFeed?.channelTitle)
+    assertEquals(1, atomFeed?.videos?.size)
+    assertEquals("https://www.youtube.com/watch?v=rssVid00001", atomFeed?.videos?.first()?.streamOrPageUrl)
+  }
+
+  @Test
+  fun `ChannelStreamResolver resolves website HTML5 channels RSS feeds and skips single videos`() =
+    runBlocking {
+      val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
+      val port = server.localPort
+      val acceptThread =
+        thread(start = true, isDaemon = true) {
+          while (!server.isClosed) {
+            val socket = runCatching { server.accept() }.getOrNull() ?: break
+            runCatching {
+              socket.use { s ->
+                val reader = BufferedReader(InputStreamReader(s.getInputStream()))
+                val requestLine = reader.readLine().orEmpty()
+                while (true) {
+                  val headerLine = reader.readLine() ?: break
+                  if (headerLine.isEmpty()) break
+                }
+                val path = requestLine.split(" ").getOrNull(1).orEmpty()
+                val out = s.getOutputStream()
+                when (path) {
+                  "/channel/creators" -> {
+                    val html =
+                      """
+                      <!doctype html>
+                      <html>
+                        <head><title>Indie Cinema Channel</title></head>
+                        <body>
+                          <article class="video-card">
+                            <a href="/watch/ep1.mp4" title="Mountain Sunrise">
+                              <img src="/thumbs/ep1.jpg" />
+                              <span class="duration">04:15</span>
+                            </a>
+                          </article>
+                          <article class="video-card">
+                            <a href="/videos/ep2.m3u8" title="Ocean Waves">
+                              <img src="/thumbs/ep2.jpg" />
+                              <span class="duration">08:40</span>
+                            </a>
+                          </article>
+                        </body>
+                      </html>
+                      """.trimIndent()
+                    out.write(
+                      "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${html.toByteArray().size}\r\nConnection: close\r\n\r\n$html"
+                        .toByteArray()
+                    )
+                  }
+                  "/feed.xml" -> {
+                    val rss =
+                      """
+                      <?xml version="1.0" encoding="UTF-8"?>
+                      <rss version="2.0">
+                        <channel>
+                          <title>Podcast Video Feed</title>
+                          <item>
+                            <title>Studio Tour</title>
+                            <enclosure url="http://127.0.0.1:$port/media/tour.mp4" type="video/mp4" />
+                            <pubDate>Tue, 10 Feb 2026 09:00:00 GMT</pubDate>
+                          </item>
+                          <item>
+                            <title>Behind The Scenes</title>
+                            <enclosure url="http://127.0.0.1:$port/media/bts.mp4" type="video/mp4" />
+                          </item>
+                        </channel>
+                      </rss>
+                      """.trimIndent()
+                    out.write(
+                      "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nContent-Length: ${rss.toByteArray().size}\r\nConnection: close\r\n\r\n$rss"
+                        .toByteArray()
+                    )
+                  }
+                  "/single-video" -> {
+                    val singleHtml =
+                      """
+                      <!doctype html>
+                      <html>
+                        <head>
+                          <title>Solo Watch Page</title>
+                          <meta property="og:video" content="http://127.0.0.1:$port/media/solo.mp4" />
+                        </head>
+                        <body><video src="/media/solo.mp4"></video></body>
+                      </html>
+                      """.trimIndent()
+                    out.write(
+                      "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: ${singleHtml.toByteArray().size}\r\nConnection: close\r\n\r\n$singleHtml"
+                        .toByteArray()
+                    )
+                  }
+                  else -> {
+                    out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                  }
+                }
+                out.flush()
+              }
+            }
+          }
+        }
+
+      try {
+        val htmlOutcome = ChannelStreamResolver.resolveChannelOrPlaylist("http://127.0.0.1:$port/channel/creators")
+        assertTrue(htmlOutcome is ChannelResolutionOutcome.ChannelFound)
+        val htmlFeed = (htmlOutcome as ChannelResolutionOutcome.ChannelFound).feed
+        assertEquals("Indie Cinema Channel", htmlFeed.channelTitle)
+        assertEquals(2, htmlFeed.videos.size)
+        assertEquals("http://127.0.0.1:$port/watch/ep1.mp4", htmlFeed.videos[0].streamOrPageUrl)
+        assertEquals("Mountain Sunrise", htmlFeed.videos[0].title)
+        assertEquals("http://127.0.0.1:$port/videos/ep2.m3u8", htmlFeed.videos[1].streamOrPageUrl)
+
+        val rssOutcome = ChannelStreamResolver.resolveChannelOrPlaylist("http://127.0.0.1:$port/feed.xml")
+        assertTrue(rssOutcome is ChannelResolutionOutcome.ChannelFound)
+        val rssFeed = (rssOutcome as ChannelResolutionOutcome.ChannelFound).feed
+        assertEquals("Podcast Video Feed", rssFeed.channelTitle)
+        assertEquals(2, rssFeed.videos.size)
+        assertEquals("http://127.0.0.1:$port/media/tour.mp4", rssFeed.videos[0].streamOrPageUrl)
+
+        val singleOutcome = ChannelStreamResolver.resolveChannelOrPlaylist("http://127.0.0.1:$port/single-video")
+        assertTrue(singleOutcome is ChannelResolutionOutcome.NotAChannel)
+
+        val directMp4Outcome = ChannelStreamResolver.resolveChannelOrPlaylist("https://cdn.example.com/movie.mp4")
+        assertTrue(directMp4Outcome is ChannelResolutionOutcome.NotAChannel)
+      } finally {
+        server.close()
+        acceptThread.join(1_000L)
+      }
+      Unit
+    }
+
+  @OptIn(ExperimentalCoroutinesApi::class)
+  @Test
+  fun `NetworkStreamViewModel submitUrl routes channel links to ChannelFeedStore and single links to playback`(): Unit =
+    runBlocking {
+      Dispatchers.setMain(Dispatchers.Unconfined)
+      val channelStore = ChannelFeedStore()
+      try {
+        ChannelStreamResolver.channelResolverOverrideForTest = { url ->
+          if (url.contains("/channel/")) {
+            ChannelResolutionOutcome.ChannelFound(
+              ChannelFeed(
+                channelId = "ch_test_1",
+                channelUrl = url,
+                channelTitle = "Tech Showcase",
+                sourceHost = "example.com",
+                sourceBadge = "Web Channel",
+                videos =
+                  listOf(
+                    ChannelVideoItem(
+                      id = "v1",
+                      title = "First Episode",
+                      streamOrPageUrl = "https://cdn.example.com/ep1.mp4",
+                      channelName = "Tech Showcase",
+                    ),
+                    ChannelVideoItem(
+                      id = "v2",
+                      title = "Second Episode",
+                      streamOrPageUrl = "https://cdn.example.com/ep2.mp4",
+                      channelName = "Tech Showcase",
+                    ),
+                  ),
+              )
+            )
+          } else {
+            ChannelResolutionOutcome.NotAChannel
+          }
+        }
+
+        val vm = NetworkStreamViewModel(repository, channelStore)
+        val collectJob = launch(Dispatchers.Unconfined) { vm.uiState.collect() }
+
+        vm.onUrlChanged("https://example.com/channel/tech")
+        var openedChannelId: String? = null
+        var openedVideoId: String? = null
+        vm.submitUrl(
+          onStreamReady = { openedVideoId = it },
+          onChannelReady = { openedChannelId = it },
+        )
+        withTimeout(3_000L) { vm.uiState.first { !it.isSubmitting && channelStore.activeChannelFeed.value != null } }
+
+        assertEquals("ch_test_1", openedChannelId)
+        assertNull(openedVideoId)
+        assertEquals(2, channelStore.activeChannelFeed.value?.videos?.size)
+
+        vm.onUrlChanged("https://cdn.example.com/direct_clip.mp4")
+        openedChannelId = null
+        vm.submitUrl(
+          onStreamReady = { openedVideoId = it },
+          onChannelReady = { openedChannelId = it },
+        )
+        withTimeout(3_000L) { vm.uiState.first { !it.isSubmitting && it.recentStreams.any { v -> v.uri.contains("direct_clip.mp4") } } }
+
+        assertNotNull(openedVideoId)
+        assertNull(openedChannelId)
+        collectJob.cancel()
+      } finally {
+        ChannelStreamResolver.channelResolverOverrideForTest = null
+        Dispatchers.resetMain()
+      }
+      Unit
+    }
+
+  @OptIn(ExperimentalCoroutinesApi::class)
+  @Test
+  fun `NetworkStreamViewModel submitUrl saves first channel video and invokes onChannelFirstVideoReady`(): Unit =
+    runBlocking {
+      Dispatchers.setMain(Dispatchers.Unconfined)
+      val channelStore = ChannelFeedStore()
+      try {
+        ChannelStreamResolver.channelResolverOverrideForTest = { url ->
+          ChannelResolutionOutcome.ChannelFound(
+            ChannelFeed(
+              channelId = "ch_autoplay_1",
+              channelUrl = url,
+              channelTitle = "World Cinema Hub",
+              sourceHost = "cinema.example.org",
+              sourceBadge = "Web Channel",
+              videos =
+                listOf(
+                  ChannelVideoItem(
+                    id = "ep_first",
+                    title = "Opening Short Film",
+                    streamOrPageUrl = "https://cdn.example.org/opening.mp4",
+                    channelName = "World Cinema Hub",
+                  ),
+                  ChannelVideoItem(
+                    id = "ep_second",
+                    title = "Second Feature",
+                    streamOrPageUrl = "https://cdn.example.org/second.mp4",
+                    channelName = "World Cinema Hub",
+                  ),
+                ),
+            )
+          )
+        }
+
+        val vm = NetworkStreamViewModel(repository, channelStore)
+        val collectJob = launch(Dispatchers.Unconfined) { vm.uiState.collect() }
+
+        vm.onUrlChanged("https://cinema.example.org/@worldhub")
+        var openedChannelId: String? = null
+        var firstVideoId: String? = null
+        var singleStreamVideoId: String? = null
+        vm.submitUrl(
+          onStreamReady = { singleStreamVideoId = it },
+          onChannelReady = { openedChannelId = it },
+          onChannelFirstVideoReady = { firstVideoId = it },
+        )
+        withTimeout(3_000L) { vm.uiState.first { !it.isSubmitting && firstVideoId != null } }
+
+        assertEquals("ch_autoplay_1", openedChannelId)
+        assertNotNull(firstVideoId)
+        assertNull(singleStreamVideoId)
+        val savedFirst = repository.getVideoById(firstVideoId!!)
+        assertNotNull(savedFirst)
+        assertEquals("https://cdn.example.org/opening.mp4", savedFirst?.uri)
+        assertEquals("Opening Short Film", savedFirst?.title)
+        collectJob.cancel()
+      } finally {
+        ChannelStreamResolver.channelResolverOverrideForTest = null
+        Dispatchers.resetMain()
+      }
+      Unit
+    }
+
+  @Test
+  fun `ChannelStreamResolver extracts universal channels from NextData JSON, data attributes, and alternate RSS link`(): Unit =
+    runBlocking {
+      val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+      val port = server.localPort
+      val acceptThread =
+        kotlin.concurrent.thread(isDaemon = true) {
+          repeat(5) {
+            runCatching {
+              server.accept().use { socket ->
+                val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
+                val requestLine = reader.readLine().orEmpty()
+                while (true) {
+                  val header = reader.readLine() ?: break
+                  if (header.isEmpty()) break
+                }
+                val path = requestLine.split(" ").getOrNull(1).orEmpty()
+                val out = socket.getOutputStream()
+                when (path) {
+                  "/creator/spa-show" -> {
+                    val html =
+                      """
+                      <!doctype html>
+                      <html>
+                        <head><title>SPA Creator Show</title></head>
+                        <body>
+                          <script id="__NEXT_DATA__" type="application/json">
+                            {"props":{"pageProps":{"videos":[{"title":"Desert Dawn","streamUrl":"http://127.0.0.1:$port/cdn/dawn.mp4","durationSeconds":125},{"title":"Night Canyon","hlsUrl":"http://127.0.0.1:$port/cdn/canyon.m3u8","duration":240}]}}}
+                          </script>
+                        </body>
+                      </html>
+                      """.trimIndent()
+                    out.write(
+                      "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${html.toByteArray().size}\r\nConnection: close\r\n\r\n$html"
+                        .toByteArray()
+                    )
+                  }
+                  "/creator/data-cards" -> {
+                    val html =
+                      """
+                      <!doctype html>
+                      <html>
+                        <head><title>Data Card Channel</title></head>
+                        <body>
+                          <div class="tile" data-video-url="/media/alpha.mp4" data-title="Alpha Clip">Play Alpha</div>
+                          <article class="tile" data-mp4="/media/beta.mp4" data-name="Beta Clip">Play Beta</article>
+                        </body>
+                      </html>
+                      """.trimIndent()
+                    out.write(
+                      "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${html.toByteArray().size}\r\nConnection: close\r\n\r\n$html"
+                        .toByteArray()
+                    )
+                  }
+                  "/creator/alt-rss" -> {
+                    val html =
+                      """
+                      <!doctype html>
+                      <html>
+                        <head>
+                          <title>Creator With RSS</title>
+                          <link rel="alternate" type="application/rss+xml" href="/rss-discovered.xml" />
+                        </head>
+                        <body><p>Welcome to our studio page.</p></body>
+                      </html>
+                      """.trimIndent()
+                    out.write(
+                      "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${html.toByteArray().size}\r\nConnection: close\r\n\r\n$html"
+                        .toByteArray()
+                    )
+                  }
+                  "/rss-discovered.xml" -> {
+                    val rss =
+                      """
+                      <?xml version="1.0" encoding="UTF-8"?>
+                      <rss version="2.0">
+                        <channel>
+                          <title>Auto Discovered Feed</title>
+                          <item>
+                            <title>Episode One</title>
+                            <enclosure url="http://127.0.0.1:$port/cdn/ep1.mp4" type="video/mp4" />
+                          </item>
+                          <item>
+                            <title>Episode Two</title>
+                            <enclosure url="http://127.0.0.1:$port/cdn/ep2.mp4" type="video/mp4" />
+                          </item>
+                        </channel>
+                      </rss>
+                      """.trimIndent()
+                    out.write(
+                      "HTTP/1.1 200 OK\r\nContent-Type: application/rss+xml\r\nContent-Length: ${rss.toByteArray().size}\r\nConnection: close\r\n\r\n$rss"
+                        .toByteArray()
+                    )
+                  }
+                  else -> {
+                    out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                  }
+                }
+                out.flush()
+              }
+            }
+          }
+        }
+
+      try {
+        val spaOutcome = ChannelStreamResolver.resolveChannelOrPlaylist("http://127.0.0.1:$port/creator/spa-show")
+        assertTrue(spaOutcome is ChannelResolutionOutcome.ChannelFound)
+        val spaFeed = (spaOutcome as ChannelResolutionOutcome.ChannelFound).feed
+        assertEquals(2, spaFeed.videos.size)
+        assertEquals("Desert Dawn", spaFeed.videos[0].title)
+        assertEquals("http://127.0.0.1:$port/cdn/canyon.m3u8", spaFeed.videos[1].streamOrPageUrl)
+
+        val dataOutcome = ChannelStreamResolver.resolveChannelOrPlaylist("http://127.0.0.1:$port/creator/data-cards")
+        assertTrue(dataOutcome is ChannelResolutionOutcome.ChannelFound)
+        val dataFeed = (dataOutcome as ChannelResolutionOutcome.ChannelFound).feed
+        assertEquals(2, dataFeed.videos.size)
+        assertEquals("Alpha Clip", dataFeed.videos[0].title)
+        assertEquals("http://127.0.0.1:$port/media/beta.mp4", dataFeed.videos[1].streamOrPageUrl)
+
+        val altRssOutcome = ChannelStreamResolver.resolveChannelOrPlaylist("http://127.0.0.1:$port/creator/alt-rss")
+        assertTrue(altRssOutcome is ChannelResolutionOutcome.ChannelFound)
+        val altRssFeed = (altRssOutcome as ChannelResolutionOutcome.ChannelFound).feed
+        assertEquals("Auto Discovered Feed", altRssFeed.channelTitle)
+        assertEquals(2, altRssFeed.videos.size)
+      } finally {
+        server.close()
+        acceptThread.join(1_000L)
       }
       Unit
     }

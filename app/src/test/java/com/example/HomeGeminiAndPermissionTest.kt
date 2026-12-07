@@ -10,10 +10,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.ai.GeminiStreamEvent
@@ -50,6 +53,9 @@ import com.example.media.StreamDownloadStatus
 import com.example.media.StreamGalleryDownloader
 import com.example.player.AuraMediaCodecSelector
 import com.example.player.AuraPlayerManager
+import com.example.player.ChannelFeed
+import com.example.player.ChannelFeedStore
+import com.example.player.ChannelVideoItem
 import com.example.player.ExternalSubtitleDiscovery
 import com.example.player.PlayerModule
 import com.example.player.ResolvedNetworkStream
@@ -745,6 +751,279 @@ class HomeGeminiAndPermissionTest {
       }
       Unit
     }
+
+  @Test
+  fun `HomeScreen lists channel videos vertically and plays clicked video inline like YouTube`() {
+    com.example.player.NetworkStreamResolver.resolverOverrideForTest = { url ->
+      ResolvedNetworkStream(
+        originalUrl = url,
+        resolvedUrl = url,
+        media3MimeType = "video/mp4",
+        containerMimeType = "video/mp4",
+        resolvedTitle = if (url.contains("ep1")) "Episode 1 Cinema" else "Episode 2 Deep Dive",
+      )
+    }
+    try {
+      val channelStore = ChannelFeedStore()
+      channelStore.setChannelFeed(
+        ChannelFeed(
+          channelId = "ch_ui_1",
+          channelUrl = "https://example.com/@studio",
+          channelTitle = "Aura Studio Channel",
+          sourceHost = "example.com",
+          sourceBadge = "Web Channel",
+          videos =
+            listOf(
+              ChannelVideoItem(
+                id = "ep1",
+                title = "Episode 1 Cinema",
+                streamOrPageUrl = "https://cdn.example.com/ep1.mp4",
+                durationText = "05:10",
+                channelName = "Aura Studio Channel",
+                metaText = "HD",
+              ),
+              ChannelVideoItem(
+                id = "ep2",
+                title = "Episode 2 Deep Dive",
+                streamOrPageUrl = "https://cdn.example.com/ep2.mp4",
+                durationText = "09:42",
+                channelName = "Aura Studio Channel",
+                metaText = "4K",
+              ),
+            ),
+        )
+      )
+
+      val vm =
+        HomeViewModel(
+          playerManager = playerManager,
+          videoRepository = videoRepository,
+          playlistRepository = playlistRepository,
+          settingsRepository = settingsRepository,
+          mediaLibrarySyncManager = syncManager,
+          externalSubtitleDiscovery =
+            ExternalSubtitleDiscovery(context, database.externalSubtitleDao()),
+          savePlaybackProgressUseCase = SavePlaybackProgressUseCase(videoRepository),
+          toggleFavoriteUseCase = ToggleFavoriteUseCase(videoRepository),
+          videoFrameSampler = VideoFrameSampler(context),
+          videoAiAssistant = fakeAiAssistant,
+          aiProviderConfigRepository = FakeAiProviderConfigRepository(),
+          streamGalleryDownloader = StreamGalleryDownloader(context, videoRepository),
+          channelFeedStore = channelStore,
+        )
+
+      composeTestRule.setContent {
+        MaterialTheme {
+          HomeScreen(
+            playbackRequest = null,
+            playerManager = playerManager,
+            onClearPlaybackRequest = {},
+            onOpenFolders = {},
+            onOpenFullscreen = { _, _ -> },
+            onMediaPermissionGranted = {},
+            viewModel = vm,
+          )
+        }
+      }
+
+      composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+        shadowOf(Looper.getMainLooper()).idle()
+        composeTestRule.onAllNodesWithTag("home_channel_browser_list").fetchSemanticsNodes().isNotEmpty()
+      }
+      composeTestRule.waitForIdle()
+
+      composeTestRule.onNodeWithTag("home_channel_header").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("home_channel_video_ep1").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("home_channel_video_ep2").assertIsDisplayed()
+
+      val ep1Bounds =
+        composeTestRule.onNodeWithTag("home_channel_video_ep1").fetchSemanticsNode().boundsInRoot
+      val ep2Bounds =
+        composeTestRule.onNodeWithTag("home_channel_video_ep2").fetchSemanticsNode().boundsInRoot
+      assertTrue(
+        "Channel videos must be stacked vertically (ep1 bottom ${ep1Bounds.bottom} <= ep2 top ${ep2Bounds.top})",
+        ep1Bounds.bottom <= ep2Bounds.top,
+      )
+
+      composeTestRule.onNodeWithTag("home_channel_video_ep1").performClick()
+
+      composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+        shadowOf(Looper.getMainLooper()).idle()
+        composeTestRule.onAllNodesWithTag("home_video_container").fetchSemanticsNodes().isNotEmpty()
+      }
+      composeTestRule.waitForIdle()
+
+      composeTestRule.onNodeWithTag("home_video_container").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("home_active_video_title").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("home_gemini_button").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("home_download_button").assertIsDisplayed()
+      assertTrue(playerManager.isPreferringSoftwareDecoder())
+
+      composeTestRule
+        .onNodeWithTag("home_inline_channel_list")
+        .performScrollToNode(hasTestTag("home_channel_video_ep2"))
+      composeTestRule.onNodeWithTag("home_channel_video_ep2").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("home_channel_video_ep2").performClick()
+      composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+        shadowOf(Looper.getMainLooper()).idle()
+        vm.uiState.value.activeVideo?.title == "Episode 2 Deep Dive"
+      }
+      composeTestRule.waitForIdle()
+      composeTestRule.onNodeWithTag("home_video_container").assertIsDisplayed()
+    } finally {
+      com.example.player.NetworkStreamResolver.resolverOverrideForTest = null
+    }
+  }
+
+  @Test
+  fun `HomeScreen auto-plays first channel video and stacks remaining channel videos underneath`() {
+    com.example.player.NetworkStreamResolver.resolverOverrideForTest = { url ->
+      ResolvedNetworkStream(
+        originalUrl = url,
+        resolvedUrl = url,
+        media3MimeType = "video/mp4",
+        containerMimeType = "video/mp4",
+        resolvedTitle =
+          when {
+            url.contains("ep1") -> "Episode 1 Cinema"
+            url.contains("ep2") -> "Episode 2 Deep Dive"
+            else -> "Episode 3 Finale"
+          },
+      )
+    }
+    try {
+      val firstStream =
+        VideoItem(
+          id = "ch_first_1",
+          uri = "https://cdn.example.com/ep1.mp4",
+          title = "Episode 1 Cinema",
+          folderName = "URL Stream",
+          durationMs = 310_000L,
+          width = 1280,
+          height = 720,
+          sizeBytes = 0L,
+          mimeType = "video/mp4",
+          sourceType = VideoSourceType.NETWORK_STREAM,
+          dateAddedMs = 1_700_000_400_000L,
+        )
+      val repo = FakeVideoRepository(sampleVideos + firstStream)
+      val channelStore = ChannelFeedStore()
+      channelStore.setChannelFeed(
+        ChannelFeed(
+          channelId = "ch_auto_1",
+          channelUrl = "https://example.com/@worldstudio",
+          channelTitle = "World Studio",
+          sourceHost = "example.com",
+          sourceBadge = "example.com Channel",
+          videos =
+            listOf(
+              ChannelVideoItem(
+                id = "ep1",
+                title = "Episode 1 Cinema",
+                streamOrPageUrl = "https://cdn.example.com/ep1.mp4",
+                durationText = "05:10",
+                channelName = "World Studio",
+              ),
+              ChannelVideoItem(
+                id = "ep2",
+                title = "Episode 2 Deep Dive",
+                streamOrPageUrl = "https://cdn.example.com/ep2.mp4",
+                durationText = "09:42",
+                channelName = "World Studio",
+              ),
+              ChannelVideoItem(
+                id = "ep3",
+                title = "Episode 3 Finale",
+                streamOrPageUrl = "https://cdn.example.com/ep3.mp4",
+                durationText = "12:15",
+                channelName = "World Studio",
+              ),
+            ),
+        )
+      )
+
+      val vm =
+        HomeViewModel(
+          playerManager = playerManager,
+          videoRepository = repo,
+          playlistRepository = playlistRepository,
+          settingsRepository = settingsRepository,
+          mediaLibrarySyncManager = syncManager,
+          externalSubtitleDiscovery =
+            ExternalSubtitleDiscovery(context, database.externalSubtitleDao()),
+          savePlaybackProgressUseCase = SavePlaybackProgressUseCase(repo),
+          toggleFavoriteUseCase = ToggleFavoriteUseCase(repo),
+          videoFrameSampler = VideoFrameSampler(context),
+          videoAiAssistant = fakeAiAssistant,
+          aiProviderConfigRepository = FakeAiProviderConfigRepository(),
+          streamGalleryDownloader = StreamGalleryDownloader(context, repo),
+          channelFeedStore = channelStore,
+        )
+
+      composeTestRule.setContent {
+        MaterialTheme {
+          HomeScreen(
+            playbackRequest = HomePlaybackRequest(videoId = "ch_first_1"),
+            playerManager = playerManager,
+            onClearPlaybackRequest = {},
+            onOpenFolders = {},
+            onOpenFullscreen = { _, _ -> },
+            onMediaPermissionGranted = {},
+            viewModel = vm,
+          )
+        }
+      }
+
+      composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+        shadowOf(Looper.getMainLooper()).idle()
+        composeTestRule.onAllNodesWithTag("home_video_container").fetchSemanticsNodes().isNotEmpty()
+      }
+      composeTestRule.waitForIdle()
+
+      composeTestRule.onNodeWithTag("home_video_container").assertIsDisplayed()
+      composeTestRule.onNodeWithText("Episode 1 Cinema").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("home_gemini_button").assertIsDisplayed()
+      composeTestRule.onNodeWithTag("home_download_button").assertIsDisplayed()
+      assertTrue(playerManager.isPreferringSoftwareDecoder())
+
+      // ep1 is currently playing so only remaining videos (ep2, ep3) are listed below
+      composeTestRule.onNodeWithTag("home_channel_video_ep1").assertDoesNotExist()
+
+      composeTestRule
+        .onNodeWithTag("home_inline_channel_list")
+        .performScrollToNode(hasTestTag("home_channel_video_ep2"))
+      composeTestRule
+        .onNodeWithTag("home_inline_channel_list")
+        .performScrollToNode(hasTestTag("home_channel_video_ep3"))
+      val ep2Bounds =
+        composeTestRule.onNodeWithTag("home_channel_video_ep2").fetchSemanticsNode().boundsInRoot
+      val ep3Bounds =
+        composeTestRule.onNodeWithTag("home_channel_video_ep3").fetchSemanticsNode().boundsInRoot
+      assertTrue(
+        "Remaining channel videos must stack vertically (ep2 bottom ${ep2Bounds.bottom} <= ep3 top ${ep3Bounds.top})",
+        ep2Bounds.bottom <= ep3Bounds.top,
+      )
+
+      composeTestRule
+        .onNodeWithTag("home_inline_channel_list")
+        .performScrollToNode(hasTestTag("home_channel_video_ep2"))
+      composeTestRule.onNodeWithTag("home_channel_video_ep2").performClick()
+
+      composeTestRule.waitUntil(timeoutMillis = 5_000L) {
+        shadowOf(Looper.getMainLooper()).idle()
+        vm.uiState.value.activeVideo?.title == "Episode 2 Deep Dive"
+      }
+      composeTestRule.waitForIdle()
+
+      composeTestRule.onNodeWithTag("home_channel_video_ep2").assertDoesNotExist()
+      composeTestRule
+        .onNodeWithTag("home_inline_channel_list")
+        .performScrollToNode(hasTestTag("home_channel_video_ep1"))
+      composeTestRule.onNodeWithTag("home_channel_video_ep1").assertIsDisplayed()
+    } finally {
+      com.example.player.NetworkStreamResolver.resolverOverrideForTest = null
+    }
+  }
 }
 
 private class FakeVideoAiAssistant : VideoAiAssistant {
@@ -825,8 +1104,26 @@ private class FakeVideoRepository(initial: List<VideoItem>) : VideoRepository {
     return AppResult.Success(emptyList())
   }
 
-  override suspend fun addNetworkStream(url: String, title: String?): AppResult<VideoItem> =
-    AppResult.Success(items.value.first())
+  override suspend fun addNetworkStream(url: String, title: String?): AppResult<VideoItem> {
+    val existing = items.value.firstOrNull { it.uri == url }
+    if (existing != null) return AppResult.Success(existing)
+    val item =
+      VideoItem(
+        id = "net_${url.hashCode()}",
+        uri = url,
+        title = title?.takeIf { it.isNotBlank() } ?: url,
+        folderName = "URL Stream",
+        durationMs = 0L,
+        width = 1280,
+        height = 720,
+        sizeBytes = 0L,
+        mimeType = "video/mp4",
+        sourceType = VideoSourceType.NETWORK_STREAM,
+        dateAddedMs = System.currentTimeMillis(),
+      )
+    items.value = items.value + item
+    return AppResult.Success(item)
+  }
 
   override suspend fun toggleFavorite(videoId: String, isFavorite: Boolean): AppResult<Unit> {
     items.value = items.value.map { if (it.id == videoId) it.copy(isFavorite = isFavorite) else it }

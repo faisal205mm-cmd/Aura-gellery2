@@ -384,6 +384,17 @@ fun AuraAppScaffold(
                   )
                 )
               },
+              onOpenChannelOnHome = { _, firstVideoId ->
+                if (!firstVideoId.isNullOrBlank()) {
+                  mainViewModel.openVideoOnHome(
+                    videoId = firstVideoId,
+                    folderName = null,
+                    playlistId = null,
+                  )
+                }
+                navController.popBackStack()
+                navigateTopLevel(AuraRoute.Home)
+              },
             )
           }
 
