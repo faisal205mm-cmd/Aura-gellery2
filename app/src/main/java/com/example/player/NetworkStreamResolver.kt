@@ -41,6 +41,25 @@ object NetworkStreamResolver {
   private const val USER_AGENT = "AuraMediaPlayer/1.0 (Linux; Android)"
   private const val MAX_PEEK_BYTES = 524_288L
   private const val MAX_BINARY_PEEK_BYTES = 4_096L
+  private const val CACHE_TTL_MS = 60_000L
+
+  private data class CachedStreamEntry(
+    val storedAtMs: Long,
+    val stream: ResolvedNetworkStream,
+  )
+
+  private val resolutionCache = java.util.concurrent.ConcurrentHashMap<String, CachedStreamEntry>()
+  private val directMediaPathExtensions =
+    setOf(".mp4", ".m4v", ".mkv", ".webm", ".mov", ".avi", ".flv", ".wmv", ".ts", ".m3u8", ".mpd", ".3gp")
+
+  fun hasDirectMediaExtension(url: String): Boolean {
+    val cleanPath = url.trim().substringBefore('?').substringBefore('#').lowercase()
+    return directMediaPathExtensions.any { cleanPath.endsWith(it) }
+  }
+
+  fun clearResolutionCache() {
+    resolutionCache.clear()
+  }
 
   private val probeClient: OkHttpClient by lazy {
     AuraHttpClientProvider.baseClient
@@ -122,38 +141,108 @@ object NetworkStreamResolver {
       val initialContainerMime =
         (validated as? StreamUrlValidationResult.Valid)?.inferredContainerMime
 
-      if (initialProtocol == StreamProtocol.YOUTUBE || YouTubeUrlParser.parse(normalized) != null) {
-        return@withContext YouTubeStreamResolver.resolve(
-          rawUrl = normalized,
-          skipUrls = skipUrls,
-          preferProxyFallback = preferProxyFallback,
-          skipSourceTags = skipSourceTags,
-        )
+      val bypassCache =
+        skipUrls.isNotEmpty() || skipSourceTags.isNotEmpty() || preferProxyFallback
+      if (bypassCache) {
+        resolutionCache.remove(normalized)
+      } else {
+        val cached = resolutionCache[normalized]
+        if (cached != null && System.currentTimeMillis() - cached.storedAtMs <= CACHE_TTL_MS) {
+          return@withContext cached.stream
+        }
       }
 
-      runCatching {
-        probeHttpStream(
-          originalInput = rawUrl,
-          url = normalized,
-          fallbackMedia3Mime = initialMedia3Mime,
-          fallbackContainerMime = initialContainerMime,
-          skipUrls = skipUrls,
-        )
-      }.getOrElse { err ->
-        ResolvedNetworkStream(
-          originalUrl = rawUrl,
-          resolvedUrl = normalized,
-          media3MimeType = initialMedia3Mime,
-          containerMimeType = initialContainerMime,
-          resolutionError =
-            if (isHtmlLikeUrl(normalized)) {
-              "Could not load this webpage to check for an HTML5 video stream (${err.localizedMessage ?: "network error"})."
-            } else {
-              null
-            },
-        )
+      if (initialProtocol == StreamProtocol.YOUTUBE || YouTubeUrlParser.parse(normalized) != null) {
+        val ytResult =
+          YouTubeStreamResolver.resolve(
+            rawUrl = normalized,
+            skipUrls = skipUrls,
+            preferProxyFallback = preferProxyFallback,
+            skipSourceTags = skipSourceTags,
+          )
+        if (!bypassCache && ytResult.resolutionError == null) {
+          putCachedResolution(normalized, ytResult)
+        }
+        return@withContext ytResult
+      }
+
+      if (initialProtocol == StreamProtocol.FACEBOOK || FacebookStreamResolver.isFacebookUrl(normalized)) {
+        val fbResult =
+          FacebookStreamResolver.resolve(
+            rawUrl = normalized,
+            skipUrls = skipUrls,
+          )
+        if (!bypassCache && fbResult.resolutionError == null) {
+          putCachedResolution(normalized, fbResult)
+        }
+        return@withContext fbResult
+      }
+
+      // Resolve known public single-video API platforms (Vimeo, Dailymotion, dai.ly, PeerTube)
+      // before probing HTML pages, avoiding premature HTTP 403 failures on webpage fetches.
+      val initialHost = runCatching { java.net.URI(normalized).host.orEmpty() }.getOrDefault("")
+      if (ChannelStreamResolver.isKnownPlatformSingleVideoUrl(initialHost, normalized)) {
+        val apiResolved =
+          resolvePlatformSingleVideo(
+            originalInput = rawUrl,
+            pageUrl = normalized,
+            htmlPreview = "",
+            skipUrls = skipUrls,
+            requestHeaders = buildMediaPlaybackHeaders(normalized, null),
+          )
+        if (apiResolved != null) {
+          if (!bypassCache && apiResolved.resolutionError == null) {
+            putCachedResolution(normalized, apiResolved)
+          }
+          return@withContext apiResolved
+        }
+      }
+
+      val resolved =
+        runCatching {
+          probeHttpStream(
+            originalInput = rawUrl,
+            url = normalized,
+            fallbackMedia3Mime = initialMedia3Mime,
+            fallbackContainerMime = initialContainerMime,
+            skipUrls = skipUrls,
+          )
+        }.getOrElse { err ->
+          ResolvedNetworkStream(
+            originalUrl = rawUrl,
+            resolvedUrl = normalized,
+            media3MimeType = initialMedia3Mime,
+            containerMimeType = initialContainerMime,
+            resolutionError =
+              if (isHtmlLikeUrl(normalized)) {
+                "Could not load this webpage to check for an HTML5 video stream (${err.localizedMessage ?: "network error"})."
+              } else {
+                null
+              },
+          )
+        }
+      if (!bypassCache && resolved.resolutionError == null) {
+        putCachedResolution(normalized, resolved)
+      }
+      resolved
+    }
+
+  private fun putCachedResolution(key: String, stream: ResolvedNetworkStream) {
+    if (resolutionCache.size >= 24) {
+      val now = System.currentTimeMillis()
+      val iterator = resolutionCache.entries.iterator()
+      while (iterator.hasNext()) {
+        val entry = iterator.next()
+        if (now - entry.value.storedAtMs > CACHE_TTL_MS) {
+          iterator.remove()
+        }
+      }
+      if (resolutionCache.size >= 24) {
+        resolutionCache.clear()
       }
     }
+    resolutionCache[key] = CachedStreamEntry(storedAtMs = System.currentTimeMillis(), stream = stream)
+  }
 
   private fun probeHttpStream(
     originalInput: String,
@@ -227,6 +316,13 @@ object NetworkStreamResolver {
 
         if (!resp.isSuccessful) {
           if (resp.code == 401 || resp.code == 403) {
+            resolvePlatformSingleVideo(
+              originalInput = originalInput,
+              pageUrl = resolvedAfterGet,
+              htmlPreview = "",
+              skipUrls = skipUrls,
+              requestHeaders = responseHeaders,
+            )?.let { return@use it }
             return@use ResolvedNetworkStream(
               originalUrl = originalInput,
               resolvedUrl = resolvedAfterGet,
@@ -345,9 +441,18 @@ object NetworkStreamResolver {
                   if (ytResolved.resolutionError == null) {
                     return@use ytResolved.copy(originalUrl = originalInput)
                   }
+                } else if (FacebookStreamResolver.parseVideoRef(candidate) != null) {
+                  val fbResolved =
+                    kotlinx.coroutines.runBlocking {
+                      FacebookStreamResolver.resolve(candidate, skipUrls = skipUrls)
+                    }
+                  if (fbResolved.resolutionError == null) {
+                    return@use fbResolved.copy(originalUrl = originalInput)
+                  }
                 }
               }
 
+              val pageTitle = extractHtmlPageTitle(textPreview)
               val resolvedDirectOrManifest =
                 buildHtmlMediaCandidatesStream(
                   originalInput = originalInput,
@@ -359,6 +464,7 @@ object NetworkStreamResolver {
                       cookies = capturedCookies,
                     ),
                   fallbackContainerMime = fallbackContainerMime,
+                  pageTitle = pageTitle,
                 )
               if (resolvedDirectOrManifest != null) {
                 return@use resolvedDirectOrManifest
@@ -377,6 +483,14 @@ object NetworkStreamResolver {
                       }
                     if (ytResolved.resolutionError == null) {
                       return@use ytResolved.copy(originalUrl = originalInput)
+                    }
+                  } else if (FacebookStreamResolver.isFacebookUrl(iframeUrl)) {
+                    val fbResolved =
+                      kotlinx.coroutines.runBlocking {
+                        FacebookStreamResolver.resolve(iframeUrl, skipUrls = skipUrls)
+                      }
+                    if (fbResolved.resolutionError == null) {
+                      return@use fbResolved.copy(originalUrl = originalInput)
                     }
                   } else {
                     val nested =
@@ -529,6 +643,7 @@ object NetworkStreamResolver {
     candidates: List<String>,
     pageHeaders: Map<String, String>,
     fallbackContainerMime: String?,
+    pageTitle: String? = null,
   ): ResolvedNetworkStream? {
     if (candidates.isEmpty()) return null
     val verified = ArrayList<ResolvedNetworkStream>(3)
@@ -551,6 +666,7 @@ object NetworkStreamResolver {
           media3MimeType = detectedMedia3Mime,
           containerMimeType = detectedContainerMime,
           requestHeaders = pageHeaders,
+          resolvedTitle = pageTitle,
         )
       if (probeOutcome.playable) {
         verified.add(entry)
@@ -561,6 +677,31 @@ object NetworkStreamResolver {
     val ordered = verified.ifEmpty { unverifiedFallbacks }
     val primary = ordered.firstOrNull() ?: return null
     return primary.copy(fallbackStreams = ordered.drop(1))
+  }
+
+  private fun extractHtmlPageTitle(html: String): String? {
+    val ogTitle =
+      Regex(
+        """<meta\b[^>]*?(?:property|name)\s*=\s*["'](?:og:title|twitter:title|title)["'][^>]*?\bcontent\s*=\s*["']([^"']+)["']""",
+        RegexOption.IGNORE_CASE,
+      ).find(html)?.groupValues?.getOrNull(1)
+        ?: Regex(
+          """<meta\b[^>]*?\bcontent\s*=\s*["']([^"']+)["'][^>]*?(?:property|name)\s*=\s*["'](?:og:title|twitter:title|title)["']""",
+          RegexOption.IGNORE_CASE,
+        ).find(html)?.groupValues?.getOrNull(1)
+    val rawTitle =
+      ogTitle?.takeIf { it.isNotBlank() }
+        ?: Regex("""<title[^>]*>([\s\S]*?)</title>""", RegexOption.IGNORE_CASE)
+          .find(html)?.groupValues?.getOrNull(1)
+    return rawTitle
+      ?.replace("&amp;", "&")
+      ?.replace("&quot;", "\"")
+      ?.replace("&#39;", "'")
+      ?.replace("&lt;", "<")
+      ?.replace("&gt;", ">")
+      ?.replace(Regex("""\s+"""), " ")
+      ?.trim()
+      ?.takeIf { it.length in 2..160 }
   }
 
   private data class CandidateProbeOutcome(
@@ -680,7 +821,9 @@ object NetworkStreamResolver {
     iframeSrcRegex.findAll(html).forEach { match ->
       val cleaned = cleanHtmlExtractedUrl(match.groupValues[1]) ?: return@forEach
       val lower = cleaned.lowercase()
-      if (lower.contains("doubleclick") || lower.contains("googlesyndication") || lower.contains("facebook.com/plugins")) {
+      val isNonVideoFacebookPlugin =
+        lower.contains("facebook.com/plugins/") && !lower.contains("facebook.com/plugins/video.php")
+      if (lower.contains("doubleclick") || lower.contains("googlesyndication") || isNonVideoFacebookPlugin) {
         return@forEach
       }
       val resolved = baseUrl.resolve(cleaned)?.toString() ?: cleaned
@@ -815,71 +958,124 @@ object NetworkStreamResolver {
           val title = json.optString("name").trim().takeIf { it.isNotBlank() }
           val author = json.optJSONObject("channel")?.optString("displayName")?.trim()?.takeIf { it.isNotBlank() }
           val durationMs = json.optLong("duration", 0L).coerceAtLeast(0L) * 1_000L
-          val hlsUrl =
-            json.optJSONArray("streamingPlaylists")
-              ?.optJSONObject(0)
-              ?.optString("playlistUrl")
-              ?.trim()
-              ?.takeIf { it.startsWith("http") && it !in skipUrls }
-          if (hlsUrl != null) {
-            return ResolvedNetworkStream(
-              originalUrl = originalInput,
-              resolvedUrl = hlsUrl,
-              media3MimeType = MimeTypes.APPLICATION_M3U8,
-              containerMimeType = MimeTypes.APPLICATION_M3U8,
-              requestHeaders = requestHeaders,
-              resolvedTitle = title,
-              resolvedAuthor = author,
-              resolvedDurationMs = durationMs,
-            )
-          }
-          val files = json.optJSONArray("files")
-          if (files != null && files.length() > 0) {
-            val mp4Url =
-              (0 until files.length())
-                .mapNotNull { files.optJSONObject(it) }
-                .sortedByDescending { it.optJSONObject("resolution")?.optInt("id", 0) ?: 0 }
-                .mapNotNull { it.optString("fileUrl").trim().takeIf { u -> u.startsWith("http") && u !in skipUrls } }
-                .firstOrNull()
-            if (mp4Url != null) {
-              return ResolvedNetworkStream(
+          val candidates = ArrayList<ResolvedNetworkStream>()
+
+          val playlists = json.optJSONArray("streamingPlaylists")
+          for (i in 0 until (playlists?.length() ?: 0)) {
+            val playlistUrl =
+              playlists?.optJSONObject(i)
+                ?.optString("playlistUrl")
+                ?.trim()
+                ?.takeIf { it.startsWith("http") && it !in skipUrls }
+                ?: continue
+            candidates +=
+              ResolvedNetworkStream(
                 originalUrl = originalInput,
-                resolvedUrl = mp4Url,
-                media3MimeType = null,
-                containerMimeType = "video/mp4",
+                resolvedUrl = playlistUrl,
+                media3MimeType = MimeTypes.APPLICATION_M3U8,
+                containerMimeType = MimeTypes.APPLICATION_M3U8,
                 requestHeaders = requestHeaders,
                 resolvedTitle = title,
                 resolvedAuthor = author,
                 resolvedDurationMs = durationMs,
+                sourceTag = "peertube_hls",
               )
-            }
+          }
+
+          val files = json.optJSONArray("files")
+          if (files != null && files.length() > 0) {
+            (0 until files.length())
+              .mapNotNull { files.optJSONObject(it) }
+              .sortedBy { file ->
+                val h = file.optJSONObject("resolution")?.optInt("id", 0) ?: 0
+                when (h) {
+                  in 480..720 -> 0
+                  in 360..479 -> 1
+                  in 721..1080 -> 2
+                  else -> 3
+                }
+              }
+              .mapNotNull { it.optString("fileUrl").trim().takeIf { u -> u.startsWith("http") && u !in skipUrls } }
+              .distinct()
+              .forEach { mp4Url ->
+                candidates +=
+                  ResolvedNetworkStream(
+                    originalUrl = originalInput,
+                    resolvedUrl = mp4Url,
+                    media3MimeType = null,
+                    containerMimeType = "video/mp4",
+                    requestHeaders = requestHeaders,
+                    resolvedTitle = title,
+                    resolvedAuthor = author,
+                    resolvedDurationMs = durationMs,
+                    sourceTag = "peertube_mp4",
+                  )
+              }
+          }
+
+          if (candidates.isNotEmpty()) {
+            val distinct = candidates.distinctBy { it.resolvedUrl }
+            return distinct.first().copy(fallbackStreams = distinct.drop(1).take(5))
           }
         }
       }
     }
 
-    // Dailymotion single video (/video/{id})
-    if (host.contains("dailymotion.com")) {
-      val dmId = Regex("""^/video/([A-Za-z0-9]+)""", RegexOption.IGNORE_CASE).find(path)?.groupValues?.getOrNull(1)
+    // Dailymotion single video (/video/{id}, /embed/video/{id}, or dai.ly/{id})
+    val isDailymotion =
+      host.contains("dailymotion.com") || host == "dai.ly" || host.endsWith(".dai.ly")
+    if (isDailymotion) {
+      val dmId =
+        when {
+          host == "dai.ly" || host.endsWith(".dai.ly") ->
+            Regex("""^/([A-Za-z0-9]+)""").find(path)?.groupValues?.getOrNull(1)
+          else ->
+            Regex("""^/(?:embed/)?video/([A-Za-z0-9]+)""", RegexOption.IGNORE_CASE)
+              .find(path)?.groupValues?.getOrNull(1)
+        }
       if (dmId != null) {
+        val dmHeaders =
+          buildMediaPlaybackHeaders(
+            pageOrRefererUrl = "https://www.dailymotion.com/video/$dmId",
+            cookies = null,
+          )
         fetchJsonObject("https://www.dailymotion.com/player/metadata/video/$dmId")?.let { json ->
           val title = json.optString("title").trim().takeIf { it.isNotBlank() }
+          val author = json.optJSONObject("owner")?.optString("screenname")?.trim()?.takeIf { it.isNotBlank() }
           val durationMs = json.optLong("duration", 0L).coerceAtLeast(0L) * 1_000L
-          val autoQualities = json.optJSONObject("qualities")?.optJSONArray("auto")
-          val hlsUrl =
-            (0 until (autoQualities?.length() ?: 0))
-              .mapNotNull { autoQualities?.optJSONObject(it)?.optString("url") }
-              .firstOrNull { it.startsWith("http") && it !in skipUrls }
-          if (hlsUrl != null) {
-            return ResolvedNetworkStream(
-              originalUrl = originalInput,
-              resolvedUrl = hlsUrl,
-              media3MimeType = MimeTypes.APPLICATION_M3U8,
-              containerMimeType = MimeTypes.APPLICATION_M3U8,
-              requestHeaders = requestHeaders,
-              resolvedTitle = title,
-              resolvedDurationMs = durationMs,
-            )
+          val qualitiesObj = json.optJSONObject("qualities")
+          val candidates = ArrayList<ResolvedNetworkStream>()
+
+          val preferredKeys = listOf("auto", "720", "480", "380", "1080", "240")
+          val seenKeys = LinkedHashSet<String>()
+          preferredKeys.forEach { if (qualitiesObj?.has(it) == true) seenKeys.add(it) }
+          qualitiesObj?.keys()?.forEach { seenKeys.add(it) }
+
+          for (qKey in seenKeys) {
+            val arr = qualitiesObj?.optJSONArray(qKey) ?: continue
+            for (i in 0 until arr.length()) {
+              val entry = arr.optJSONObject(i) ?: continue
+              val streamUrl = entry.optString("url").trim().takeIf { it.startsWith("http") && it !in skipUrls } ?: continue
+              val entryType = entry.optString("type").lowercase()
+              val isHls = entryType.contains("mpegurl") || streamUrl.contains(".m3u8", ignoreCase = true)
+              candidates +=
+                ResolvedNetworkStream(
+                  originalUrl = originalInput,
+                  resolvedUrl = streamUrl,
+                  media3MimeType = if (isHls) MimeTypes.APPLICATION_M3U8 else null,
+                  containerMimeType = if (isHls) MimeTypes.APPLICATION_M3U8 else "video/mp4",
+                  requestHeaders = dmHeaders,
+                  resolvedTitle = title,
+                  resolvedAuthor = author,
+                  resolvedDurationMs = durationMs,
+                  sourceTag = if (isHls) "dailymotion_hls" else "dailymotion_mp4",
+                )
+            }
+          }
+
+          if (candidates.isNotEmpty()) {
+            val distinct = candidates.distinctBy { it.resolvedUrl }
+            return distinct.first().copy(fallbackStreams = distinct.drop(1).take(5))
           }
         }
       }
@@ -887,46 +1083,86 @@ object NetworkStreamResolver {
 
     // Vimeo public video config fallback
     if (host == "vimeo.com" || host == "www.vimeo.com" || host == "player.vimeo.com") {
-      val vimeoId = Regex("""/(?:video/)?(\d{5,12})""").find(path)?.groupValues?.getOrNull(1)
+      val vimeoId =
+        Regex("""/(?:video/|channels/[^/]+/)?(\d{5,12})""", RegexOption.IGNORE_CASE)
+          .find(path)?.groupValues?.getOrNull(1)
       if (vimeoId != null) {
+        val vimeoHeaders =
+          buildMediaPlaybackHeaders(
+            pageOrRefererUrl = "https://player.vimeo.com/video/$vimeoId",
+            cookies = null,
+          )
         fetchJsonObject("https://player.vimeo.com/video/$vimeoId/config")?.let { json ->
-          val title = json.optJSONObject("video")?.optString("title")?.trim()?.takeIf { it.isNotBlank() }
-          val durationMs = (json.optJSONObject("video")?.optLong("duration", 0L) ?: 0L).coerceAtLeast(0L) * 1_000L
+          val videoObj = json.optJSONObject("video")
+          val title = videoObj?.optString("title")?.trim()?.takeIf { it.isNotBlank() }
+          val author = videoObj?.optJSONObject("owner")?.optString("name")?.trim()?.takeIf { it.isNotBlank() }
+          val durationMs = (videoObj?.optLong("duration", 0L) ?: 0L).coerceAtLeast(0L) * 1_000L
           val filesObj = json.optJSONObject("request")?.optJSONObject("files")
-          val progUrl =
-            filesObj?.optJSONArray("progressive")
-              ?.let { arr ->
-                (0 until arr.length())
-                  .mapNotNull { arr.optJSONObject(it) }
-                  .sortedByDescending { it.optInt("height", 0) }
-                  .mapNotNull { it.optString("url").takeIf { u -> u.startsWith("http") && u !in skipUrls } }
-                  .firstOrNull()
+          val candidates = ArrayList<ResolvedNetworkStream>()
+
+          filesObj?.optJSONArray("progressive")?.let { arr ->
+            (0 until arr.length())
+              .mapNotNull { arr.optJSONObject(it) }
+              .sortedWith(
+                compareBy<JSONObject> { obj ->
+                  val h = obj.optInt("height", 0)
+                  when (h) {
+                    in 480..720 -> 0
+                    in 360..479 -> 1
+                    in 721..1080 -> 2
+                    else -> 3
+                  }
+                }.thenByDescending { it.optInt("height", 0) },
+              )
+              .mapNotNull { obj ->
+                val url = obj.optString("url").trim().takeIf { u -> u.startsWith("http") && u !in skipUrls }
+                val mime = obj.optString("mime").trim().takeIf { it.isNotBlank() } ?: "video/mp4"
+                url?.let { it to mime }
               }
-          if (progUrl != null) {
-            return ResolvedNetworkStream(
-              originalUrl = originalInput,
-              resolvedUrl = progUrl,
-              media3MimeType = null,
-              containerMimeType = "video/mp4",
-              requestHeaders = requestHeaders,
-              resolvedTitle = title,
-              resolvedDurationMs = durationMs,
-            )
+              .forEach { (url, mime) ->
+                candidates +=
+                  ResolvedNetworkStream(
+                    originalUrl = originalInput,
+                    resolvedUrl = url,
+                    media3MimeType = null,
+                    containerMimeType = mime,
+                    requestHeaders = vimeoHeaders,
+                    resolvedTitle = title,
+                    resolvedAuthor = author,
+                    resolvedDurationMs = durationMs,
+                    sourceTag = "vimeo_progressive",
+                  )
+              }
           }
-          val hlsCdns = filesObj?.optJSONObject("hls")?.optJSONObject("cdns")
-          val defaultCdn = filesObj?.optJSONObject("hls")?.optString("default_cdn").orEmpty()
-          val hlsUrl =
-            hlsCdns?.optJSONObject(defaultCdn)?.optString("url")?.takeIf { it.startsWith("http") && it !in skipUrls }
-          if (hlsUrl != null) {
-            return ResolvedNetworkStream(
-              originalUrl = originalInput,
-              resolvedUrl = hlsUrl,
-              media3MimeType = MimeTypes.APPLICATION_M3U8,
-              containerMimeType = MimeTypes.APPLICATION_M3U8,
-              requestHeaders = requestHeaders,
-              resolvedTitle = title,
-              resolvedDurationMs = durationMs,
-            )
+
+          val hlsObj = filesObj?.optJSONObject("hls")
+          val hlsCdns = hlsObj?.optJSONObject("cdns")
+          val defaultCdn = hlsObj?.optString("default_cdn").orEmpty()
+          val cdnKeys = LinkedHashSet<String>()
+          if (defaultCdn.isNotBlank() && hlsCdns?.has(defaultCdn) == true) cdnKeys.add(defaultCdn)
+          hlsCdns?.keys()?.forEach { cdnKeys.add(it) }
+          for (cdn in cdnKeys) {
+            val hlsUrl =
+              hlsCdns?.optJSONObject(cdn)?.optString("url")?.trim()
+                ?.takeIf { it.startsWith("http") && it !in skipUrls }
+                ?: continue
+            candidates +=
+              ResolvedNetworkStream(
+                originalUrl = originalInput,
+                resolvedUrl = hlsUrl,
+                media3MimeType = MimeTypes.APPLICATION_M3U8,
+                containerMimeType = MimeTypes.APPLICATION_M3U8,
+                requestHeaders = vimeoHeaders,
+                resolvedTitle = title,
+                resolvedAuthor = author,
+                resolvedDurationMs = durationMs,
+                sourceTag = "vimeo_hls",
+              )
+          }
+
+          if (candidates.isNotEmpty()) {
+            val distinct = candidates.distinctBy { it.resolvedUrl }
+            return distinct.first().copy(fallbackStreams = distinct.drop(1).take(5))
           }
         }
       }

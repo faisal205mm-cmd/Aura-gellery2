@@ -110,6 +110,14 @@ object AuraStreamHeaderRegistry {
     host.endsWith("googlevideo.com") ||
       host.endsWith("youtube.com") ||
       host.endsWith("ytimg.com") ||
+      host.endsWith("fbcdn.net") ||
+      host.endsWith("fbsbx.com") ||
+      host.endsWith("cdninstagram.com") ||
+      host.endsWith("dmcdn.net") ||
+      host.endsWith("dailymotion.com") ||
+      host.endsWith("dai.ly") ||
+      host.endsWith("vimeocdn.com") ||
+      host.endsWith("vimeo.com") ||
       host.contains("piped") ||
       host.contains("invidious")
 
@@ -118,6 +126,14 @@ object AuraStreamHeaderRegistry {
       host.endsWith("googlevideo.com") -> "googlevideo.com"
       host.endsWith("youtube.com") -> "youtube.com"
       host.endsWith("ytimg.com") -> "ytimg.com"
+      host.endsWith("fbcdn.net") -> "fbcdn.net"
+      host.endsWith("fbsbx.com") -> "fbsbx.com"
+      host.endsWith("cdninstagram.com") -> "cdninstagram.com"
+      host.endsWith("dmcdn.net") -> "dmcdn.net"
+      host.endsWith("dailymotion.com") -> "dailymotion.com"
+      host.endsWith("dai.ly") -> "dai.ly"
+      host.endsWith("vimeocdn.com") -> "vimeocdn.com"
+      host.endsWith("vimeo.com") -> "vimeo.com"
       else -> host
     }
 }

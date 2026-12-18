@@ -123,7 +123,7 @@ constructor(
         if (
           currentVideo.sourceType == VideoSourceType.NETWORK_STREAM &&
             youTubePlayback.value == null &&
-            isAutoRecoverableStreamError(err.errorCode, isYouTubeStream) &&
+            isAutoRecoverableStreamError(err.errorCode) &&
             attemptsUsed < 3
         ) {
           autoRecoveryAttempts[currentVideo.id] = attemptsUsed + 1
@@ -147,7 +147,6 @@ constructor(
 
   private fun isAutoRecoverableStreamError(
     errorCode: Int?,
-    isYouTubeStream: Boolean = false,
   ): Boolean =
     errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS ||
       errorCode == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND ||
@@ -162,14 +161,13 @@ constructor(
       errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED ||
       errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
       errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
-      (isYouTubeStream &&
-        (errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
-          errorCode == PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED ||
-          errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
-          errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
-          errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES ||
-          errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED ||
-          errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED))
+      errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
+      errorCode == PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED ||
+      errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED ||
+      errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
+      errorCode == PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES ||
+      errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED ||
+      errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED
 
   fun onPlayerScreenEntered() {
     playerManager.setUiActive(true)
@@ -265,25 +263,62 @@ constructor(
               }
 
             val resolvedTitle = resolvedStream?.resolvedTitle?.trim()?.takeIf { it.isNotBlank() }
-            val renameTarget = resolvedTitle?.takeIf { startVideo.title.startsWith("YouTube (") }
-            if (renameTarget != null) {
-              videoRepository.renameVideo(startVideo.id, renameTarget)
+            val isFacebookUrl =
+              parsedYouTube == null && com.example.player.FacebookStreamResolver.isFacebookUrl(startVideo.uri)
+            val resolvedAuthorFolder =
+              when {
+                parsedYouTube != null && !resolvedStream?.resolvedAuthor.isNullOrBlank() ->
+                  "YouTube • ${resolvedStream?.resolvedAuthor}"
+                isFacebookUrl && !resolvedStream?.resolvedAuthor.isNullOrBlank() ->
+                  "Facebook • ${resolvedStream?.resolvedAuthor}"
+                else -> resolvedStream?.resolvedAuthor?.trim()?.takeIf { it.isNotBlank() }
+              }
+            val resolvedDuration =
+              resolvedStream?.resolvedDurationMs?.takeIf { it > 0L } ?: startVideo.durationMs
+            val resolvedMime =
+              resolvedStream?.containerMimeType
+                ?: resolvedStream?.media3MimeType
+                ?: startVideo.mimeType
+
+            if (
+              startVideo.sourceType == VideoSourceType.NETWORK_STREAM &&
+                resolvedStream != null &&
+                resolvedStream.resolutionError == null
+            ) {
+              videoRepository.updateNetworkStreamMetadata(
+                videoId = startVideo.id,
+                title = resolvedTitle,
+                folderName = resolvedAuthorFolder,
+                durationMs = resolvedDuration,
+                mimeType = resolvedMime,
+              )
             }
+
+            val effectiveTitle =
+              if (
+                resolvedTitle != null &&
+                  (startVideo.title.startsWith("YouTube (") ||
+                    startVideo.title.startsWith("Facebook Video") ||
+                    startVideo.title.startsWith("Facebook Reel") ||
+                    startVideo.title == startVideo.uri ||
+                    startVideo.title == "Network Stream" ||
+                    startVideo.title == "watch" ||
+                    startVideo.title == "video")
+              ) {
+                resolvedTitle
+              } else {
+                startVideo.title
+              }
 
             val urlStartMs = (parsedYouTube?.startSeconds ?: 0L).coerceAtLeast(0L) * 1_000L
             val preservedResumeMs =
               if (forceReResolve) (resumePositionMsOverride ?: 0L).coerceAtLeast(0L) else 0L
             val effectiveStartVideo =
               startVideo.copy(
-                title = renameTarget ?: startVideo.title,
-                folderName =
-                  if (parsedYouTube != null && !resolvedStream?.resolvedAuthor.isNullOrBlank()) {
-                    "YouTube • ${resolvedStream?.resolvedAuthor}"
-                  } else {
-                    startVideo.folderName
-                  },
-                durationMs =
-                  resolvedStream?.resolvedDurationMs?.takeIf { it > 0L } ?: startVideo.durationMs,
+                title = effectiveTitle,
+                folderName = resolvedAuthorFolder ?: startVideo.folderName,
+                durationMs = resolvedDuration,
+                mimeType = resolvedMime,
                 lastPlayedPositionMs =
                   when {
                     preservedResumeMs > 1_500L -> preservedResumeMs
@@ -302,13 +337,18 @@ constructor(
                 resolvedStream != null &&
                 resolvedStream.resolutionError == null &&
                 resolvedStream.resolvedUrl in failedUrls
+            val isFacebookStream =
+              com.example.player.FacebookStreamResolver.isFacebookUrl(effectiveStartVideo.uri)
             val resolutionError =
               resolvedStream?.resolutionError
                 ?: if (repeatedFailedUrl) {
-                  if (parsedYouTube != null) {
-                    "YouTube rejected or expired all discovered stream endpoints for this video. Tap Retry Playback to try again."
-                  } else {
-                    "All discovered stream URLs for this link failed to play. Tap Retry Playback to try again."
+                  when {
+                    parsedYouTube != null ->
+                      "YouTube rejected or expired all discovered stream endpoints for this video. Tap Retry Playback to try again."
+                    isFacebookStream ->
+                      "Facebook rejected or expired all discovered stream endpoints for this video. Tap Retry Playback to try again."
+                    else ->
+                      "All discovered stream URLs for this link failed to play. Tap Retry Playback to try again."
                   }
                 } else {
                   null
@@ -320,7 +360,12 @@ constructor(
                   video = effectiveStartVideo,
                   queue = effectiveQueue,
                   startIndex = startIndex,
-                  title = if (parsedYouTube != null) "YouTube Stream Unavailable" else "Stream Unavailable",
+                  title =
+                    when {
+                      parsedYouTube != null -> "YouTube Stream Unavailable"
+                      isFacebookStream -> "Facebook Stream Unavailable"
+                      else -> "Stream Unavailable"
+                    },
                   message = resolutionError,
                   isRetryable = true,
                 )

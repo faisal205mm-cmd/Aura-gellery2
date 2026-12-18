@@ -13,6 +13,8 @@ import com.example.database.entity.FavoriteEntity
 import com.example.database.entity.ResumePositionEntity
 import com.example.database.entity.VideoEntity
 import com.example.domain.model.VideoItem
+import com.example.domain.model.VideoSourceType
+import com.example.domain.repository.NetworkStreamSeed
 import com.example.domain.repository.VideoRepository
 import com.example.media.MediaMetadataExtractor
 import com.example.media.MediaStoreVideoDataSource
@@ -305,8 +307,22 @@ private constructor(
                     id = existing.id,
                     title =
                       resolvedTitle
-                        ?: existing.title.takeUnless { it.startsWith("YouTube (") }
+                        ?: existing.title.takeUnless {
+                          it.startsWith("YouTube (") ||
+                            it.startsWith("Facebook Video") ||
+                            it.startsWith("Facebook Reel")
+                        }
                         ?: withAuthor.title,
+                    folderName =
+                      when {
+                        ytMeta?.authorName != null -> "YouTube • ${ytMeta.authorName}"
+                        existing.folderName.isNotBlank() -> existing.folderName
+                        else -> withAuthor.folderName
+                      },
+                    durationMs = existing.durationMs.takeIf { it > 0L } ?: withAuthor.durationMs,
+                    width = existing.width.takeIf { it > 0 } ?: withAuthor.width,
+                    height = existing.height.takeIf { it > 0 } ?: withAuthor.height,
+                    mimeType = existing.mimeType.takeIf { it.isNotBlank() } ?: withAuthor.mimeType,
                     dateAddedMs = existing.dateAddedMs,
                     lastPlayedPositionMs = resumePos,
                     lastPlayedAtMs = historyAt,
@@ -318,6 +334,150 @@ private constructor(
               }
             videoDao.upsertVideo(item.toEntity())
             item
+          }
+        }
+      }
+    if (result is AppResult.Error) errorHandler.report(result.error)
+    return result
+  }
+
+  override suspend fun addNetworkStreamBatch(
+    items: List<NetworkStreamSeed>
+  ): AppResult<List<VideoItem>> {
+    if (items.isEmpty()) return AppResult.Success(emptyList())
+    val result =
+      withContext(ioDispatcher) {
+        syncMutex.withLock {
+          safeCall {
+            val baseTimestampMs = System.currentTimeMillis()
+            val prepared = ArrayList<VideoItem>(items.size)
+            val seenUris = HashSet<String>(items.size)
+            items.forEachIndexed { index, seed ->
+              val validated =
+                com.example.player.NetworkStreamUrlValidator.validate(seed.url)
+                  as? com.example.player.StreamUrlValidationResult.Valid ?: return@forEachIndexed
+              val normalized = validated.normalizedUrl
+              if (!seenUris.add(normalized)) return@forEachIndexed
+
+              val existing = videoDao.getVideoByUri(normalized)
+              val cleanTitle = seed.title?.trim()?.takeIf { it.isNotBlank() }
+              val base = metadataExtractor.createNetworkStreamItem(normalized, cleanTitle)
+              val targetFolder =
+                seed.folderName?.trim()?.takeIf { it.isNotBlank() } ?: base.folderName
+              val targetDuration = seed.durationMs.takeIf { it > 0L } ?: base.durationMs
+              val targetMime = seed.mimeType?.trim()?.takeIf { it.isNotBlank() } ?: base.mimeType
+
+              val merged =
+                if (existing != null) {
+                  val isFav =
+                    existing.isFavorite || favoriteDao.getByVideoId(existing.id) != null
+                  val resumePos =
+                    resumePositionDao.getByVideoId(existing.id)?.positionMs
+                      ?: existing.lastPlayedPositionMs
+                  val historyAt =
+                    playbackHistoryDao.getByVideoId(existing.id)?.playedAtMs
+                      ?: existing.lastPlayedAtMs
+                  base.copy(
+                    id = existing.id,
+                    title =
+                      cleanTitle
+                        ?: existing.title.takeUnless {
+                          it.startsWith("YouTube (") ||
+                            it.startsWith("Facebook Video") ||
+                            it.startsWith("Facebook Reel")
+                        }
+                        ?: base.title,
+                    folderName = targetFolder.ifBlank { existing.folderName },
+                    durationMs = targetDuration.takeIf { it > 0L } ?: existing.durationMs,
+                    width = existing.width.takeIf { it > 0 } ?: base.width,
+                    height = existing.height.takeIf { it > 0 } ?: base.height,
+                    mimeType = targetMime.ifBlank { existing.mimeType },
+                    dateAddedMs = baseTimestampMs - index,
+                    lastPlayedPositionMs = resumePos,
+                    lastPlayedAtMs = historyAt,
+                    isFavorite = isFav,
+                  )
+                } else {
+                  base.copy(
+                    folderName = targetFolder,
+                    durationMs = targetDuration,
+                    mimeType = targetMime,
+                    dateAddedMs = baseTimestampMs - index,
+                  )
+                }
+              prepared.add(merged)
+            }
+            if (prepared.isNotEmpty()) {
+              runInTransaction {
+                prepared.chunked(100).forEach { chunk ->
+                  videoDao.upsertVideos(chunk.map { it.toEntity() })
+                }
+              }
+            }
+            prepared.toList()
+          }
+        }
+      }
+    if (result is AppResult.Error) errorHandler.report(result.error)
+    return result
+  }
+
+  override suspend fun updateNetworkStreamMetadata(
+    videoId: String,
+    title: String?,
+    folderName: String?,
+    durationMs: Long,
+    mimeType: String?,
+  ): AppResult<Unit> {
+    val result =
+      withContext(ioDispatcher) {
+        syncMutex.withLock {
+          safeCall {
+            val existing = videoDao.getVideoById(videoId) ?: return@safeCall
+            if (existing.sourceType != VideoSourceType.NETWORK_STREAM.name) return@safeCall
+
+            val cleanTitle = title?.trim()?.takeIf { it.isNotBlank() }
+            val nextTitle =
+              if (
+                cleanTitle != null &&
+                  (existing.title.startsWith("YouTube (") ||
+                    existing.title.startsWith("Facebook Video") ||
+                    existing.title.startsWith("Facebook Reel") ||
+                    existing.title == existing.uri ||
+                    existing.title == existing.folderName ||
+                    existing.title == "Network Stream" ||
+                    existing.title == "watch" ||
+                    existing.title == "video" ||
+                    cleanTitle.length > existing.title.length)
+              ) {
+                cleanTitle
+              } else {
+                existing.title
+              }
+            val cleanFolder = folderName?.trim()?.takeIf { it.isNotBlank() }
+            val nextFolder = cleanFolder ?: existing.folderName
+            val nextDuration = durationMs.takeIf { it > 0L } ?: existing.durationMs
+            val cleanMime =
+              mimeType?.trim()?.takeIf {
+                it.isNotBlank() && !it.equals("text/html", ignoreCase = true)
+              }
+            val nextMime = cleanMime ?: existing.mimeType
+
+            if (
+              nextTitle != existing.title ||
+                nextFolder != existing.folderName ||
+                nextDuration != existing.durationMs ||
+                nextMime != existing.mimeType
+            ) {
+              videoDao.upsertVideo(
+                existing.copy(
+                  title = nextTitle,
+                  folderName = nextFolder,
+                  durationMs = nextDuration,
+                  mimeType = nextMime,
+                )
+              )
+            }
           }
         }
       }

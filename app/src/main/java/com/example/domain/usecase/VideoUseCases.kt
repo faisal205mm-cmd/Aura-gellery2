@@ -60,8 +60,47 @@ class ImportLocalVideosUseCase @Inject constructor(
 class AddNetworkStreamUseCase @Inject constructor(
   private val videoRepository: VideoRepository
 ) {
-  suspend operator fun invoke(url: String, title: String?): AppResult<VideoItem> =
-    videoRepository.addNetworkStream(url, title)
+  suspend operator fun invoke(url: String, title: String?): AppResult<VideoItem> {
+    val validation = com.example.player.NetworkStreamUrlValidator.validate(url)
+    if (validation is com.example.player.StreamUrlValidationResult.Valid) {
+      val customTitle = title?.trim()?.takeIf { it.isNotEmpty() }
+      when (
+        val channelOutcome =
+          com.example.player.ChannelStreamResolver.resolveChannelOrPlaylist(
+            validation.normalizedUrl,
+            customTitle,
+          )
+      ) {
+        is com.example.player.ChannelResolutionOutcome.ChannelFound -> {
+          val feed = channelOutcome.feed
+          val folderLabel =
+            if (feed.sourceHost.contains("youtube", ignoreCase = true)) {
+              "YouTube • ${feed.channelTitle}"
+            } else {
+              feed.channelTitle
+            }
+          val seeds =
+            feed.videos.map { item ->
+              com.example.domain.repository.NetworkStreamSeed(
+                url = item.streamOrPageUrl,
+                title = item.title,
+                folderName = folderLabel,
+                durationMs = item.durationMs,
+              )
+            }
+          when (val batchResult = videoRepository.addNetworkStreamBatch(seeds)) {
+            is AppResult.Success -> {
+              batchResult.data.firstOrNull()?.let { return AppResult.Success(it) }
+            }
+            is AppResult.Error -> return batchResult
+          }
+        }
+        is com.example.player.ChannelResolutionOutcome.Failed -> Unit
+        com.example.player.ChannelResolutionOutcome.NotAChannel -> Unit
+      }
+    }
+    return videoRepository.addNetworkStream(url, title)
+  }
 }
 
 class ToggleFavoriteUseCase @Inject constructor(

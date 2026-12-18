@@ -9,6 +9,7 @@ enum class StreamProtocol(
   val supportsAdaptiveBitrate: Boolean,
 ) {
   YOUTUBE("YouTube", null, supportsAdaptiveBitrate = true),
+  FACEBOOK("Facebook", null, supportsAdaptiveBitrate = false),
   HLS("HLS", MimeTypes.APPLICATION_M3U8, supportsAdaptiveBitrate = true),
   DASH("DASH", MimeTypes.APPLICATION_MPD, supportsAdaptiveBitrate = true),
   HTTPS_PROGRESSIVE("HTTPS", null, supportsAdaptiveBitrate = false),
@@ -119,10 +120,13 @@ object NetworkStreamUrlValidator {
     }
 
     val ytRef = YouTubeUrlParser.parse(trimmed)
+    val fbRef = if (ytRef == null) FacebookStreamResolver.parseVideoRef(trimmed) else null
+    val isFacebook = ytRef == null && FacebookStreamResolver.isFacebookUrl(trimmed)
 
     val protocol =
       when {
         ytRef != null -> StreamProtocol.YOUTUBE
+        isFacebook -> StreamProtocol.FACEBOOK
         pathLower.endsWith(".m3u8") ||
           fullLower.contains(".m3u8?") ||
           fullLower.contains(".m3u8#") ||
@@ -144,6 +148,7 @@ object NetworkStreamUrlValidator {
     val containerMime =
       when {
         protocol == StreamProtocol.YOUTUBE -> "video/youtube"
+        protocol == StreamProtocol.FACEBOOK -> "video/mp4"
         protocol == StreamProtocol.HLS -> MimeTypes.APPLICATION_M3U8
         protocol == StreamProtocol.DASH -> MimeTypes.APPLICATION_MPD
         pathLower.endsWith(".mkv") -> "video/x-matroska"
@@ -164,6 +169,12 @@ object NetworkStreamUrlValidator {
     val suggestedTitle =
       when {
         ytRef != null -> "YouTube (${ytRef.videoId})"
+        fbRef != null ->
+          when (fbRef.kind) {
+            FacebookVideoKind.REEL -> "Facebook Reel (${fbRef.videoId})"
+            else -> "Facebook Video (${fbRef.videoId})"
+          }
+        isFacebook -> "Facebook Video"
         rawSegment != null &&
           !rawSegment.equals("master", true) &&
           !rawSegment.equals("playlist", true) &&
@@ -193,6 +204,7 @@ object NetworkStreamUrlValidator {
     val lower = url.lowercase()
     return when {
       mimeType == "video/youtube" || YouTubeUrlParser.isYouTubeUrl(url) -> "YouTube"
+      FacebookStreamResolver.isFacebookUrl(url) -> "Facebook"
       mimeType == MimeTypes.APPLICATION_M3U8 ||
         mimeType.equals("application/x-mpegURL", ignoreCase = true) ||
         lower.contains(".m3u8") -> "HLS"

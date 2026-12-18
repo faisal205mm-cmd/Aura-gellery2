@@ -92,8 +92,14 @@ object ChannelStreamResolver {
       }
       val normalized = validated.normalizedUrl
 
-      // Single YouTube videos (watch?v=, shorts/, youtu.be/) and direct media files play directly.
+      // Single YouTube / Facebook / Vimeo / Dailymotion / PeerTube videos and direct media files play directly.
       if (YouTubeUrlParser.parse(normalized) != null) {
+        return@withContext ChannelResolutionOutcome.NotAChannel
+      }
+      if (FacebookStreamResolver.parseVideoRef(normalized) != null) {
+        return@withContext ChannelResolutionOutcome.NotAChannel
+      }
+      if (isKnownPlatformSingleVideoUrl(validated.host, normalized)) {
         return@withContext ChannelResolutionOutcome.NotAChannel
       }
       val pathLower = runCatching { URI(normalized).rawPath.orEmpty().lowercase() }.getOrDefault("")
@@ -111,6 +117,25 @@ object ChannelStreamResolver {
         customTitle = customTitle,
       )
     }
+
+  internal fun isKnownPlatformSingleVideoUrl(host: String, normalizedUrl: String): Boolean {
+    val hostLower = host.lowercase()
+    val path = runCatching { URI(normalizedUrl).rawPath.orEmpty() }.getOrDefault("")
+    if (hostLower == "dai.ly" || hostLower.endsWith(".dai.ly")) {
+      return Regex("""^/[A-Za-z0-9]+/?$""").matches(path)
+    }
+    if (hostLower.contains("dailymotion.com")) {
+      return Regex("""^/(?:embed/)?video/[A-Za-z0-9]+""", RegexOption.IGNORE_CASE).containsMatchIn(path)
+    }
+    if (hostLower == "vimeo.com" || hostLower == "www.vimeo.com" || hostLower == "player.vimeo.com") {
+      return Regex("""^/(?:video/)?\d{5,12}/?$""").matches(path) ||
+        Regex("""^/channels/[^/]+/\d{5,12}/?$""", RegexOption.IGNORE_CASE).matches(path)
+    }
+    if (Regex("""^/(?:w|videos/watch)/[A-Za-z0-9_-]+""", RegexOption.IGNORE_CASE).containsMatchIn(path)) {
+      return true
+    }
+    return false
+  }
 
   private fun resolveGenericWebsiteChannel(
     normalizedUrl: String,
@@ -206,6 +231,13 @@ object ChannelStreamResolver {
       }
     }
 
+    // Facebook page /videos or /reels feed extraction
+    if (FacebookStreamResolver.isFacebookUrl(finalUrl)) {
+      resolveFacebookChannelFromHtml(bodyText, finalUrl, host, customTitle)?.let {
+        return it
+      }
+    }
+
     val htmlOutcome =
       extractGenericChannelFromHtml(
         html = bodyText,
@@ -229,6 +261,61 @@ object ChannelStreamResolver {
     }
 
     return htmlOutcome
+  }
+
+  private fun resolveFacebookChannelFromHtml(
+    html: String,
+    pageUrl: String,
+    host: String,
+    customTitle: String?,
+  ): ChannelResolutionOutcome? {
+    val collected = LinkedHashMap<String, ChannelVideoItem>()
+    val pageTitle =
+      customTitle?.trim()?.takeIf { it.isNotBlank() }
+        ?: Regex("""<meta[^>]*property=["']og:title["'][^>]*content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+          .find(html)?.groupValues?.getOrNull(1)?.let(::unescapeHtmlEntities)
+          ?.replace(Regex("""\s*\|\s*Facebook\s*$""", RegexOption.IGNORE_CASE), "")
+          ?.trim()?.takeIf { it.isNotBlank() && !it.equals("Facebook", ignoreCase = true) }
+        ?: "Facebook Videos"
+
+    // Extract escaped JSON or HTML video permalinks (/videos/12345, /reel/12345, /watch/?v=12345)
+    val fbLinkRegex =
+      Regex(
+        """https?(?::\\?/|://)(?:www\.|m\.|web\.)?facebook\.com(?:\\/|/)(?:reel(?:\\/|/)(\d{5,22})|watch(?:\\/|/)\?v=(\d{5,22})|[^"'\s<>\\]+?(?:\\/|/)videos(?:\\/|/)(?:[^"'\s<>\\]+?(?:\\/|/))?(\d{5,22}))""",
+        RegexOption.IGNORE_CASE,
+      )
+    fbLinkRegex.findAll(html).forEachIndexed { idx, match ->
+      if (collected.size >= 60) return@forEachIndexed
+      val rawUrl = match.value.replace("\\/", "/").replace("\\u0026", "&")
+      val videoId =
+        match.groupValues[1].ifBlank { match.groupValues[2] }.ifBlank { match.groupValues[3] }
+      val canonical =
+        if (match.groupValues[1].isNotBlank()) "https://www.facebook.com/reel/$videoId"
+        else rawUrl
+      collected.putIfAbsent(
+        "fb_$videoId",
+        ChannelVideoItem(
+          id = "fb_$videoId",
+          title = "$pageTitle • Video ${collected.size + 1}",
+          streamOrPageUrl = canonical,
+          channelName = pageTitle,
+        ),
+      )
+    }
+
+    if (collected.isNotEmpty()) {
+      return ChannelResolutionOutcome.ChannelFound(
+        ChannelFeed(
+          channelId = "fb_${pageUrl.hashCode()}",
+          channelUrl = pageUrl,
+          channelTitle = pageTitle,
+          sourceHost = host,
+          sourceBadge = "Facebook Page",
+          videos = collected.values.toList(),
+        )
+      )
+    }
+    return null
   }
 
   private fun resolveVimeoChannel(

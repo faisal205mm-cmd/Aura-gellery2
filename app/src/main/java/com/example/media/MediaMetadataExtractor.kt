@@ -124,6 +124,7 @@ constructor(
         as? com.example.player.StreamUrlValidationResult.Valid
     val effectiveUrl = validated?.normalizedUrl ?: trimmed
     val ytRef = com.example.player.YouTubeUrlParser.parse(effectiveUrl)
+    val isFb = ytRef == null && com.example.player.FacebookStreamResolver.isFacebookUrl(effectiveUrl)
     val parsed = Uri.parse(effectiveUrl)
     val fallbackTitle =
       validated?.suggestedTitle
@@ -145,8 +146,11 @@ constructor(
       uri = effectiveUrl,
       title = finalTitle,
       folderName =
-        if (ytRef != null) "YouTube"
-        else validated?.host ?: parsed.host ?: "Network Stream",
+        when {
+          ytRef != null -> "YouTube"
+          isFb -> "Facebook"
+          else -> validated?.host ?: parsed.host ?: "Network Stream"
+        },
       durationMs = 0L,
       width = 0,
       height = 0,

@@ -102,7 +102,7 @@ fun NetworkStreamScreen(
               style = MaterialTheme.typography.headlineSmall,
             )
             Text(
-              text = "YouTube, HTTP, HTTPS, HLS (.m3u8) & DASH (.mpd)",
+              text = "YouTube, Facebook, HTTP, HTTPS, HLS & DASH",
               style = MaterialTheme.typography.labelMedium,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -178,7 +178,7 @@ fun NetworkStreamScreen(
                       modifier = Modifier.testTag("network_url_error"),
                     )
                   } else {
-                    Text("Supports YouTube videos/channels, website channels, MP4, MKV, HLS (.m3u8) & DASH (.mpd)")
+                    Text("Supports YouTube, Facebook videos/reels, website channels, MP4, MKV, HLS (.m3u8) & DASH (.mpd)")
                   }
                 },
                 singleLine = true,
@@ -350,6 +350,7 @@ fun NetworkStreamScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
               ) {
                 ProtocolCapabilityBadge("YouTube Videos")
+                ProtocolCapabilityBadge("Facebook Videos & Reels")
                 ProtocolCapabilityBadge("Channels & Playlists")
                 ProtocolCapabilityBadge("FFmpeg SW Decoder")
                 ProtocolCapabilityBadge("HTTPS / TLS")
@@ -389,7 +390,7 @@ fun NetworkStreamScreen(
               icon = Icons.Rounded.RssFeed,
               title = "No Recent Network Streams",
               subtitle =
-                "Paste a YouTube, HTTP, HTTPS, HLS (.m3u8), or DASH (.mpd) link above to stream it directly with SW decoder.",
+                "Paste a YouTube, Facebook, HTTP, HTTPS, HLS (.m3u8), or DASH (.mpd) link above to stream it directly with SW decoder.",
               modifier = Modifier.testTag("network_streams_empty_state"),
             )
           }

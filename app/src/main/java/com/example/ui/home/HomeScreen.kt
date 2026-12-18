@@ -1225,7 +1225,10 @@ private fun isChannelVideoCurrentlyPlaying(activeUri: String, candidateUrl: Stri
   if (activeUri == candidateUrl) return true
   val activeYt = YouTubeUrlParser.parse(activeUri)?.videoId
   val candidateYt = YouTubeUrlParser.parse(candidateUrl)?.videoId
-  return activeYt != null && activeYt == candidateYt
+  if (activeYt != null && activeYt == candidateYt) return true
+  val activeFb = com.example.player.FacebookStreamResolver.parseVideoRef(activeUri)?.videoId
+  val candidateFb = com.example.player.FacebookStreamResolver.parseVideoRef(candidateUrl)?.videoId
+  return activeFb != null && activeFb == candidateFb
 }
 
 @Composable

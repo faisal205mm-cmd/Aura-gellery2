@@ -3090,6 +3090,14 @@ class NetworkStreamingEngineTest {
         assertNotNull(savedFirst)
         assertEquals("https://cdn.example.org/opening.mp4", savedFirst?.uri)
         assertEquals("Opening Short Film", savedFirst?.title)
+        assertEquals("World Cinema Hub", savedFirst?.folderName)
+
+        // All videos in the channel (not only the first) must be loaded into local Room DB
+        val allSavedStreams = repository.observeAllVideos().first()
+        val savedSecond = allSavedStreams.firstOrNull { it.uri == "https://cdn.example.org/second.mp4" }
+        assertNotNull(savedSecond)
+        assertEquals("Second Feature", savedSecond?.title)
+        assertEquals("World Cinema Hub", savedSecond?.folderName)
         collectJob.cancel()
       } finally {
         ChannelStreamResolver.channelResolverOverrideForTest = null
@@ -3227,6 +3235,658 @@ class NetworkStreamingEngineTest {
         acceptThread.join(1_000L)
       }
       Unit
+    }
+
+  @OptIn(ExperimentalCoroutinesApi::class)
+  @Test
+  fun `NetworkStreamViewModel loads website and YouTube video links into local DB first then plays with strict SW decoder`(): Unit =
+    runBlocking {
+      Dispatchers.setMain(Dispatchers.Unconfined)
+      NetworkStreamResolver.clearResolutionCache()
+      val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+      val port = server.localPort
+      var htmlHitCount = 0
+      val mp4Header =
+        byteArrayOf(
+          0x00, 0x00, 0x00, 0x18,
+          'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte(),
+          'm'.code.toByte(), 'p'.code.toByte(), '4'.code.toByte(), '2'.code.toByte(),
+          0x00, 0x00, 0x00, 0x00,
+          'm'.code.toByte(), 'p'.code.toByte(), '4'.code.toByte(), '2'.code.toByte(),
+          'i'.code.toByte(), 's'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte(),
+        )
+      val acceptThread =
+        kotlin.concurrent.thread(isDaemon = true) {
+          while (!server.isClosed) {
+            runCatching {
+              server.accept().use { socket ->
+                val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
+                val requestLine = reader.readLine().orEmpty()
+                while (true) {
+                  val header = reader.readLine() ?: break
+                  if (header.isEmpty()) break
+                }
+                val path = requestLine.split(" ").getOrNull(1).orEmpty()
+                val out = socket.getOutputStream()
+                when (path) {
+                  "/watch/ocean-doc" -> {
+                    htmlHitCount += 1
+                    val html =
+                      """
+                      <!doctype html>
+                      <html>
+                        <head>
+                          <title>Ocean Documentary</title>
+                          <meta property="og:video" content="http://127.0.0.1:$port/cdn/ocean.mp4" />
+                        </head>
+                        <body><p>Watch Ocean Documentary</p></body>
+                      </html>
+                      """.trimIndent()
+                    val bodyBytes = html.toByteArray()
+                    out.write(
+                      "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${bodyBytes.size}\r\nConnection: close\r\n\r\n"
+                        .toByteArray()
+                    )
+                    out.write(bodyBytes)
+                  }
+                  "/cdn/ocean.mp4" -> {
+                    out.write(
+                      "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: ${mp4Header.size}\r\nConnection: close\r\n\r\n"
+                        .toByteArray()
+                    )
+                    out.write(mp4Header)
+                  }
+                  else -> {
+                    out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                  }
+                }
+                out.flush()
+              }
+            }
+          }
+        }
+
+      try {
+        val vm = NetworkStreamViewModel(repository, ChannelFeedStore())
+        val collectJob = launch(Dispatchers.Unconfined) { vm.uiState.collect() }
+
+        // 1. Submit generic website link -> resolves metadata into local DB BEFORE callback
+        val webUrl = "http://127.0.0.1:$port/watch/ocean-doc"
+        vm.onUrlChanged(webUrl)
+        var webSavedId: String? = null
+        vm.submitUrl(
+          onStreamReady = { webSavedId = it },
+          onChannelReady = {},
+        )
+        withTimeout(5_000L) { vm.uiState.first { !it.isSubmitting && webSavedId != null } }
+
+        val webDbItem = repository.getVideoById(webSavedId!!)
+        assertNotNull(webDbItem)
+        assertEquals("Ocean Documentary", webDbItem?.title)
+        assertEquals(VideoSourceType.NETWORK_STREAM, webDbItem?.sourceType)
+
+        // 2. Submit YouTube watch link -> pre-resolves metadata into local DB BEFORE callback
+        NetworkStreamResolver.resolverOverrideForTest = { url ->
+          ResolvedNetworkStream(
+            originalUrl = url,
+            resolvedUrl = "http://127.0.0.1:$port/cdn/ocean.mp4",
+            media3MimeType = null,
+            containerMimeType = "video/mp4",
+            resolvedTitle = "Live Concert 4K",
+            resolvedAuthor = "Music Vault",
+            resolvedDurationMs = 185_000L,
+          )
+        }
+        vm.onUrlChanged("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+        var ytSavedId: String? = null
+        vm.submitUrl(
+          onStreamReady = { ytSavedId = it },
+          onChannelReady = {},
+        )
+        withTimeout(5_000L) { vm.uiState.first { !it.isSubmitting && ytSavedId != null } }
+
+        val ytDbItem = repository.getVideoById(ytSavedId!!)
+        assertNotNull(ytDbItem)
+        assertEquals("Live Concert 4K", ytDbItem?.title)
+        assertEquals("YouTube • Music Vault", ytDbItem?.folderName)
+        assertEquals(185_000L, ytDbItem?.durationMs)
+
+        collectJob.cancel()
+        Dispatchers.resetMain()
+
+        // 3. Play both DB-saved entries on PlayerViewModel (real Android Main looper) using strict SW decoder
+        val hitsBeforePlayer = htmlHitCount
+        val playlistRepo =
+          PlaylistRepositoryImpl(
+            playlistDao = database.playlistDao(),
+            errorHandler = ErrorHandler(),
+            ioDispatcher = Dispatchers.Unconfined,
+          )
+        val settingsRepo = FakeStreamSettingsRepository().apply { setPreferSoftwareDecoder(false) }
+        val playerVm =
+          PlayerViewModel(
+            playerManager = playerManager,
+            videoRepository = repository,
+            playlistRepository = playlistRepo,
+            settingsRepository = settingsRepo,
+            externalSubtitleDiscovery = ExternalSubtitleDiscovery(context, database.externalSubtitleDao()),
+            savePlaybackProgressUseCase = SavePlaybackProgressUseCase(repository),
+            toggleFavoriteUseCase = ToggleFavoriteUseCase(repository),
+          )
+        playerVm.onPlayerScreenEntered()
+        // Temporarily clear override so web link exercises cached resolution (0 extra HTML hits)
+        val ytOverride = NetworkStreamResolver.resolverOverrideForTest
+        NetworkStreamResolver.resolverOverrideForTest = null
+        playerVm.loadAndPlay(
+          videoId = webSavedId!!,
+          playlistId = null,
+          forceSoftwareDecoder = true,
+        )
+        val webPlaybackState =
+          awaitPlayerUiState(playerVm) { state ->
+            !state.isLoadingSource && state.playback.currentVideo?.id == webSavedId
+          }
+        assertEquals(webSavedId, webPlaybackState.playback.currentVideo?.id)
+        assertEquals(hitsBeforePlayer, htmlHitCount)
+        assertTrue(playerManager.isPreferringSoftwareDecoder())
+        assertTrue(playerManager.isStrictSoftwareDecoder())
+
+        NetworkStreamResolver.resolverOverrideForTest = ytOverride
+        playerVm.loadAndPlay(
+          videoId = ytSavedId!!,
+          playlistId = null,
+          forceSoftwareDecoder = true,
+        )
+        val ytPlaybackState =
+          awaitPlayerUiState(playerVm) { state ->
+            !state.isLoadingSource && state.playback.currentVideo?.id == ytSavedId
+          }
+        assertEquals(ytSavedId, ytPlaybackState.playback.currentVideo?.id)
+        assertTrue(playerManager.isPreferringSoftwareDecoder())
+        assertTrue(playerManager.isStrictSoftwareDecoder())
+      } finally {
+        NetworkStreamResolver.resolverOverrideForTest = null
+        NetworkStreamResolver.clearResolutionCache()
+        server.close()
+        acceptThread.join(1_000L)
+        Dispatchers.resetMain()
+      }
+      Unit
+    }
+
+  @Test
+  fun `AddNetworkStreamUseCase loads entire channel batch into local Room database`(): Unit =
+    runBlocking {
+      try {
+        ChannelStreamResolver.channelResolverOverrideForTest = { url ->
+          ChannelResolutionOutcome.ChannelFound(
+            ChannelFeed(
+              channelId = "yt_ch_db_1",
+              channelUrl = url,
+              channelTitle = "Aura Science",
+              sourceHost = "www.youtube.com",
+              sourceBadge = "YouTube Channel",
+              videos =
+                listOf(
+                  ChannelVideoItem(
+                    id = "s1",
+                    title = "Quantum Intro",
+                    streamOrPageUrl = "https://www.youtube.com/watch?v=abc123def01",
+                    durationMs = 95_000L,
+                    channelName = "Aura Science",
+                  ),
+                  ChannelVideoItem(
+                    id = "s2",
+                    title = "Entanglement Lab",
+                    streamOrPageUrl = "https://www.youtube.com/watch?v=xyz789ghi02",
+                    durationMs = 210_000L,
+                    channelName = "Aura Science",
+                  ),
+                ),
+            )
+          )
+        }
+        val useCase = com.example.domain.usecase.AddNetworkStreamUseCase(repository)
+        val result = useCase("https://www.youtube.com/@aurascience", null)
+        assertTrue(result is AppResult.Success)
+        val allInDb = repository.observeAllVideos().first()
+        val first = allInDb.firstOrNull { it.uri == "https://www.youtube.com/watch?v=abc123def01" }
+        val second = allInDb.firstOrNull { it.uri == "https://www.youtube.com/watch?v=xyz789ghi02" }
+        assertNotNull(first)
+        assertNotNull(second)
+        assertEquals("YouTube • Aura Science", first?.folderName)
+        assertEquals("YouTube • Aura Science", second?.folderName)
+        assertEquals(95_000L, first?.durationMs)
+        assertEquals(210_000L, second?.durationMs)
+      } finally {
+        ChannelStreamResolver.channelResolverOverrideForTest = null
+      }
+      Unit
+    }
+
+  @Test
+  fun `FacebookStreamResolver parseVideoRef supports watch reel video share and fb watch while excluding page tabs`() {
+    val watchRef = com.example.player.FacebookStreamResolver.parseVideoRef("https://www.facebook.com/watch/?v=1234567890123")
+    assertNotNull(watchRef)
+    assertEquals("1234567890123", watchRef?.videoId)
+    assertEquals(com.example.player.FacebookVideoKind.WATCH, watchRef?.kind)
+
+    val reelRef = com.example.player.FacebookStreamResolver.parseVideoRef("https://m.facebook.com/reel/9876543210987")
+    assertNotNull(reelRef)
+    assertEquals("9876543210987", reelRef?.videoId)
+    assertEquals(com.example.player.FacebookVideoKind.REEL, reelRef?.kind)
+
+    val pageVideoRef = com.example.player.FacebookStreamResolver.parseVideoRef("https://web.facebook.com/natgeo/videos/555666777888")
+    assertNotNull(pageVideoRef)
+    assertEquals("555666777888", pageVideoRef?.videoId)
+    assertEquals(com.example.player.FacebookVideoKind.VIDEO, pageVideoRef?.kind)
+
+    val shareRef = com.example.player.FacebookStreamResolver.parseVideoRef("https://www.facebook.com/share/r/AbCdEfGh12/")
+    assertNotNull(shareRef)
+    assertEquals("AbCdEfGh12", shareRef?.videoId)
+    assertEquals(com.example.player.FacebookVideoKind.SHARE, shareRef?.kind)
+
+    val fbWatchRef = com.example.player.FacebookStreamResolver.parseVideoRef("https://fb.watch/xYz123AbC/")
+    assertNotNull(fbWatchRef)
+    assertEquals("xYz123AbC", fbWatchRef?.videoId)
+
+    val channelTabRef = com.example.player.FacebookStreamResolver.parseVideoRef("https://www.facebook.com/natgeo/videos")
+    assertNull(channelTabRef)
+
+    val validatedFb = NetworkStreamUrlValidator.validate("https://www.facebook.com/reel/9876543210987") as StreamUrlValidationResult.Valid
+    assertEquals(StreamProtocol.FACEBOOK, validatedFb.protocol)
+    assertEquals("Facebook", NetworkStreamUrlValidator.detectProtocolBadge(validatedFb.normalizedUrl))
+    assertEquals("Facebook Reel (9876543210987)", validatedFb.suggestedTitle)
+  }
+
+  @Test
+  fun `FacebookStreamResolver extracts HD SD fbcdn MP4 streams title author duration and DASH pair`() {
+    val html =
+      """
+      <!doctype html>
+      <html>
+        <head>
+          <meta property="og:title" content="Sunset Drone Aerials | Facebook" />
+          <title>Sunset Drone Aerials | Facebook</title>
+        </head>
+        <body>
+          <script>
+            {"owner":{"name":"Skyline Studio"},"playable_duration_in_ms":94500,
+             "browser_native_hd_url":"https:\/\/video.fdac14-1.fna.fbcdn.net\/v\/t42.1790-2\/hd_video.mp4?efg=eyJ2ZW5jb2RlX3RhZyI6InN2ZV9oZCJ9\u0026oh=abc123",
+             "browser_native_sd_url":"https:\/\/video.fdac14-1.fna.fbcdn.net\/v\/t42.1790-2\/sd_video.mp4?oh=def456",
+             "dash_manifest":"<MPD><Period><AdaptationSet contentType=\"video\" mimeType=\"video\/mp4\"><Representation bandwidth=\"2400000\"><BaseURL>https:\/\/video.fbcdn.net\/dash_1080.mp4<\/BaseURL><\/Representation><\/AdaptationSet><AdaptationSet contentType=\"audio\" mimeType=\"audio\/mp4\"><Representation bandwidth=\"128000\"><BaseURL>https:\/\/video.fbcdn.net\/dash_audio.mp4<\/BaseURL><\/Representation><\/AdaptationSet><\/Period><\/MPD>"}
+          </script>
+        </body>
+      </html>
+      """.trimIndent()
+
+    val extracted =
+      com.example.player.FacebookStreamResolver.extractFacebookStreamCandidates(
+        html = html,
+        pageUrl = "https://www.facebook.com/watch/?v=1234567890",
+      )
+
+    assertEquals("Sunset Drone Aerials", extracted.title)
+    assertEquals("Skyline Studio", extracted.author)
+    assertEquals(94_500L, extracted.durationMs)
+    assertFalse(extracted.sawLoginWall)
+    assertTrue(extracted.candidates.size >= 3)
+    assertEquals(
+      "https://video.fdac14-1.fna.fbcdn.net/v/t42.1790-2/hd_video.mp4?efg=eyJ2ZW5jb2RlX3RhZyI6InN2ZV9oZCJ9&oh=abc123",
+      extracted.candidates.first().url,
+    )
+    assertEquals(
+      "https://video.fdac14-1.fna.fbcdn.net/v/t42.1790-2/sd_video.mp4?oh=def456",
+      extracted.candidates[1].url,
+    )
+    val dashCandidate = extracted.candidates.firstOrNull { it.sourceTag == "fb_dash_hd" }
+    assertNotNull(dashCandidate)
+    assertEquals("https://video.fbcdn.net/dash_1080.mp4", dashCandidate?.url)
+    assertEquals("https://video.fbcdn.net/dash_audio.mp4", dashCandidate?.companionAudioUrl)
+  }
+
+  @Test
+  fun `FacebookStreamResolver detects login wall cleanly without bypassing access`() {
+    val loginHtml =
+      """
+      <html><head><title>Log into Facebook</title></head>
+      <body><form id="login_form"><input type="password" /></form><div>You must log in to continue.</div></body></html>
+      """.trimIndent()
+    val extracted =
+      com.example.player.FacebookStreamResolver.extractFacebookStreamCandidates(
+        html = loginHtml,
+        pageUrl = "https://www.facebook.com/login/?next=https%3A%2F%2Fwww.facebook.com%2Fwatch%2F%3Fv%3D999",
+      )
+    assertTrue(extracted.candidates.isEmpty())
+    assertTrue(extracted.sawLoginWall)
+  }
+
+  @Test
+  fun `Facebook video submits DB-first and plays with strict SW decoder via NetworkStreamViewModel and PlayerViewModel`(): Unit =
+    runBlocking {
+      val server = java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"))
+      val port = server.localPort
+      val mp4Sample =
+        byteArrayOf(
+          0x00, 0x00, 0x00, 0x18,
+          'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte(),
+          'i'.code.toByte(), 's'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte(),
+          0x00, 0x00, 0x02, 0x00,
+          'i'.code.toByte(), 's'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte(),
+          'm'.code.toByte(), 'p'.code.toByte(), '4'.code.toByte(), '1'.code.toByte(),
+        )
+      val acceptThread =
+        Thread {
+          while (!server.isClosed) {
+            val socket = try { server.accept() } catch (_: Exception) { break }
+            Thread {
+              try {
+                socket.use { s ->
+                  val reader = s.getInputStream().bufferedReader()
+                  val requestLine = reader.readLine() ?: return@Thread
+                  while (true) {
+                    val line = reader.readLine() ?: break
+                    if (line.isEmpty()) break
+                  }
+                  val path = requestLine.split(" ").getOrNull(1).orEmpty()
+                  val out = s.getOutputStream()
+                  if (path.startsWith("/watch") || path.startsWith("/plugins/video.php")) {
+                    val html =
+                      """
+                      <html>
+                        <head><meta property="og:title" content="River Rapids Reel | Facebook" /></head>
+                        <body>
+                          <script>
+                            {"owner":{"name":"Adventure Daily"},"playable_duration_in_ms":42000,
+                             "playable_url_quality_hd":"http://127.0.0.1:$port/fbcdn/rapids_hd.mp4",
+                             "playable_url":"http://127.0.0.1:$port/fbcdn/rapids_sd.mp4"}
+                          </script>
+                        </body>
+                      </html>
+                      """.trimIndent().toByteArray()
+                    out.write(
+                      "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${html.size}\r\nConnection: close\r\n\r\n"
+                        .toByteArray()
+                    )
+                    out.write(html)
+                  } else {
+                    out.write(
+                      "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: ${mp4Sample.size}\r\nConnection: close\r\n\r\n"
+                        .toByteArray()
+                    )
+                    out.write(mp4Sample)
+                  }
+                  out.flush()
+                }
+              } catch (_: Exception) {}
+            }.start()
+          }
+        }.apply { isDaemon = true; start() }
+
+      try {
+        NetworkStreamResolver.clearResolutionCache()
+        val fbWatchUrl = "http://127.0.0.1:$port/watch/?v=1122334455"
+        // Verify FacebookStreamResolver parses the escaped HTML from local server directly
+        com.example.player.FacebookStreamResolver.embedBaseUrlOverrideForTest = "http://127.0.0.1:$port/plugins/video.php"
+        val resolvedDirect =
+          com.example.player.FacebookStreamResolver.resolve(fbWatchUrl)
+        assertNull(resolvedDirect.resolutionError)
+        assertEquals("http://127.0.0.1:$port/fbcdn/rapids_hd.mp4", resolvedDirect.resolvedUrl)
+        assertEquals("River Rapids Reel", resolvedDirect.resolvedTitle)
+        assertEquals("Adventure Daily", resolvedDirect.resolvedAuthor)
+        assertEquals(42_000L, resolvedDirect.resolvedDurationMs)
+        assertEquals("https://www.facebook.com/", resolvedDirect.requestHeaders["Referer"])
+
+        // Verify ChannelStreamResolver excludes single Facebook video and extracts public page video feed
+        val singleChannelCheck =
+          ChannelStreamResolver.resolveChannelOrPlaylist("https://www.facebook.com/watch/?v=1122334455")
+        assertTrue(singleChannelCheck is ChannelResolutionOutcome.NotAChannel)
+
+        val fbChannelHtml =
+          """
+          <html><head><meta property="og:title" content="Nature Clips | Facebook" /></head><body>
+          <a href="https://www.facebook.com/NatureClips/videos/111222333444/">Clip 1</a>
+          <a href="https://www.facebook.com/reel/555666777888/">Clip 2</a>
+          </body></html>
+          """.trimIndent()
+        val fbChannelOutcome =
+          ChannelStreamResolver.extractGenericChannelFromHtml(
+            html = fbChannelHtml,
+            pageUrl = "https://www.facebook.com/NatureClips/videos",
+            host = "www.facebook.com",
+          )
+        assertTrue(fbChannelOutcome is ChannelResolutionOutcome.ChannelFound)
+        assertEquals(2, (fbChannelOutcome as ChannelResolutionOutcome.ChannelFound).feed.videos.size)
+
+        // End-to-end DB-first save + strict SW playback via ViewModels
+        Dispatchers.setMain(Dispatchers.Unconfined)
+        val fbPageUrl = "https://www.facebook.com/watch/?v=1122334455"
+        com.example.player.FacebookStreamResolver.resolverOverrideForTest = { url, _ ->
+          resolvedDirect.copy(originalUrl = url)
+        }
+        val streamVm = NetworkStreamViewModel(repository)
+        val collectJob = launch { streamVm.uiState.collect {} }
+        streamVm.onUrlChanged(fbPageUrl)
+        var savedId: String? = null
+        streamVm.submitUrl(
+          onStreamReady = { savedId = it },
+          onChannelReady = {},
+        )
+        withTimeout(5_000L) { streamVm.uiState.first { !it.isSubmitting && savedId != null } }
+
+        val savedDb = repository.getVideoById(savedId!!)
+        assertNotNull(savedDb)
+        assertEquals("River Rapids Reel", savedDb?.title)
+        assertEquals("Facebook • Adventure Daily", savedDb?.folderName)
+        assertEquals(42_000L, savedDb?.durationMs)
+
+        collectJob.cancel()
+        Dispatchers.resetMain()
+
+        val playlistRepo =
+          PlaylistRepositoryImpl(
+            playlistDao = database.playlistDao(),
+            errorHandler = ErrorHandler(),
+            ioDispatcher = Dispatchers.Unconfined,
+          )
+        val settingsRepo = FakeStreamSettingsRepository().apply { setPreferSoftwareDecoder(false) }
+        val playerVm =
+          PlayerViewModel(
+            playerManager = playerManager,
+            videoRepository = repository,
+            playlistRepository = playlistRepo,
+            settingsRepository = settingsRepo,
+            externalSubtitleDiscovery = ExternalSubtitleDiscovery(context, database.externalSubtitleDao()),
+            savePlaybackProgressUseCase = SavePlaybackProgressUseCase(repository),
+            toggleFavoriteUseCase = ToggleFavoriteUseCase(repository),
+          )
+        playerVm.onPlayerScreenEntered()
+        playerVm.loadAndPlay(
+          videoId = savedId!!,
+          playlistId = null,
+          forceSoftwareDecoder = true,
+        )
+        val playbackState =
+          awaitPlayerUiState(playerVm) { state ->
+            !state.isLoadingSource && state.playback.currentVideo?.id == savedId
+          }
+        assertEquals(savedId, playbackState.playback.currentVideo?.id)
+        assertTrue(playerManager.isPreferringSoftwareDecoder())
+        assertTrue(playerManager.isStrictSoftwareDecoder())
+      } finally {
+        com.example.player.FacebookStreamResolver.resolverOverrideForTest = null
+        com.example.player.FacebookStreamResolver.embedBaseUrlOverrideForTest = null
+        NetworkStreamResolver.clearResolutionCache()
+        server.close()
+        acceptThread.join(1_000L)
+        Dispatchers.resetMain()
+      }
+      Unit
+    }
+
+  @Test
+  fun `Facebook canonical redirect, dash H264 preference, audio-only filtering, and live SD promotion work`() =
+    runBlocking {
+      // 1. Meta-refresh / canonical ID discovery + embed redirect unwrap
+      assertEquals(
+        "https://www.facebook.com/watch/?v=9988776655",
+        com.example.player.FacebookStreamResolver.unwrapFacebookLinkRedirect(
+          "https://www.facebook.com/video/embed?video_id=9988776655",
+        ),
+      )
+      val redirectHtml =
+        """
+        <html><head>
+          <meta http-equiv="refresh" content="0;url=https://www.facebook.com/watch/?v=4455667788" />
+        </head><body></body></html>
+        """.trimIndent()
+      val redirectExtracted =
+        com.example.player.FacebookStreamResolver.extractFacebookStreamCandidates(
+          html = redirectHtml,
+          pageUrl = "https://fb.watch/abc123/",
+        )
+      assertEquals("https://www.facebook.com/watch/?v=4455667788", redirectExtracted.discoveredCanonicalUrl)
+
+      // 2. Audio-only filtering (base_url / efg / bytestart) + H.264 preference over AV1 in dash_manifest_xml_string
+      val audioEfg =
+        java.util.Base64.getEncoder().encodeToString("""{"vencode_tag":"dash_audio_heaac"}""".toByteArray())
+      val av1Url = "https://video.fbcdn.net/v/av1_720.mp4"
+      val h264Url = "https://video.fbcdn.net/v/h264_720.mp4"
+      val audioUrl = "https://video.fbcdn.net/v/audio_only.mp4"
+      val dashXml =
+        """<MPD><Period><AdaptationSet mimeType="video/mp4">""" +
+          """<Representation id="1" codecs="av01.0.05M.08" height="720"><BaseURL>$av1Url</BaseURL></Representation>""" +
+          """<Representation id="2" codecs="avc1.4d401f" height="720"><BaseURL>$h264Url</BaseURL></Representation>""" +
+          """</AdaptationSet><AdaptationSet mimeType="audio/mp4">""" +
+          """<Representation id="3" codecs="mp4a.40.2"><BaseURL>$audioUrl</BaseURL></Representation>""" +
+          """</AdaptationSet></Period></MPD>"""
+      val escapedDashXml = dashXml.replace("\"", "\\\"").replace("/", "\\/")
+      val mixedHtml =
+        """
+        <script>
+          {"base_url":"https:\/\/video.fbcdn.net\/v\/chunk.mp4?bytestart=0&byteend=999",
+           "src":"https:\/\/video.fbcdn.net\/v\/efg_audio.mp4?efg=$audioEfg",
+           "dash_manifest_xml_string":"$escapedDashXml"}
+        </script>
+        """.trimIndent()
+      val dashExtracted =
+        com.example.player.FacebookStreamResolver.extractFacebookStreamCandidates(
+          html = mixedHtml,
+          pageUrl = "https://www.facebook.com/watch/?v=4455667788",
+        )
+      assertTrue(dashExtracted.candidates.none { it.url.contains("chunk.mp4") })
+      assertTrue(dashExtracted.candidates.none { it.url.contains("efg_audio.mp4") })
+      assertTrue(dashExtracted.candidates.none { it.url == audioUrl })
+      val topCandidate = dashExtracted.candidates.maxByOrNull { it.priority }
+      assertEquals(h264Url, topCandidate?.url)
+      assertEquals(audioUrl, topCandidate?.companionAudioUrl)
+
+      // 3. Live candidate verification promotes reachable SD URL when HD returns 403
+      val server = java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"))
+      val port = server.localPort
+      val hdUrl = "http://127.0.0.1:$port/fbcdn/dead_hd.mp4"
+      val sdUrl = "http://127.0.0.1:$port/fbcdn/live_sd.mp4"
+      val acceptThread =
+        Thread {
+          while (!server.isClosed) {
+            val socket = try { server.accept() } catch (_: Exception) { break }
+            Thread {
+              try {
+                socket.use { s ->
+                  val reader = s.getInputStream().bufferedReader()
+                  reader.readLine() ?: return@Thread
+                  while (true) {
+                    val line = reader.readLine() ?: break
+                    if (line.isEmpty()) break
+                  }
+                  val html =
+                    """
+                    <html><body><script>
+                      {"playable_url_quality_hd":"$hdUrl","playable_url":"$sdUrl"}
+                    </script></body></html>
+                    """.trimIndent().toByteArray()
+                  val out = s.getOutputStream()
+                  out.write(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${html.size}\r\nConnection: close\r\n\r\n"
+                      .toByteArray(),
+                  )
+                  out.write(html)
+                  out.flush()
+                }
+              } catch (_: Exception) {}
+            }.start()
+          }
+        }.apply { isDaemon = true; start() }
+
+      try {
+        com.example.player.FacebookStreamResolver.embedBaseUrlOverrideForTest =
+          "http://127.0.0.1:$port/plugins/video.php"
+        com.example.player.FacebookStreamResolver.candidateVerifierOverrideForTest = { url, _ ->
+          url == sdUrl
+        }
+        val resolved =
+          com.example.player.FacebookStreamResolver.resolve("http://127.0.0.1:$port/watch/?v=4455667788")
+        assertNull(resolved.resolutionError)
+        assertEquals(sdUrl, resolved.resolvedUrl)
+      } finally {
+        com.example.player.FacebookStreamResolver.embedBaseUrlOverrideForTest = null
+        com.example.player.FacebookStreamResolver.candidateVerifierOverrideForTest = null
+        server.close()
+        acceptThread.join(1_000L)
+      }
+      Unit
+    }
+
+  @Test
+  fun `AuraStreamHeaderRegistry preserves headers across Facebook Dailymotion and Vimeo CDN hops`() {
+    AuraStreamHeaderRegistry.clear()
+    try {
+      AuraStreamHeaderRegistry.registerStreamHeaders(
+        urls =
+          listOf(
+            "https://video-sin6-2.xx.fbcdn.net/v/t42.mp4",
+            "https://vod3.cf.dmcdn.net/sec2/master.m3u8",
+            "https://vod-progressive.akamaized.net/vimeo.mp4",
+            "https://skyfire.vimeocdn.com/seg1.m4s",
+          ),
+        headers = mapOf("Referer" to "https://www.example-ref.test/", "User-Agent" to "TestUA/1.0"),
+      )
+      assertEquals(
+        "https://www.example-ref.test/",
+        AuraStreamHeaderRegistry.headersForUri("https://video-kul1-1.xx.fbcdn.net/other/chunk.mp4")["Referer"],
+      )
+      assertEquals(
+        "https://www.example-ref.test/",
+        AuraStreamHeaderRegistry.headersForUri("https://proxy-01.dmcdn.net/video/seg2.ts")["Referer"],
+      )
+      assertEquals(
+        "https://www.example-ref.test/",
+        AuraStreamHeaderRegistry.headersForUri("https://123vod-adaptive.vimeocdn.com/exp/seg3.m4s")["Referer"],
+      )
+    } finally {
+      AuraStreamHeaderRegistry.clear()
+    }
+  }
+
+  @Test
+  fun `ChannelStreamResolver excludes single Vimeo Dailymotion dai_ly and PeerTube video links`() =
+    runBlocking {
+      val singleVideoUrls =
+        listOf(
+          "https://vimeo.com/76979871",
+          "https://player.vimeo.com/video/76979871",
+          "https://www.dailymotion.com/video/x84sh87",
+          "https://dai.ly/x84sh87",
+          "https://tilvids.com/w/12345abcde",
+          "https://peertube.example.org/videos/watch/01234567-89ab-cdef-0123-456789abcdef",
+        )
+      for (url in singleVideoUrls) {
+        val outcome = ChannelStreamResolver.resolveChannelOrPlaylist(url)
+        assertTrue(
+          "Expected NotAChannel for $url but got $outcome",
+          outcome is ChannelResolutionOutcome.NotAChannel,
+        )
+      }
     }
 
   private class FakeStreamSettingsRepository : SettingsRepository {

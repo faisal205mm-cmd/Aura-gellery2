@@ -1872,6 +1872,18 @@ constructor(
         }
       return if (subBadge != null) "YouTube • $subBadge" else "YouTube"
     }
+    if (video.mimeType == "video/facebook" || FacebookStreamResolver.isFacebookUrl(video.uri)) {
+      val overrideUri = streamUriOverrides[video.id]
+      val overrideMime = streamMimeOverrides[video.id]
+      val subBadge =
+        when {
+          overrideMime == MimeTypes.APPLICATION_M3U8 || overrideUri?.contains(".m3u8", true) == true -> "HLS"
+          overrideMime == MimeTypes.APPLICATION_MPD || overrideUri?.contains(".mpd", true) == true -> "DASH"
+          !streamAudioUriOverrides[video.id].isNullOrBlank() -> "HD"
+          else -> null
+        }
+      return if (subBadge != null) "Facebook • $subBadge" else "Facebook"
+    }
     val effectiveUri = streamUriOverrides[video.id] ?: video.uri
     val effectiveMime = streamMimeOverrides[video.id] ?: video.mimeType
     return NetworkStreamUrlValidator.detectProtocolBadge(effectiveUri, effectiveMime)
