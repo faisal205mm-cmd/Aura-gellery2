@@ -741,14 +741,16 @@ object FacebookStreamResolver {
       return true
     }
     if (lower.contains("efg=")) {
-      val efgEncoded = lower.substringAfter("efg=").substringBefore('&')
+      val efgIdx = lower.indexOf("efg=")
+      val efgEncoded = url.substring(efgIdx + 4).substringBefore('&').substringBefore('#')
       runCatching {
-        val decoded =
-          String(
-            java.util.Base64.getUrlDecoder().decode(
-              java.net.URLDecoder.decode(efgEncoded, "UTF-8").replace('+', '-').replace('/', '_')
-            )
-          ).lowercase()
+        val rawEfg = java.net.URLDecoder.decode(efgEncoded, "UTF-8").replace('+', '-').replace('/', '_')
+        val decodedBytes =
+          android.util.Base64.decode(
+            rawEfg,
+            android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING,
+          )
+        val decoded = String(decodedBytes, Charsets.UTF_8).lowercase()
         if (decoded.contains("audio") && !decoded.contains("video")) return true
       }
     }
